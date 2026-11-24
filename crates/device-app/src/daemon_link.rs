@@ -21,6 +21,11 @@ pub const RETRY_DELAY: Duration = Duration::from_millis(500);
 /// connecting: a press is meant for now, not for whenever the Device daemon
 /// is back.
 ///
+/// When the local socket closes, `on_message` gets
+/// [`DaemonMessage::Connected`]`(false)`: without the Device daemon, the
+/// Device is not Connected to the Tray app either. Once the Device daemon is
+/// back, it says itself whether the Device is Connected.
+///
 /// Returns when `on_message` breaks or `actions` closes, which both mean
 /// that the UI has shut down.
 pub async fn run(
@@ -41,6 +46,9 @@ pub async fn run(
                     Err(error) => {
                         tracing::warn!(%error, "local socket to the Device daemon failed")
                     }
+                }
+                if on_message(DaemonMessage::Connected(false)).is_break() {
+                    return;
                 }
             }
             Err(error) => tracing::debug!(%address, %error, "Device daemon not reachable yet"),

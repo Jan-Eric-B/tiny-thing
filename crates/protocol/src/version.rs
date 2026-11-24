@@ -17,7 +17,8 @@ pub struct ProtocolVersion(pub u16);
 ///    is checked against the screen and Artwork box sizes when it is read.
 /// 6: Now Playing carries the position, duration, playback rate and whether
 ///    it can seek; the Device sends seeks.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(6);
+/// 7: both sides send heartbeats.
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(7);
 
 impl fmt::Display for ProtocolVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

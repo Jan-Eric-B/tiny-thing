@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/tray-core", "crates/tray-app", "crates/device-daemon", "crates/device-app"]
+members = ["crates/protocol", "crates/tray-core", "crates/tray-app", "crates/device-daemon", "crates/device-app", "crates/test-support"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ publish = false
 protocol = { path = "crates/protocol" }
 device-daemon = { path = "crates/device-daemon" }
 tray-core = { path = "crates/tray-core" }
+test-support = { path = "crates/test-support" }
 
 clap = { version = "4.6.9", features = ["derive"] }
 fast_image_resize = "6.2.0"

@@ -1,26 +1,26 @@
 //! Wires the Tray core to Windows: Now Playing from the Windows
 //! `MediaSource` and the Volume from the Windows `VolumeControl` go through a
-//! Tray core [`Session`] to the Device, and the Device's input back.
+//! Tray core [`Connection`] to the Device whenever the Windows `LinkWatcher`
+//! sees the Device's USB network, and the Device's input back.
 
+use crate::windows_link::WindowsLinkWatcher;
 use crate::windows_media::{StartError, WindowsMediaSource};
 use crate::windows_volume::WindowsVolumeControl;
-use std::net::SocketAddr;
 use tokio::sync::oneshot;
-use tray_core::{ConnectError, Session, SessionError};
+use tray_core::Connection;
+use tray_core::link::LinkWatcher;
+use tray_core::media::MediaSource;
+use tray_core::volume::VolumeControl;
 
 /// Why forwarding to the Device stopped before Quit.
 ///
-/// There is no reconnecting yet: each of these needs a restart of the Tray
-/// app. The Volume is not among them: the Windows `VolumeControl` recovers
-/// from Core Audio failures on its own.
+/// The connection to the Device is not among them: it comes back by itself.
+/// Neither is the Volume: the Windows `VolumeControl` recovers from Core
+/// Audio failures on its own. Each of these needs a restart of the Tray app.
 #[derive(Debug, thiserror::Error)]
 pub enum Stopped {
     #[error(transparent)]
     Media(StartError),
-    #[error("cannot start a session with the Device daemon: {0}")]
-    Connect(ConnectError),
-    #[error("the session with the Device daemon ended: {0}")]
-    SessionEnded(SessionError),
     #[error("Now Playing from Windows stopped")]
     MediaEnded,
 }
@@ -30,46 +30,74 @@ impl Stopped {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::Media(_) => "cannot read Now Playing from Windows",
-            Self::Connect(ConnectError::Io(_)) => "Device not reachable",
-            Self::Connect(ConnectError::Handshake(_)) => "Handshake with the Device failed",
-            Self::SessionEnded(_) => "connection to the Device lost",
             Self::MediaEnded => "Now Playing from Windows stopped",
         }
     }
 }
 
-/// Forwards Now Playing and the Volume to the Device daemon at `device`, and
-/// the Device's input back, until `quit` resolves (`Ok`, also when its sender
-/// is dropped) or forwarding fails. Either way the Windows event handlers are
-/// removed before it returns.
+/// Keeps `connection` to the Device up, forwarding Now Playing and the
+/// Volume and the Device's input back, until `quit` resolves (`Ok`, also
+/// when its sender is dropped) or Now Playing from Windows fails. Either way
+/// the Windows event handlers are removed before it returns.
 pub async fn forward_to_device(
-    device: SocketAddr,
+    connection: Connection,
     quit: oneshot::Receiver<()>,
 ) -> Result<(), Stopped> {
     let media = WindowsMediaSource::start().await.map_err(Stopped::Media)?;
     let volume = WindowsVolumeControl::start().await;
-    let outcome = tokio::select! {
-        stopped = forward(device, &media, &volume) => Err(stopped),
-        _quit = quit => Ok(()),
-    };
-    tokio::join!(media.stop(), volume.stop());
+    let link = WindowsLinkWatcher::start(connection.device().ip());
+    let outcome = forward(&connection, &link, &media, &volume, quit).await;
+    tokio::join!(media.stop(), volume.stop(), link.stop());
     outcome
 }
 
-/// Connects to the Device daemon and forwards Now Playing and the Volume
-/// until that fails.
-async fn forward(
-    device: SocketAddr,
-    media: &WindowsMediaSource,
-    volume: &WindowsVolumeControl,
-) -> Stopped {
-    let session = match Session::connect(device).await {
-        Ok(session) => session,
-        Err(error) => return Stopped::Connect(error),
-    };
-    tracing::info!(%device, "forwarding Now Playing and the Volume to the Device daemon");
-    match session.run(media, volume).await {
-        Ok(()) => Stopped::MediaEnded,
-        Err(error) => Stopped::SessionEnded(error),
+/// Runs `connection` until `quit` resolves or `media` stops, whatever state
+/// the connection is in: a source that stops is noticed in No link and Link
+/// too, not only when a running session ends over it.
+async fn forward<L, M, V>(
+    connection: &Connection,
+    link: &L,
+    media: &M,
+    volume: &V,
+    quit: oneshot::Receiver<()>,
+) -> Result<(), Stopped>
+where
+    L: LinkWatcher,
+    M: MediaSource,
+    V: VolumeControl,
+{
+    let mut now_playing = media.now_playing();
+    tokio::select! {
+        never = connection.run(link, media, volume) => match never {},
+        () = async { while now_playing.changed().await.is_ok() {} } => Err(Stopped::MediaEnded),
+        _quit = quit => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use tray_core::link::{FakeLinkWatcher, Link};
+    use tray_core::media::FakeMediaSource;
+    use tray_core::volume::FakeVolumeControl;
+
+    #[tokio::test]
+    async fn forwarding_stops_when_now_playing_stops_even_without_a_link() {
+        // Never tried: there is no link.
+        let connection = Connection::new(SocketAddr::from(([127, 0, 0, 1], 9)));
+        let link = FakeLinkWatcher::new(Link::Absent);
+        let media = FakeMediaSource::new();
+        let volume = FakeVolumeControl::default();
+        let (_quit, quit_requested) = oneshot::channel();
+        let forwarding = forward(&connection, &link, &media, &volume, quit_requested);
+
+        media.stop();
+        let stopped = tokio::time::timeout(Duration::from_secs(5), forwarding)
+            .await
+            .expect("still forwarding after Now Playing stopped");
+
+        assert!(matches!(stopped, Err(Stopped::MediaEnded)), "{stopped:?}");
     }
 }

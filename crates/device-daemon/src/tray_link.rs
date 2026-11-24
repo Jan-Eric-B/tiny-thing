@@ -3,7 +3,7 @@
 use crate::{Arrived, ArtworkNews, DEVICE_DAEMON_VERSION, State, newest_connection};
 use protocol::{
     ArtworkId, DeviceMessage, FrameError, Handshake, HandshakeError, InputAction, MessageReader,
-    MessageWriter, TrayMessage,
+    MessageWriter, SILENT_INTERVALS, Silence, TrayMessage,
 };
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -23,6 +23,8 @@ enum TrayLinkError {
     Handshake(#[from] HandshakeError),
     #[error(transparent)]
     Frame(#[from] FrameError),
+    #[error("the Tray app has been silent for {SILENT_INTERVALS} heartbeat intervals")]
+    Silent,
 }
 
 /// Serves the Tray app for as long as it runs; the newest connection wins.
@@ -53,6 +55,7 @@ async fn handle(
         .exchange(&mut reader, &mut writer)
         .await?;
     tracing::info!(tray_version = %tray.software_version, "Handshake with the Tray app complete");
+    let _connected = state.connected();
 
     // Never waited on (`try_send`), so reading from the Tray app never waits
     // for writing to it: with both sides waiting to write, neither would
@@ -65,18 +68,24 @@ async fn handle(
 }
 
 /// Sends the input actions from the Device app and the requests for missing
-/// Artwork to the Tray app, in order.
+/// Artwork to the Tray app, in order, and a heartbeat every second
+/// ([`protocol::heartbeats`]).
 async fn send_to_tray(
     writer: &mut MessageWriter<OwnedWriteHalf, DeviceMessage>,
     mut inputs: broadcast::Receiver<InputAction>,
     mut missing_artwork: mpsc::Receiver<ArtworkId>,
 ) -> Result<(), TrayLinkError> {
+    let mut heartbeats = protocol::heartbeats();
     loop {
         let input = tokio::select! {
             input = inputs.recv() => input,
             // Ends only with `receive_from_tray`, which ends the connection.
             Some(id) = missing_artwork.recv() => {
                 writer.send(&DeviceMessage::MissingArtwork(id)).await?;
+                continue;
+            }
+            _ = heartbeats.tick() => {
+                writer.send(&DeviceMessage::Heartbeat).await?;
                 continue;
             }
         };
@@ -96,7 +105,8 @@ async fn send_to_tray(
     }
 }
 
-/// Keeps what the Tray app reports in `state`. Artwork that Now Playing names
+/// Keeps what the Tray app reports in `state`, until the Tray app closes the
+/// connection or falls silent ([`Silence`]). Artwork that Now Playing names
 /// and the Device does not keep is asked for through `missing`, once.
 ///
 /// An Artwork that breaks the size contract does not get past
@@ -110,7 +120,15 @@ async fn receive_from_tray(
     let mut asked_for: Option<ArtworkId> = None;
     // The Artwork the Tray app said it cannot make.
     let mut unavailable: Option<ArtworkId> = None;
-    while let Some(message) = reader.recv().await? {
+    let mut silence = Silence::new();
+    loop {
+        let message = tokio::select! {
+            // Both are cancel-safe.
+            message = reader.recv() => message?,
+            () = silence.dead() => return Err(TrayLinkError::Silent),
+        };
+        silence.heard();
+        let Some(message) = message else { break };
         match message {
             TrayMessage::NowPlaying(current) => {
                 let id = current.as_ref().and_then(|now_playing| now_playing.artwork);
@@ -153,6 +171,8 @@ async fn receive_from_tray(
             TrayMessage::Volume(current) => {
                 state.volume.send_replace(current);
             }
+            // Its arrival is all that counts.
+            TrayMessage::Heartbeat => {}
         }
     }
     Ok(())

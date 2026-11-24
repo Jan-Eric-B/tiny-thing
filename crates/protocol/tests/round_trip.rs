@@ -94,7 +94,8 @@ fn tray_message_samples() -> Vec<TrayMessage> {
             TrayMessage::NowPlaying(_)
             | TrayMessage::Volume(_)
             | TrayMessage::Artwork(_)
-            | TrayMessage::ArtworkUnavailable(_) => {}
+            | TrayMessage::ArtworkUnavailable(_)
+            | TrayMessage::Heartbeat => {}
         }
     }
     let samples = vec![
@@ -142,6 +143,7 @@ fn tray_message_samples() -> Vec<TrayMessage> {
             muted: true,
         })),
         TrayMessage::Volume(None),
+        TrayMessage::Heartbeat,
     ];
     samples.iter().for_each(covered);
     samples
@@ -150,7 +152,9 @@ fn tray_message_samples() -> Vec<TrayMessage> {
 fn device_message_samples() -> Vec<DeviceMessage> {
     fn covered(message: &DeviceMessage) {
         match message {
-            DeviceMessage::Input(_) | DeviceMessage::MissingArtwork(_) => {}
+            DeviceMessage::Input(_)
+            | DeviceMessage::MissingArtwork(_)
+            | DeviceMessage::Heartbeat => {}
         }
     }
     let mut samples: Vec<DeviceMessage> = all_input_actions()
@@ -158,6 +162,7 @@ fn device_message_samples() -> Vec<DeviceMessage> {
         .map(DeviceMessage::Input)
         .collect();
     samples.push(DeviceMessage::MissingArtwork(ArtworkId(42)));
+    samples.push(DeviceMessage::Heartbeat);
     samples.iter().for_each(covered);
     samples
 }
@@ -168,7 +173,8 @@ fn daemon_message_samples() -> Vec<DaemonMessage> {
             DaemonMessage::NowPlaying(_)
             | DaemonMessage::Volume(_)
             | DaemonMessage::Artwork(_)
-            | DaemonMessage::ArtworkUnavailable(_) => {}
+            | DaemonMessage::ArtworkUnavailable(_)
+            | DaemonMessage::Connected(_) => {}
         }
     }
     let samples = vec![
@@ -185,6 +191,8 @@ fn daemon_message_samples() -> Vec<DaemonMessage> {
             muted: true,
         })),
         DaemonMessage::Volume(None),
+        DaemonMessage::Connected(true),
+        DaemonMessage::Connected(false),
     ];
     samples.iter().for_each(covered);
     samples

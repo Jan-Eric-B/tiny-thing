@@ -9,12 +9,15 @@
 //! A connection between the Tray app and the Device daemon starts with the
 //! [`Handshake`], exchanged over the same reader and writer that carry the
 //! messages afterwards; then the Tray app sends [`TrayMessage`]s and the
-//! Device daemon sends [`DeviceMessage`]s. The Device daemon and the Device
-//! app talk over a local socket with the messages in [`local`].
+//! Device daemon sends [`DeviceMessage`]s, among them a heartbeat every
+//! second, so that each side notices when the other is gone ([`Silence`]).
+//! The Device daemon and the Device app talk over a local socket with the
+//! messages in [`local`].
 
 mod artwork;
 mod frame;
 mod handshake;
+mod heartbeat;
 pub mod local;
 mod message;
 mod percent;
@@ -27,6 +30,7 @@ pub use artwork::{
 };
 pub use frame::{FrameError, MAX_FRAME_LEN, MessageReader, MessageWriter};
 pub use handshake::{HANDSHAKE_TIMEOUT, Handshake, HandshakeError};
+pub use heartbeat::{HEARTBEAT_INTERVAL, SILENT_INTERVALS, Silence, heartbeats};
 pub use message::{DeviceMessage, InputAction, NowPlaying, PlaybackState, TrayMessage, Volume};
 pub use percent::{AbovePercentRange, Percent};
 pub use progress::{MAX_DURATION, OutOfRateRange, PlaybackRate, Progress, ProgressError};

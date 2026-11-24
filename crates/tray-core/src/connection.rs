@@ -1,0 +1,157 @@
+//! The connection to the Device: No link, Link or Connected, and back again
+//! by itself after every drop.
+
+use crate::Session;
+use crate::link::{Link, LinkWatcher};
+use crate::media::MediaSource;
+use crate::volume::VolumeControl;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::sync::watch;
+
+/// How long to wait after each attempt before the next one, while in Link:
+/// after a failed attempt, and after a session that ended. So a Device
+/// daemon that ends every session at once (another Tray app replacing this
+/// one, say) is tried once a second, not at network speed.
+///
+/// An attempt itself takes up to [`CONNECT_TIMEOUT`](crate::CONNECT_TIMEOUT)
+/// for the TCP connect, so attempts to a Device that does not answer start
+/// every 1 to 2 seconds. A Device that accepts the connection but never
+/// answers the Handshake holds an attempt for up to
+/// [`HANDSHAKE_TIMEOUT`](protocol::HANDSHAKE_TIMEOUT) instead.
+pub const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// The state of the connection to the Device, as the tray icon shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConnectionState {
+    /// The computer sees no USB network to the Device; nothing is tried
+    /// until it appears.
+    NoLink,
+    /// The USB network to the Device is up, but no session runs over it;
+    /// the Tray core tries to start one every 1 to 2 seconds.
+    Link,
+    /// A session with the Device daemon runs: the Handshake has completed and
+    /// heartbeats flow.
+    Connected,
+}
+
+/// Keeps a session with the Device daemon at one address whenever the
+/// Device's USB network is there.
+#[derive(Debug)]
+pub struct Connection {
+    device: SocketAddr,
+    state: watch::Sender<ConnectionState>,
+}
+
+impl Connection {
+    /// A connection to the Device daemon at `device`, in No link until it
+    /// runs.
+    pub fn new(device: SocketAddr) -> Self {
+        Self {
+            device,
+            state: watch::Sender::new(ConnectionState::NoLink),
+        }
+    }
+
+    /// The address of the Device daemon.
+    pub fn device(&self) -> SocketAddr {
+        self.device
+    }
+
+    /// The state as it changes.
+    pub fn state(&self) -> watch::Receiver<ConnectionState> {
+        self.state.subscribe()
+    }
+
+    /// Connects whenever `link` reports the Device's USB network, and runs a
+    /// session that forwards `media` and `volume` to the Device until it
+    /// ends; then connects again. Never returns: the caller drops it to stop.
+    ///
+    /// No link: waits for the link without trying anything. Link: tries to
+    /// start a session at once (also the moment the link appears). Connected:
+    /// runs the session until the connection is lost, the Device daemon is
+    /// silent for 3 seconds, or the link goes. Each attempt, failed or ended,
+    /// is followed by [`RETRY_DELAY`] in Link before the next; the link going
+    /// ends an attempt, a session or the delay at once. No state waits for
+    /// the user.
+    ///
+    /// A `media` source that stops ends each session it is part of, so the
+    /// caller watches for that itself; this keeps going regardless.
+    pub async fn run<L, M, V>(&self, link: &L, media: &M, volume: &V) -> Infallible
+    where
+        L: LinkWatcher,
+        M: MediaSource,
+        V: VolumeControl,
+    {
+        let mut link = link.link();
+        let mut failures = 0_u32;
+        loop {
+            if *link.borrow_and_update() == Link::Absent {
+                self.enter(ConnectionState::NoLink);
+                becomes(&mut link, Link::Present).await;
+            }
+            self.enter(ConnectionState::Link);
+            tokio::select! {
+                () = self.attempt(media, volume, &mut failures) => {}
+                () = becomes(&mut link, Link::Absent) => {
+                    tracing::info!("the Device's USB network is gone");
+                }
+            }
+        }
+    }
+
+    /// One attempt: connects and runs a session until it ends, then waits
+    /// [`RETRY_DELAY`] in Link.
+    async fn attempt<M, V>(&self, media: &M, volume: &V, failures: &mut u32)
+    where
+        M: MediaSource,
+        V: VolumeControl,
+    {
+        match Session::connect(self.device).await {
+            Ok(session) => {
+                *failures = 0;
+                self.enter(ConnectionState::Connected);
+                match session.run(media, volume).await {
+                    Ok(()) => tracing::info!("Now Playing stopped; session ended"),
+                    Err(error) => {
+                        tracing::info!(%error, "the session with the Device daemon ended");
+                    }
+                }
+                self.enter(ConnectionState::Link);
+            }
+            Err(error) => {
+                *failures = failures.saturating_add(1);
+                // The first failure in a row says why; the retries that
+                // follow every second or two log at debug only.
+                if *failures == 1 {
+                    tracing::info!(device = %self.device, %error, "cannot start a session with the Device daemon; trying again");
+                } else {
+                    tracing::debug!(device = %self.device, %error, failures = *failures, "cannot start a session with the Device daemon");
+                }
+            }
+        }
+        tokio::time::sleep(RETRY_DELAY).await;
+    }
+
+    fn enter(&self, next: ConnectionState) {
+        self.state.send_if_modified(|state| {
+            if *state == next {
+                return false;
+            }
+            tracing::info!(state = ?next, "connection to the Device");
+            *state = next;
+            true
+        });
+    }
+}
+
+/// Finishes once the link is `wanted`, at once if it is already. A watcher
+/// that broke its contract and closed the channel keeps its last word: if
+/// that is not `wanted`, this never finishes, so a closed channel neither
+/// drops a running session nor starts attempts while the link is absent.
+async fn becomes(link: &mut watch::Receiver<Link>, wanted: Link) {
+    if link.wait_for(|link| *link == wanted).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}

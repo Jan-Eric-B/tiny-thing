@@ -18,6 +18,9 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 serde.workspace = true
+test-support.workspace = true
+# A paused clock for the heartbeat tests.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -12,7 +12,8 @@ use protocol::{
     ProtocolVersion, SoftwareVersion, TrayMessage,
 };
 use std::net::SocketAddr;
-use support::{PATIENCE, RecordingDeviceApp, start_device_daemon};
+use support::RecordingDeviceApp;
+use test_support::{PATIENCE, start_device_daemon};
 use tokio::net::{TcpListener, TcpStream};
 use tray_core::media::{FakeMediaSource, NowPlaying, PlaybackState};
 use tray_core::volume::FakeVolumeControl;

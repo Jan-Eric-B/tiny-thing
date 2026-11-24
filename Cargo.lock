@@ -1485,6 +1485,7 @@ dependencies = [
  "clap",
  "protocol",
  "serde",
+ "test-support",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -6782,6 +6783,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-support"
+version = "0.1.0"
+dependencies = [
+ "device-daemon",
+ "tokio",
+]
+
+[[package]]
 name = "text-size"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7221,6 +7230,7 @@ dependencies = [
  "fast_image_resize",
  "image",
  "protocol",
+ "test-support",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

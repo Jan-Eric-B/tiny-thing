@@ -9,7 +9,8 @@ mod support;
 
 use protocol::InputAction;
 use protocol::local::DaemonMessage;
-use support::{PATIENCE, RecordingDeviceApp, RunningDaemon, start_device_daemon};
+use support::RecordingDeviceApp;
+use test_support::{PATIENCE, RunningDaemon, start_device_daemon};
 use tray_core::Session;
 use tray_core::media::{FakeMediaSource, NowPlaying, PlaybackState, TransportControl};
 use tray_core::volume::{FakeVolumeControl, Percent, Step, Volume, VolumeControl, stepped};

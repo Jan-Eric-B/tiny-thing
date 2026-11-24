@@ -1,16 +1,20 @@
 //! The Tray core: all logic of the Tray app, with no UI and no platform code.
 //!
 //! The operating system reaches the Tray core only through the interfaces in
-//! [`media`] and [`volume`]; the Device is reached through a [`Session`] with the Device
-//! daemon (ADR-0003: the Device listens, the Tray app connects).
+//! [`media`], [`volume`] and [`link`]; the Device is reached through a
+//! [`Session`] with the Device daemon (ADR-0003: the Device listens, the Tray
+//! app connects), which a [`Connection`] starts again whenever one ends.
 
 mod artwork;
 mod artwork_supply;
+mod connection;
+pub mod link;
 pub mod media;
 mod session;
 pub mod volume;
 
-pub use session::{ConnectError, NOTHING_PLAYING_HOLD, Session, SessionError};
+pub use connection::{Connection, ConnectionState, RETRY_DELAY};
+pub use session::{CONNECT_TIMEOUT, ConnectError, NOTHING_PLAYING_HOLD, Session, SessionError};
 
 use protocol::SoftwareVersion;
 

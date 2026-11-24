@@ -124,6 +124,42 @@ component VolumeIndicator inherits Rectangle {
     }
 }
 
+// Says that the Device is not Connected to the computer: small, at the
+// bottom edge, in the same dark pill as the Volume indicator, so it reads as
+// a note rather than an alarm. The ring is open: nothing is broken, the
+// computer is just not there.
+component NotConnectedHint inherits Rectangle {
+    width: content.preferred-width;
+    height: 40px;
+    border-radius: self.height / 2;
+    background: #1a1a1ae6;
+
+    content := HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 20px;
+        spacing: 10px;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 12px;
+                height: 12px;
+                border-radius: self.width / 2;
+                border-width: 2px;
+                border-color: #ffffffb3;
+            }
+        }
+
+        Text {
+            text: "Not connected";
+            color: #ffffff;
+            font-size: 20px;
+            vertical-alignment: center;
+        }
+    }
+}
+
 // How far into the song playback is: a bar in the Accent with the position
 // and the duration below it. A tap on the bar seeks there, when the Media
 // session can seek; the bar's touch target is taller than the bar.
@@ -266,6 +302,9 @@ export component AppWindow inherits Window {
     in property <string> duration-text;
     // Whether a tap on the progress bar seeks.
     in property <bool> can-seek;
+    // Whether the Device is Connected to the Tray app; until it is, a hint
+    // says so.
+    in property <bool> connected;
 
     callback device-input(DeviceInput);
     callback touch-control(TouchControl);
@@ -467,6 +506,11 @@ export component AppWindow inherits Window {
             y: 24px;
             level: root.volume-level;
             muted: root.volume-muted;
+        }
+
+        if !root.connected: NotConnectedHint {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - 16px;
         }
     }
 }

@@ -1,6 +1,6 @@
 //! When to try again after failures in a row, for the Windows adapters that
-//! follow something (Now Playing, the Volume). Pure, so the schedule is
-//! tested without Windows.
+//! follow something (Now Playing, the Volume, the link to the Device). Pure,
+//! so the schedule is tested without Windows.
 
 use std::time::Duration;
 

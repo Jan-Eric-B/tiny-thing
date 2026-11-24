@@ -20,6 +20,11 @@ pub enum DaemonMessage {
     /// The Artwork with this id cannot be had: while Now Playing names it,
     /// the song shows as having no Artwork.
     ArtworkUnavailable(ArtworkId),
+    /// Whether the Device is Connected to the Tray app: `true` once a
+    /// Handshake has completed, `false` once that connection has ended
+    /// (closed, or silent for 3 seconds). Sent at once to every Device app
+    /// connection, then on every change.
+    Connected(bool),
 }
 
 /// A message from the Device app to the Device daemon.

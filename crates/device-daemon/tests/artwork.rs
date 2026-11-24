@@ -6,7 +6,7 @@
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
 
-use device_daemon::{ARTWORK_CACHE_LEN, DaemonConfig, DeviceDaemon};
+use device_daemon::ARTWORK_CACHE_LEN;
 use protocol::local::DaemonMessage;
 use protocol::{
     Artwork, ArtworkId, DeviceMessage, Handshake, Image, MessageReader, MessageWriter, NowPlaying,
@@ -16,11 +16,9 @@ use protocol::{
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::time::Duration;
+use test_support::{PATIENCE, start_device_daemon};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-
-/// How long a test waits for something that should happen at once.
-const PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long a test waits to be sure something does not happen.
 const QUIET: Duration = Duration::from_millis(200);
@@ -85,22 +83,6 @@ struct UncheckedArtwork {
     accent: Rgb,
 }
 
-async fn start_device_daemon() -> (SocketAddr, SocketAddr) {
-    let loopback_any_port = SocketAddr::from(([127, 0, 0, 1], 0));
-    let daemon = DeviceDaemon::bind(&DaemonConfig {
-        tray_address: loopback_any_port,
-        app_address: loopback_any_port,
-    })
-    .await
-    .unwrap();
-    let addresses = (
-        daemon.tray_address().unwrap(),
-        daemon.app_address().unwrap(),
-    );
-    tokio::spawn(daemon.run());
-    addresses
-}
-
 /// Stands in for the Tray app after the Handshake; `M` is what it sends.
 struct TrayApp<M = TrayMessage> {
     reader: MessageReader<OwnedReadHalf, DeviceMessage>,
@@ -123,14 +105,22 @@ impl<M: Serialize> TrayApp<M> {
         self.writer.send(&message).await.unwrap();
     }
 
+    /// The next message other than a heartbeat.
+    async fn next(&mut self) -> DeviceMessage {
+        loop {
+            let message = self.reader.recv().await.unwrap().unwrap();
+            if message != DeviceMessage::Heartbeat {
+                return message;
+            }
+        }
+    }
+
     /// The next Artwork the Device asks for, failing the test after
     /// [`PATIENCE`].
     async fn asked_for(&mut self) -> ArtworkId {
-        let message = tokio::time::timeout(PATIENCE, self.reader.recv())
+        let message = tokio::time::timeout(PATIENCE, self.next())
             .await
-            .expect("the Device asked for no Artwork")
-            .unwrap()
-            .unwrap();
+            .expect("the Device asked for no Artwork");
         match message {
             DeviceMessage::MissingArtwork(id) => id,
             other => panic!("expected a request for Artwork, got {other:?}"),
@@ -139,7 +129,7 @@ impl<M: Serialize> TrayApp<M> {
 
     /// Fails the test if the Device asks for anything within [`QUIET`].
     async fn asks_for_nothing(&mut self) {
-        if let Ok(message) = tokio::time::timeout(QUIET, self.reader.recv()).await {
+        if let Ok(message) = tokio::time::timeout(QUIET, self.next()).await {
             panic!("expected no request, got {message:?}");
         }
     }
@@ -211,7 +201,8 @@ impl DeviceApp {
 
 #[tokio::test]
 async fn artwork_the_device_does_not_have_is_asked_for_and_reaches_the_device_app() {
-    let (tray_address, app_address) = start_device_daemon().await;
+    let daemon = start_device_daemon().await;
+    let (tray_address, app_address) = (daemon.tray_address, daemon.app_address);
     let mut device_app = DeviceApp::connect(app_address).await;
     let mut tray_app = TrayApp::connect(tray_address).await;
 
@@ -224,7 +215,8 @@ async fn artwork_the_device_does_not_have_is_asked_for_and_reaches_the_device_ap
 
 #[tokio::test]
 async fn artwork_is_asked_for_once_however_often_now_playing_changes() {
-    let (tray_address, _app_address) = start_device_daemon().await;
+    let daemon = start_device_daemon().await;
+    let (tray_address, _app_address) = (daemon.tray_address, daemon.app_address);
     let mut tray_app = TrayApp::connect(tray_address).await;
 
     tray_app.send(playing("Teardrop", Some(1))).await;
@@ -246,7 +238,8 @@ async fn artwork_is_asked_for_once_however_often_now_playing_changes() {
 
 #[tokio::test]
 async fn artwork_the_device_keeps_is_not_asked_for_again() {
-    let (tray_address, app_address) = start_device_daemon().await;
+    let daemon = start_device_daemon().await;
+    let (tray_address, app_address) = (daemon.tray_address, daemon.app_address);
     let mut device_app = DeviceApp::connect(app_address).await;
     let mut tray_app = TrayApp::connect(tray_address).await;
     tray_app.play_new_artwork("Teardrop", 1).await;
@@ -262,7 +255,8 @@ async fn artwork_the_device_keeps_is_not_asked_for_again() {
 
 #[tokio::test]
 async fn the_device_keeps_artwork_across_tray_app_connections() {
-    let (tray_address, app_address) = start_device_daemon().await;
+    let daemon = start_device_daemon().await;
+    let (tray_address, app_address) = (daemon.tray_address, daemon.app_address);
     let mut device_app = DeviceApp::connect(app_address).await;
     let mut first = TrayApp::connect(tray_address).await;
     first.play_new_artwork("Teardrop", 1).await;
@@ -280,7 +274,8 @@ async fn the_device_keeps_artwork_across_tray_app_connections() {
 
 #[tokio::test]
 async fn the_device_keeps_only_the_last_few_artworks() {
-    let (tray_address, _app_address) = start_device_daemon().await;
+    let daemon = start_device_daemon().await;
+    let (tray_address, _app_address) = (daemon.tray_address, daemon.app_address);
     let mut tray_app = TrayApp::connect(tray_address).await;
     let count = u64::try_from(ARTWORK_CACHE_LEN).unwrap();
     for id in 1..=count + 1 {
@@ -296,7 +291,8 @@ async fn the_device_keeps_only_the_last_few_artworks() {
 
 #[tokio::test]
 async fn artwork_for_a_song_no_longer_playing_is_kept_but_not_shown() {
-    let (tray_address, app_address) = start_device_daemon().await;
+    let daemon = start_device_daemon().await;
+    let (tray_address, app_address) = (daemon.tray_address, daemon.app_address);
     let mut device_app = DeviceApp::connect(app_address).await;
     let mut tray_app = TrayApp::connect(tray_address).await;
     tray_app.send(playing("Teardrop", Some(1))).await;
@@ -314,7 +310,8 @@ async fn artwork_for_a_song_no_longer_playing_is_kept_but_not_shown() {
 
 #[tokio::test]
 async fn a_device_app_that_starts_late_still_gets_the_artwork() {
-    let (tray_address, app_address) = start_device_daemon().await;
+    let daemon = start_device_daemon().await;
+    let (tray_address, app_address) = (daemon.tray_address, daemon.app_address);
     let mut tray_app = TrayApp::connect(tray_address).await;
     tray_app.play_new_artwork("Teardrop", 1).await;
     DeviceApp::connect(app_address)
@@ -330,7 +327,8 @@ async fn a_device_app_that_starts_late_still_gets_the_artwork() {
 
 #[tokio::test]
 async fn artwork_the_tray_app_cannot_make_reaches_the_device_app_as_unavailable() {
-    let (tray_address, app_address) = start_device_daemon().await;
+    let daemon = start_device_daemon().await;
+    let (tray_address, app_address) = (daemon.tray_address, daemon.app_address);
     let mut device_app = DeviceApp::connect(app_address).await;
     let mut tray_app = TrayApp::connect(tray_address).await;
     tray_app.send(playing("Broken", Some(1))).await;
@@ -355,7 +353,8 @@ async fn artwork_the_tray_app_cannot_make_reaches_the_device_app_as_unavailable(
 
 #[tokio::test]
 async fn artwork_that_breaks_the_size_contract_is_dropped_before_it_is_kept() {
-    let (tray_address, app_address) = start_device_daemon().await;
+    let daemon = start_device_daemon().await;
+    let (tray_address, app_address) = (daemon.tray_address, daemon.app_address);
     let mut device_app = DeviceApp::connect(app_address).await;
     let mut broken = TrayApp::<UncheckedTrayMessage>::connect(tray_address).await;
     broken

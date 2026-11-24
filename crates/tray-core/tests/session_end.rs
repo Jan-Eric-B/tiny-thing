@@ -7,7 +7,8 @@
 mod support;
 
 use protocol::local::DaemonMessage;
-use support::{PATIENCE, RecordingDeviceApp, start_device_daemon};
+use support::RecordingDeviceApp;
+use test_support::{PATIENCE, start_device_daemon};
 use tray_core::media::{FakeMediaSource, NowPlaying, PlaybackState};
 use tray_core::volume::FakeVolumeControl;
 use tray_core::{Session, SessionError};

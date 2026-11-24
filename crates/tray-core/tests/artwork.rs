@@ -18,7 +18,8 @@ use protocol::{
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::time::Duration;
-use support::{PATIENCE, RecordingDeviceApp, RunningDaemon, start_device_daemon};
+use support::RecordingDeviceApp;
+use test_support::{PATIENCE, RunningDaemon, start_device_daemon};
 use tokio::net::TcpListener;
 use tray_core::Session;
 use tray_core::media::{Artwork, FakeMediaSource, NowPlaying, PlaybackState};
@@ -584,12 +585,16 @@ async fn the_tray_core_sends_artwork_only_when_the_device_asks_for_it() {
         .exchange(&mut reader, &mut writer)
         .await
         .unwrap();
-    let mut next = async || {
-        tokio::time::timeout(PATIENCE, reader.recv())
+    // The next message other than a heartbeat.
+    let mut next = async || loop {
+        let message = tokio::time::timeout(PATIENCE, reader.recv())
             .await
             .unwrap()
             .unwrap()
-            .unwrap()
+            .unwrap();
+        if message != TrayMessage::Heartbeat {
+            return message;
+        }
     };
 
     // Now Playing names the Artwork; the Volume follows; then nothing, for

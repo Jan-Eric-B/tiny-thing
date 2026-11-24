@@ -84,6 +84,8 @@ pub enum TrayMessage {
     /// session supplied cannot be read). The Device shows the song without
     /// Artwork rather than waiting for it.
     ArtworkUnavailable(ArtworkId),
+    /// The Tray app is still there ([`heartbeats`](crate::heartbeats)).
+    Heartbeat,
 }
 
 /// A message from the Device daemon to the Tray app, after the Handshake.
@@ -95,4 +97,6 @@ pub enum DeviceMessage {
     Input(InputAction),
     /// The Device does not have the Artwork of the current Now Playing.
     MissingArtwork(ArtworkId),
+    /// The Device daemon is still there ([`heartbeats`](crate::heartbeats)).
+    Heartbeat,
 }

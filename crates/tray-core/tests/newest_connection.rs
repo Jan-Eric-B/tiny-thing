@@ -11,7 +11,8 @@ use protocol::local::DaemonMessage;
 use protocol::{
     DeviceMessage, Handshake, MessageReader, MessageWriter, SoftwareVersion, TrayMessage,
 };
-use support::{PATIENCE, RecordingDeviceApp, start_device_daemon};
+use support::RecordingDeviceApp;
+use test_support::{PATIENCE, start_device_daemon};
 use tokio::net::TcpStream;
 use tray_core::Session;
 use tray_core::media::{FakeMediaSource, NowPlaying, PlaybackState};

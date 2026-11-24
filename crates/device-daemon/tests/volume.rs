@@ -5,19 +5,15 @@
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
 
-use device_daemon::{DaemonConfig, DeviceDaemon};
 use protocol::local::DaemonMessage;
 use protocol::{
     DeviceMessage, Handshake, MessageReader, MessageWriter, Percent, SoftwareVersion, TrayMessage,
     Volume,
 };
 use std::net::SocketAddr;
-use std::time::Duration;
+use test_support::{PATIENCE, start_device_daemon};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-
-/// How long a test waits for something that should happen at once.
-const PATIENCE: Duration = Duration::from_secs(5);
 
 /// A Volume of `level` percent, not muted. The one place a test builds a
 /// level.
@@ -26,24 +22,6 @@ fn volume(level: u8) -> Volume {
         level: Percent::try_from(level).unwrap(),
         muted: false,
     }
-}
-
-/// Starts a Device daemon on loopback ports; returns the Tray app address and
-/// the Device app address. The daemon stops with the test's runtime.
-async fn start_device_daemon() -> (SocketAddr, SocketAddr) {
-    let loopback_any_port = SocketAddr::from(([127, 0, 0, 1], 0));
-    let daemon = DeviceDaemon::bind(&DaemonConfig {
-        tray_address: loopback_any_port,
-        app_address: loopback_any_port,
-    })
-    .await
-    .unwrap();
-    let addresses = (
-        daemon.tray_address().unwrap(),
-        daemon.app_address().unwrap(),
-    );
-    tokio::spawn(daemon.run());
-    addresses
 }
 
 /// Stands in for the Tray app: connects, completes the Handshake and returns
@@ -95,7 +73,8 @@ async fn device_app_receives(app_address: SocketAddr, expected: &DaemonMessage) 
 
 #[tokio::test]
 async fn a_device_app_that_starts_late_still_gets_the_volume() {
-    let (tray_address, app_address) = start_device_daemon().await;
+    let daemon = start_device_daemon().await;
+    let (tray_address, app_address) = (daemon.tray_address, daemon.app_address);
     let (_tray_reader, mut tray_writer) = connect_tray_app(tray_address).await;
     tray_writer
         .send(&TrayMessage::Volume(Some(volume(42))))

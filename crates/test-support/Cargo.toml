@@ -1,0 +1,15 @@
+[package]
+name = "test-support"
+description = "Test helpers shared by the workspace's integration tests: a Device daemon on loopback ports and a paused clock kept still while messages travel. Used only as a dev-dependency."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+device-daemon.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "test-util", "time"] }
+
+[lints]
+workspace = true

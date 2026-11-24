@@ -1,11 +1,12 @@
 //! The local socket to the Device app.
 
-use crate::{Arrived, ArtworkNews, StateView, newest_connection};
+use crate::{Arrived, ArtworkNews, NOT_CONNECTED_HOLD, StateView, newest_connection};
 use protocol::local::{AppMessage, DaemonMessage};
 use protocol::{FrameError, InputAction, MessageReader, MessageWriter};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 
 #[derive(Debug, thiserror::Error)]
 enum AppLinkError {
@@ -42,7 +43,11 @@ async fn handle(
     }
 }
 
-/// Sends the current state at once, then every change.
+/// Sends the current state at once, then every change. Whether the Device is
+/// Connected goes out only when it changes, not each time a new Tray app
+/// connection replaces the one before; and that it is no longer Connected
+/// only once that has lasted [`NOT_CONNECTED_HOLD`], so the gap while a new
+/// connection replaces the old one never reaches the Device app.
 async fn send_to_app(
     writer: &mut MessageWriter<OwnedWriteHalf, DaemonMessage>,
     mut state: StateView,
@@ -50,8 +55,37 @@ async fn send_to_app(
     state.now_playing.mark_changed();
     state.volume.mark_changed();
     state.artwork.mark_changed();
+    state.sessions.mark_changed();
+    let mut told_connected = None;
+    // While `holding`, runs out when not Connected has lasted the hold.
+    let mut held = std::pin::pin!(tokio::time::sleep(NOT_CONNECTED_HOLD));
+    let mut holding = false;
     loop {
         let message = tokio::select! {
+            changed = state.sessions.changed() => {
+                changed.map_err(|_| AppLinkError::StateClosed)?;
+                let connected = *state.sessions.borrow_and_update() > 0;
+                if connected {
+                    holding = false;
+                } else if told_connected == Some(true) {
+                    // Told only if it lasts.
+                    if !holding {
+                        holding = true;
+                        held.as_mut().reset(Instant::now() + NOT_CONNECTED_HOLD);
+                    }
+                    continue;
+                }
+                if told_connected == Some(connected) {
+                    continue;
+                }
+                told_connected = Some(connected);
+                DaemonMessage::Connected(connected)
+            }
+            () = held.as_mut(), if holding => {
+                holding = false;
+                told_connected = Some(false);
+                DaemonMessage::Connected(false)
+            }
             changed = state.now_playing.changed() => {
                 changed.map_err(|_| AppLinkError::StateClosed)?;
                 DaemonMessage::NowPlaying(state.now_playing.borrow_and_update().as_ref().map(Arrived::now))

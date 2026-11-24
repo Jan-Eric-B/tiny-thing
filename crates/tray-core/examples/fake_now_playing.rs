@@ -3,7 +3,9 @@
 //! media player and without touching the computer's Volume. Transport
 //! controls from the Device are logged but change nothing, so an optimistic
 //! play/pause or seek on the Device falls back after a moment; Volume steps
-//! change the fake Volume, which the Device then shows:
+//! change the fake Volume, which the Device then shows. Like the Tray app,
+//! it connects again whenever the Device daemon comes back, and the link
+//! counts as always present, as for the Simulator:
 //!
 //! ```text
 //! cargo run -p device-daemon
@@ -18,7 +20,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::time::Instant;
-use tray_core::Session;
+use tray_core::Connection;
+use tray_core::link::{FakeLinkWatcher, Link};
 use tray_core::media::{Artwork, FakeMediaSource, NowPlaying, PlaybackState, Progress};
 use tray_core::volume::{FakeVolumeControl, Percent, Volume};
 
@@ -145,22 +148,12 @@ async fn main() -> ExitCode {
         muted: args.muted,
     });
 
-    let session = match Session::connect(args.device).await {
-        Ok(session) => session,
-        Err(error) => {
-            tracing::error!(device = %args.device, %error, "cannot start a session");
-            return ExitCode::FAILURE;
-        }
-    };
+    // Logs each state it enters.
+    let connection = Connection::new(args.device);
+    let link = FakeLinkWatcher::new(Link::Present);
 
     tokio::select! {
-        result = session.run(&media, &volume) => match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                tracing::error!(%error, "session ended");
-                ExitCode::FAILURE
-            }
-        },
+        never = connection.run(&link, &media, &volume) => match never {},
         _ = tokio::signal::ctrl_c() => ExitCode::SUCCESS,
     }
 }

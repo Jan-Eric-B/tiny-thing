@@ -6,6 +6,10 @@
 //! later is brought up to date at once (ADR-0004: the Device app may come and
 //! go, the Device daemon stays). It also keeps the last few Artworks and asks
 //! the Tray app only for Artwork it does not have.
+//!
+//! Both sides send heartbeats; a Tray app connection that has been silent for
+//! 3 seconds is ended, and the Device app is told whether the Device is
+//! Connected.
 
 mod app_link;
 mod artwork_cache;
@@ -17,6 +21,7 @@ use protocol::{Artwork, ArtworkId, InputAction, NowPlaying, SoftwareVersion, Vol
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
@@ -30,6 +35,15 @@ const INPUT_QUEUE: usize = 32;
 /// size, as badly compressed as QOI gets; real covers take a few hundred
 /// kilobytes), so these and the one shown take at most about 10 MB.
 pub const ARTWORK_CACHE_LEN: usize = 4;
+
+/// How long the Device app is not told that the Device is no longer
+/// Connected. A Tray app connection that replaces the one before ends that
+/// one as soon as it is accepted, and counts only once its own Handshake is
+/// done, so for that moment no connection counts; when Connected comes back
+/// within this time, the Device app never hears of the gap and its "not
+/// connected" hint does not flicker. Short enough that a real loss still
+/// shows on the Device promptly.
+pub const NOT_CONNECTED_HOLD: Duration = Duration::from_millis(500);
 
 /// The version of this Device daemon, stated in the Handshake.
 pub const DEVICE_DAEMON_VERSION: SoftwareVersion = SoftwareVersion::from_parts(
@@ -85,12 +99,17 @@ impl DeviceDaemon {
     /// Input actions are not kept: one that arrives while no Tray app is
     /// connected is dropped, so a later connection does not replay stale
     /// presses.
+    ///
+    /// Every Device app connection is told at once whether the Device is
+    /// Connected, then on every change; that it is no longer Connected only
+    /// once that has lasted [`NOT_CONNECTED_HOLD`].
     pub async fn run(self) {
         let state = State {
             now_playing: watch::Sender::new(None),
             volume: watch::Sender::new(None),
             artwork: watch::Sender::new(None),
             artworks: Arc::default(),
+            sessions: watch::Sender::new(0),
         };
         let app_view = state.subscribe();
         let (inputs, _) = broadcast::channel::<InputAction>(INPUT_QUEUE);
@@ -111,6 +130,12 @@ struct State {
     /// app ignores.
     artwork: watch::Sender<Option<ArtworkNews>>,
     artworks: Arc<Mutex<ArtworkCache>>,
+    /// How many Tray app connections have completed the Handshake and not
+    /// ended yet ([`ConnectedGuard`]); the Device is Connected while there is
+    /// one. A new connection ends the one before when it is accepted, so the
+    /// count can drop to none for the moment of its Handshake; the Device app
+    /// is told only of a drop that lasts [`NOT_CONNECTED_HOLD`].
+    sessions: watch::Sender<usize>,
 }
 
 /// A view of [`State`] that follows its changes.
@@ -119,6 +144,7 @@ struct StateView {
     now_playing: watch::Receiver<Option<Arrived>>,
     volume: watch::Receiver<Option<Volume>>,
     artwork: watch::Receiver<Option<ArtworkNews>>,
+    sessions: watch::Receiver<usize>,
 }
 
 /// Now Playing as the Tray app reported it, and when it arrived.
@@ -140,6 +166,20 @@ impl Arrived {
     /// position playback has got to since, not the one that arrived.
     fn now(&self) -> NowPlaying {
         self.now_playing.clone().aged(self.at.elapsed())
+    }
+}
+
+/// A Tray app connection that has completed the Handshake, counted in
+/// [`State::sessions`] until it is dropped, also when its task is aborted.
+#[derive(Debug)]
+struct ConnectedGuard {
+    sessions: watch::Sender<usize>,
+}
+
+impl Drop for ConnectedGuard {
+    fn drop(&mut self) {
+        self.sessions
+            .send_modify(|sessions| *sessions = sessions.saturating_sub(1));
     }
 }
 
@@ -170,6 +210,16 @@ impl State {
             now_playing: self.now_playing.subscribe(),
             volume: self.volume.subscribe(),
             artwork: self.artwork.subscribe(),
+            sessions: self.sessions.subscribe(),
+        }
+    }
+
+    /// A Tray app connection has completed the Handshake: the Device is
+    /// Connected until the returned guard is dropped.
+    fn connected(&self) -> ConnectedGuard {
+        self.sessions.send_modify(|sessions| *sessions += 1);
+        ConnectedGuard {
+            sessions: self.sessions.clone(),
         }
     }
 

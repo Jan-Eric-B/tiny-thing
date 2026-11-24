@@ -1,32 +1,62 @@
 //! The Tray shell: a Tauri app with an icon in the notification area and no
-//! window (so no taskbar entry either).
+//! window (so no taskbar entry either). The icon and its tooltip show the
+//! state of the connection to the Device.
 
+use crate::connection_icon;
 use crate::forwarding::{Stopped, forward_to_device};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tauri::async_runtime::{self, JoinHandle};
+use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{App, AppHandle};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+use tray_core::{Connection, ConnectionState};
 
 const QUIT: &str = "quit";
-const TOOLTIP: &str = "TinyThing";
 
 /// How long Quit waits for forwarding to remove its Windows event handlers.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Why the Tray app could not run.
+#[derive(Debug, thiserror::Error)]
+pub enum ShellError {
+    #[error(transparent)]
+    Tauri(#[from] tauri::Error),
+    /// The app icon is bundled with every build (`tauri.conf.json`); the tray
+    /// icon is made from it.
+    #[error("the app icon is not bundled")]
+    NoAppIcon,
+}
+
 /// Runs the Tray app until Quit is chosen from the tray icon's menu, then
 /// stops forwarding to the Device and returns the exit code Tauri reports.
 ///
-/// When forwarding stops before that, the tray icon's tooltip says why: the
-/// Tray app has no window, and a release build no console.
-pub fn run(device: SocketAddr) -> tauri::Result<i32> {
+/// The tray icon follows the connection to the Device. When forwarding stops
+/// before Quit, the icon shows No link and the tooltip says why: the Tray app
+/// has no window, and a release build no console.
+pub fn run(device: SocketAddr) -> Result<i32, ShellError> {
     let app = tauri::Builder::default().build(tauri::generate_context!())?;
-    let tray_icon = add_tray_icon(&app)?;
+    let app_icon = app
+        .default_window_icon()
+        .cloned()
+        .map(Image::to_owned)
+        .ok_or(ShellError::NoAppIcon)?;
+    let connection = Connection::new(device);
+    let state = connection.state();
+    let first = *state.borrow();
+    let tray_icon = add_tray_icon(&app, &app_icon, first)?;
+    let showing_state =
+        async_runtime::spawn(show_state(state, tray_icon.clone(), app_icon.clone()));
     let (quit, quit_requested) = oneshot::channel::<()>();
-    let forwarding = async_runtime::spawn(forward_to_device(device, quit_requested));
-    let shown = async_runtime::spawn(show_when_stopped(forwarding, tray_icon));
+    let forwarding = async_runtime::spawn(forward_to_device(connection, quit_requested));
+    let shown = async_runtime::spawn(show_when_stopped(
+        forwarding,
+        showing_state,
+        tray_icon,
+        app_icon,
+    ));
 
     let exit_code = app.run_return(|_, _| {});
 
@@ -40,29 +70,67 @@ pub fn run(device: SocketAddr) -> tauri::Result<i32> {
     Ok(exit_code)
 }
 
-fn add_tray_icon(app: &App) -> tauri::Result<TrayIcon> {
+fn add_tray_icon(
+    app: &App,
+    app_icon: &Image<'_>,
+    state: ConnectionState,
+) -> tauri::Result<TrayIcon> {
     let quit = MenuItem::with_id(app, QUIT, "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&quit])?;
-    let mut tray_icon = TrayIconBuilder::with_id("tiny-thing")
-        .tooltip(TOOLTIP)
+    TrayIconBuilder::with_id("tiny-thing")
+        .icon(state_icon(app_icon, state))
+        .tooltip(connection_icon::tooltip(state))
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app: &AppHandle, event| {
             if event.id().as_ref() == QUIT {
                 app.exit(0);
             }
-        });
-    match app.default_window_icon() {
-        Some(icon) => tray_icon = tray_icon.icon(icon.clone()),
-        None => tracing::warn!("no app icon bundled; the tray icon stays blank"),
-    }
-    tray_icon.build(app)
+        })
+        .build(app)
 }
 
-/// Waits for forwarding to end and, unless Quit ended it, logs why and puts
-/// the reason into the tray icon's tooltip.
-async fn show_when_stopped(forwarding: JoinHandle<Result<(), Stopped>>, tray_icon: TrayIcon) {
-    let reason = match forwarding.await {
+/// The app icon as the tray icon shows it in `state`.
+fn state_icon(app_icon: &Image<'_>, state: ConnectionState) -> Image<'static> {
+    let pixels = connection_icon::icon_pixels(app_icon.rgba(), state);
+    Image::new_owned(pixels, app_icon.width(), app_icon.height())
+}
+
+/// Shows each state of the connection in the tray icon and its tooltip,
+/// until the connection is gone.
+async fn show_state(
+    mut state: watch::Receiver<ConnectionState>,
+    tray_icon: TrayIcon,
+    app_icon: Image<'static>,
+) {
+    loop {
+        let current = *state.borrow_and_update();
+        if let Err(error) = tray_icon.set_icon(Some(state_icon(&app_icon, current))) {
+            tracing::warn!(%error, "cannot show the connection state in the tray icon");
+        }
+        if let Err(error) = tray_icon.set_tooltip(Some(connection_icon::tooltip(current))) {
+            tracing::warn!(%error, "cannot show the connection state in the tooltip");
+        }
+        if state.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Waits for forwarding to end and, unless Quit ended it, logs why, shows
+/// the No link icon (nothing is tried any more) and puts the reason into the
+/// tooltip, once the state no longer shows there (forwarding owns the
+/// connection, so it ends that too).
+async fn show_when_stopped(
+    forwarding: JoinHandle<Result<(), Stopped>>,
+    showing_state: JoinHandle<()>,
+    tray_icon: TrayIcon,
+    app_icon: Image<'static>,
+) {
+    let stopped = forwarding.await;
+    // Ends with the connection; an error only reports a panic there.
+    let _shown = showing_state.await;
+    let reason = match stopped {
         Ok(Ok(())) => return,
         Ok(Err(stopped)) => {
             tracing::error!(error = %stopped, "forwarding to the Device stopped");
@@ -73,8 +141,10 @@ async fn show_when_stopped(forwarding: JoinHandle<Result<(), Stopped>>, tray_ico
             "stopped after an internal error"
         }
     };
-    let tooltip = format!("{TOOLTIP}: {reason}, restart to retry");
-    if let Err(error) = tray_icon.set_tooltip(Some(tooltip)) {
+    if let Err(error) = tray_icon.set_icon(Some(state_icon(&app_icon, ConnectionState::NoLink))) {
+        tracing::warn!(%error, "cannot show in the tray icon that forwarding stopped");
+    }
+    if let Err(error) = tray_icon.set_tooltip(Some(connection_icon::stopped_tooltip(reason))) {
         tracing::warn!(%error, "cannot show why forwarding stopped");
     }
 }

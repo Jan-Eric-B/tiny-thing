@@ -4,7 +4,6 @@
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
 
-use device_daemon::{DaemonConfig, DeviceDaemon};
 use protocol::local::DaemonMessage;
 use protocol::{
     DeviceMessage, Handshake, MessageReader, MessageWriter, NowPlaying, PlaybackRate,
@@ -12,11 +11,9 @@ use protocol::{
 };
 use std::net::SocketAddr;
 use std::time::Duration;
+use test_support::{PATIENCE, start_device_daemon};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-
-/// How long a test waits for something that should happen at once.
-const PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long the Now Playing waits in the Device daemon before the Device
 /// app starts.
@@ -40,24 +37,6 @@ fn teardrop(playback: PlaybackState) -> NowPlaying {
     }
 }
 
-/// Starts a Device daemon on loopback ports; returns the Tray app address and
-/// the Device app address. The daemon stops with the test's runtime.
-async fn start_device_daemon() -> (SocketAddr, SocketAddr) {
-    let loopback_any_port = SocketAddr::from(([127, 0, 0, 1], 0));
-    let daemon = DeviceDaemon::bind(&DaemonConfig {
-        tray_address: loopback_any_port,
-        app_address: loopback_any_port,
-    })
-    .await
-    .unwrap();
-    let addresses = (
-        daemon.tray_address().unwrap(),
-        daemon.app_address().unwrap(),
-    );
-    tokio::spawn(daemon.run());
-    addresses
-}
-
 /// Stands in for the Tray app: connects, completes the Handshake and returns
 /// the reader and writer for the messages after it.
 async fn connect_tray_app(
@@ -79,7 +58,8 @@ async fn connect_tray_app(
 /// Reports `now_playing` to a Device daemon, waits [`WAITED`], then starts
 /// a Device app and returns the position of the first Now Playing it gets.
 async fn position_shown_by_a_late_device_app(now_playing: NowPlaying) -> Duration {
-    let (tray_address, app_address) = start_device_daemon().await;
+    let daemon = start_device_daemon().await;
+    let (tray_address, app_address) = (daemon.tray_address, daemon.app_address);
     let (_tray_reader, mut tray_writer) = connect_tray_app(tray_address).await;
     tray_writer
         .send(&TrayMessage::NowPlaying(Some(now_playing)))

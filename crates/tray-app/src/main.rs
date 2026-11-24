@@ -6,11 +6,15 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod connection_icon;
+#[cfg(windows)]
 mod forwarding;
 #[cfg(windows)]
 mod retry;
 #[cfg(windows)]
 mod shell;
+#[cfg(windows)]
+mod windows_link;
 #[cfg(windows)]
 mod windows_media;
 #[cfg(windows)]
@@ -22,7 +26,9 @@ use std::process::ExitCode;
 #[derive(Debug, clap::Parser)]
 #[command(version)]
 struct Args {
-    /// Address of the Device daemon: localhost for the Simulator.
+    /// Address of the Device daemon: localhost for the Simulator, whose link
+    /// is always present; otherwise the Device's address on its USB network,
+    /// which is tried only while the computer has an address in its subnet.
     #[arg(long, default_value_t = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, protocol::DEVICE_PORT)))]
     device: std::net::SocketAddr,
 }

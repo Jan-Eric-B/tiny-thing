@@ -8,7 +8,7 @@ use crate::media::{ControlError, MediaSource, NowPlaying, TransportControl};
 use crate::volume::{Step, Volume, VolumeControl, VolumeError};
 use protocol::{
     ArtworkId, DeviceMessage, FrameError, Handshake, HandshakeError, InputAction, MessageReader,
-    MessageWriter, TrayMessage,
+    MessageWriter, SILENT_INTERVALS, Silence, TrayMessage,
 };
 use std::convert::Infallible;
 use std::io;
@@ -43,11 +43,19 @@ pub const NOTHING_PLAYING_HOLD: Duration = Duration::from_millis(500);
 /// already shows the right second.
 const POSITION_TOLERANCE: Duration = Duration::from_secs(1);
 
+/// How long opening the TCP connection to the Device daemon may take. Over
+/// the USB network it takes a millisecond; a Device that is there but does
+/// not answer (still booting, say) would otherwise hold an attempt for as
+/// long as the operating system keeps trying, about 20 seconds on Windows.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Why no session could be started.
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectError {
     #[error("cannot reach the Device daemon: {0}")]
     Io(#[from] io::Error),
+    #[error("the Device daemon did not accept the connection within {CONNECT_TIMEOUT:?}")]
+    TimedOut,
     #[error("Handshake with the Device daemon failed: {0}")]
     Handshake(#[from] HandshakeError),
 }
@@ -61,6 +69,11 @@ pub enum SessionError {
     /// Linux often closes it), so all of them end up here.
     #[error("the connection to the Device daemon is gone")]
     DeviceGone,
+    /// The connection still looks open, but the Device daemon has sent
+    /// nothing, not even a heartbeat, for [`SILENT_INTERVALS`] heartbeat
+    /// intervals: it hangs, or is behind a USB network that is gone.
+    #[error("the Device daemon has been silent for {SILENT_INTERVALS} heartbeat intervals")]
+    Silent,
     /// The connection is still there, but a message could not be sent or the
     /// Device daemon sent one that cannot be read.
     #[error(transparent)]
@@ -100,9 +113,14 @@ impl Session {
     ///
     /// A protocol version mismatch is reported as
     /// [`HandshakeError::ProtocolMismatch`], a Device daemon that does not
-    /// answer in time as [`HandshakeError::TimedOut`].
+    /// answer the Handshake in time as [`HandshakeError::TimedOut`], and one
+    /// that does not accept the connection within [`CONNECT_TIMEOUT`] as
+    /// [`ConnectError::TimedOut`].
     pub async fn connect(device: SocketAddr) -> Result<Self, ConnectError> {
-        let (read, write) = TcpStream::connect(device).await?.into_split();
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(device))
+            .await
+            .map_err(|_| ConnectError::TimedOut)??;
+        let (read, write) = stream.into_split();
         let mut reader = MessageReader::new(read);
         let mut writer = MessageWriter::new(write);
         let device_handshake = Handshake::current(TRAY_APP_VERSION)
@@ -129,19 +147,21 @@ impl Session {
     /// Device, and the Device's input actions to `media`'s transport controls
     /// and to `volume`, until the session ends.
     ///
-    /// Ends with `Ok(())` when `media` stops, and with
-    /// [`SessionError::DeviceGone`] when the connection to the Device daemon
-    /// is lost. A transport control or Volume step that fails is logged and
-    /// does not end the session: the next Now Playing or Volume shows the
-    /// Device what actually happened.
+    /// Sends a heartbeat every second, and ends with `Ok(())` when `media`
+    /// stops, with [`SessionError::DeviceGone`] when the connection to the
+    /// Device daemon is lost, and with [`SessionError::Silent`] when the
+    /// Device daemon has sent nothing for 3 seconds. A transport control or
+    /// Volume step that fails is logged and does not end the session: the
+    /// next Now Playing or Volume shows the Device what actually happened.
     ///
     /// Transport controls run one after the other, apart from reading the
     /// Device, so a slow player does not hold up the Device's other messages.
     /// While one runs, one more may wait ([`WaitingControl`]); further ones
     /// are dropped, since a press is meant for now, not for whenever the
     /// player is done, except that a seek replaces a seek that waits: the
-    /// last tap on the progress bar is where the user wants to be. Volume steps run one after the other too, apart from
-    /// the transport controls, so a slow player does not hold them up.
+    /// last tap on the progress bar is where the user wants to be. Volume
+    /// steps run one after the other too, apart from the transport controls,
+    /// so a slow player does not hold them up.
     pub async fn run<M: MediaSource, V: VolumeControl>(
         self,
         media: &M,
@@ -189,12 +209,13 @@ struct Changes {
     wanted_artwork: mpsc::Receiver<ArtworkId>,
 }
 
-/// Sends the current Now Playing and Volume at once, then every change, and
-/// the Artwork of Now Playing when the Device asks for it. Nothing playing
-/// after something playing goes out only once it has lasted
-/// [`NOTHING_PLAYING_HOLD`] ([`Told`]). A change of position alone goes out
-/// only when it is more than [`POSITION_TOLERANCE`] from where the Device
-/// has got to by itself ([`Sent`]).
+/// Sends the current Now Playing and Volume at once, then every change, the
+/// Artwork of Now Playing when the Device asks for it, and a heartbeat every
+/// second ([`protocol::heartbeats`]). Nothing playing after something
+/// playing goes out only once it has lasted [`NOTHING_PLAYING_HOLD`]
+/// ([`Told`]). A change of position alone goes out only when it is more than
+/// [`POSITION_TOLERANCE`] from where the Device has got to by itself
+/// ([`Sent`]).
 ///
 /// Artwork is prepared off this loop ([`ArtworkSupply`]), so Now Playing and
 /// the Volume never wait for it.
@@ -211,6 +232,7 @@ async fn send_to_device(
     volume.mark_changed();
     let mut artwork = ArtworkSupply::new(artwork::prepare);
     let mut told = Told::default();
+    let mut heartbeats = protocol::heartbeats();
     loop {
         let message = tokio::select! {
             changed = now_playing.changed() => {
@@ -249,6 +271,7 @@ async fn send_to_device(
                 Some(answer) => answer,
                 None => continue,
             },
+            _ = heartbeats.tick() => TrayMessage::Heartbeat,
         };
         writer.send(&message).await?;
     }
@@ -361,13 +384,24 @@ fn route(action: InputAction) -> Route {
 
 /// Passes each input action from the Device on to [`carry_out`] or
 /// [`adjust`], dropping it when they have no room for it, and each request for
-/// Artwork on to [`send_to_device`].
+/// Artwork on to [`send_to_device`], until the Device daemon closes the
+/// connection or falls silent ([`Silence`]).
 async fn receive_from_device(
     reader: &mut MessageReader<OwnedReadHalf, DeviceMessage>,
     routes: Routes<'_>,
 ) -> Result<(), SessionError> {
-    while let Some(message) = reader.recv().await? {
+    let mut silence = Silence::new();
+    loop {
+        let message = tokio::select! {
+            // Both are cancel-safe.
+            message = reader.recv() => message?,
+            () = silence.dead() => return Err(SessionError::Silent),
+        };
+        silence.heard();
+        let Some(message) = message else { break };
         match message {
+            // Its arrival is all that counts.
+            DeviceMessage::Heartbeat => {}
             DeviceMessage::Input(action) => {
                 tracing::debug!(?action, "input action from the Device");
                 let handed_over = match route(action) {

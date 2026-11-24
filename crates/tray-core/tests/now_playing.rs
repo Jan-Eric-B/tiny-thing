@@ -9,7 +9,8 @@ mod support;
 use protocol::PlaybackRate;
 use protocol::local::DaemonMessage;
 use std::time::Duration;
-use support::{PATIENCE, RecordingDeviceApp, RunningDaemon, start_device_daemon};
+use support::RecordingDeviceApp;
+use test_support::{RunningDaemon, keep_clock_still, start_device_daemon};
 use tokio::time::Instant;
 use tray_core::media::{FakeMediaSource, NowPlaying, PlaybackState, Progress};
 use tray_core::volume::FakeVolumeControl;
@@ -133,21 +134,6 @@ async fn pausing_and_playing_reach_the_device_app() {
     device_app
         .wait_for(&shown("Teardrop", "Massive Attack"))
         .await;
-}
-
-/// Keeps a paused clock still while messages travel over the loopback
-/// connections, so it moves only by `tokio::time::advance`, until the
-/// returned sender is dropped. On its own, Tokio moves a paused clock to the
-/// next timer whenever the runtime waits, also for I/O, which would let the
-/// hold run out by itself. A running blocking task keeps it still; this one
-/// lets go after [`PATIENCE`] of real time, so a test waiting for something
-/// that never comes still fails instead of hanging.
-fn keep_clock_still() -> std::sync::mpsc::Sender<()> {
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    tokio::task::spawn_blocking(move || {
-        let _ = released.recv_timeout(PATIENCE);
-    });
-    release
 }
 
 /// A Device daemon with a recording Device app and a running session that

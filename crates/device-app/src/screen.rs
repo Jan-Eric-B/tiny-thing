@@ -126,7 +126,8 @@ impl Screen {
         self.state.progress_tick.running()
     }
 
-    /// Updates the screen for `message`.
+    /// Updates the screen for `message`. Until a message says that the
+    /// Device is Connected, the screen says that it is not.
     pub fn show(&self, message: DaemonMessage) {
         match message {
             DaemonMessage::NowPlaying(now_playing) => {
@@ -175,6 +176,7 @@ impl Screen {
                 self.state.unavailable.set(Some(id));
                 self.state.show_artwork();
             }
+            DaemonMessage::Connected(connected) => self.state.window.set_connected(connected),
         }
     }
 }

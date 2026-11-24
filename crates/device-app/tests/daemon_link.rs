@@ -92,3 +92,32 @@ async fn input_actions_from_while_the_device_daemon_was_away_are_dropped() {
         "only the press made while connected arrives"
     );
 }
+
+#[tokio::test]
+async fn losing_the_device_daemon_counts_as_not_connected() {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let (_actions, pending_actions) = mpsc::channel(8);
+    let (received, mut messages) = mpsc::unbounded_channel();
+    tokio::spawn(daemon_link::run(
+        listener.local_addr().unwrap(),
+        pending_actions,
+        move |message| match received.send(message) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(_) => ControlFlow::Break(()),
+        },
+    ));
+    let (stream, _) = listener.accept().await.unwrap();
+    let (_read, write) = stream.into_split();
+    let mut writer = MessageWriter::<_, DaemonMessage>::new(write);
+    writer.send(&DaemonMessage::Connected(true)).await.unwrap();
+    let first = tokio::time::timeout(PATIENCE, messages.recv()).await;
+    assert_eq!(first.unwrap(), Some(DaemonMessage::Connected(true)));
+
+    // The Device daemon goes away (it crashed, or restarts).
+    drop((writer, _read, listener));
+
+    let next = tokio::time::timeout(PATIENCE, messages.recv()).await;
+    assert_eq!(next.unwrap(), Some(DaemonMessage::Connected(false)));
+}

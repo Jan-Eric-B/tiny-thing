@@ -1,50 +1,13 @@
-//! Seam 1 harness: the real Device daemon on loopback ports, with a recording
-//! stand-in for the Device app on its local socket.
+//! Seam 1 harness: a recording stand-in for the Device app on the Device
+//! daemon's local socket. The Device daemon itself and the paused-clock
+//! helpers are in `test-support`.
 
-use device_daemon::{DaemonConfig, DeviceDaemon};
 use protocol::local::{AppMessage, DaemonMessage};
 use protocol::{InputAction, MessageReader, MessageWriter};
 use std::net::SocketAddr;
-use std::time::Duration;
+use test_support::PATIENCE;
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::task::JoinHandle;
-
-/// How long a test waits for something that should happen at once.
-pub const PATIENCE: Duration = Duration::from_secs(5);
-
-/// A Device daemon running in the test process.
-pub struct RunningDaemon {
-    pub tray_address: SocketAddr,
-    pub app_address: SocketAddr,
-    task: JoinHandle<()>,
-}
-
-impl Drop for RunningDaemon {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-pub async fn start_device_daemon() -> RunningDaemon {
-    let loopback_any_port = SocketAddr::from(([127, 0, 0, 1], 0));
-    let daemon = DeviceDaemon::bind(&DaemonConfig {
-        tray_address: loopback_any_port,
-        app_address: loopback_any_port,
-    })
-    .await
-    .unwrap();
-    let tray_address = daemon.tray_address().unwrap();
-    let app_address = daemon.app_address().unwrap();
-    let task = tokio::spawn(async move {
-        daemon.run().await;
-    });
-    RunningDaemon {
-        tray_address,
-        app_address,
-        task,
-    }
-}
 
 /// Stands in for the Device app: connects to the Device daemon's local socket,
 /// records every message it receives and sends input actions on request.
