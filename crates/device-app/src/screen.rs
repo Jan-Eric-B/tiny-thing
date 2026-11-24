@@ -1,11 +1,12 @@
 //! The screen: shows what the Device daemon sends and turns dial, button and
 //! touch input into input actions.
 
+use crate::artworks::{Artworks, Shown, TakenIn};
 use crate::play_pause::PlayPause;
 use crate::progress::Progress;
-use crate::{AppWindow, input};
+use crate::{AppWindow, Look, Motion, input};
 use protocol::local::DaemonMessage;
-use protocol::{Artwork, ArtworkId, ImageError, InputAction, PlaybackState, Volume};
+use protocol::{Artwork, ArtworkId, ImageError, InputAction, NowPlaying, PlaybackState, Volume};
 use slint::{Color, ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -33,6 +34,44 @@ pub const OPTIMISTIC_HOLD: Duration = Duration::from_secs(3);
 /// change.
 pub const VOLUME_INDICATOR_HOLD: Duration = Duration::from_millis(1500);
 
+/// How long a new song waits for its own Artwork, the screen showing what
+/// it showed before, so that it fades in once with that Artwork: neither
+/// over the previous song's image nor over an empty Artwork box. One wait
+/// covers both steps, counted from the new song's first Now Playing: until
+/// a Now Playing of it names Artwork of its own (players report a new title
+/// before its image, with the previous image or none meanwhile), and until
+/// that Artwork is here (the Device daemon may have to ask the Tray app for
+/// it). After this long the song shows as it is: with the previous image if
+/// that is what it names (the next song of an album with the same cover),
+/// without Artwork if it names none, or with the empty box while its
+/// Artwork is on its way, which then fades in when it arrives.
+///
+/// Measured (tickets 05 and 18): a browser's YouTube hover preview names
+/// its image 30 to 60 ms after its title, TIDAL about 216 ms after; the
+/// round trip for Artwork the Device daemon does not keep (it asks, the
+/// Tray app prepares the Artwork, the Device app decodes it) took 17 to
+/// 34 ms in the Simulator with release builds. 300 ms covers a TIDAL song
+/// change with room for the real Device's slower link and CPU. The price:
+/// a new song that names no Artwork of its own (none, or the next song of
+/// an album with the same cover) shows 300 ms after the change. Debug
+/// builds optimise the dependencies (`[profile.dev.package."*"]` in the
+/// workspace `Cargo.toml`), which brings their round trip to about 0.27 s,
+/// the edge of this wait, so the empty box can still show now and then in
+/// a debug build.
+pub const ARTWORK_WAIT: Duration = Duration::from_millis(300);
+
+/// How far a song change's fade may have got for a further change to join
+/// it: Artwork that arrives just after [`ARTWORK_WAIT`] ran out (so the
+/// empty box never shows in full), or a new song during the fade whose
+/// wait ends while the fade still runs. Later, the further change starts a
+/// fade of its own from what is shown, so it never all but jumps in with
+/// the little that is left of the running fade.
+pub const JOIN_FADE_BEFORE: f32 = 0.5;
+
+/// How soon to look again whether a fade has ended, should its time be up
+/// before its last frame.
+const FADE_END_RECHECK: Duration = Duration::from_millis(16);
+
 /// The screen of one window. Lives on the UI thread.
 ///
 /// Input on the window acts only while the `Screen` exists, so keep it for as
@@ -50,28 +89,97 @@ struct State {
     volume: Cell<Option<Volume>>,
     /// Hides the Volume indicator once the Volume rests.
     volume_hold: Timer,
-    /// The Artwork Now Playing names; `None` when it names none or nothing
-    /// plays.
-    artwork_id: Cell<Option<ArtworkId>>,
-    /// The Artwork last received, ready to draw. Only one is kept: the
-    /// Device daemon keeps the others.
-    artwork: RefCell<Option<DrawnArtwork>>,
-    /// The Artwork last reported as not to be had (or that could not be
-    /// drawn); Now Playing that names it shows as having no Artwork.
-    unavailable: Cell<Option<ArtworkId>>,
+    /// The Artworks held, ready to draw. During a song change the window's
+    /// `previous` look holds the previous song's images too, until the fade
+    /// ends.
+    artworks: RefCell<Artworks<DrawnArtwork>>,
+    /// The song shown, for telling whether a Now Playing is a new song.
+    on_screen: RefCell<OnScreen>,
+    /// A new song waiting for its own Artwork ([`ARTWORK_WAIT`]); only its
+    /// play/pause shows yet.
+    awaited: RefCell<Option<Awaited>>,
+    /// Ends the wait for `awaited`'s Artwork.
+    artwork_wait: Timer,
     /// `None` while nothing plays or Now Playing has no duration.
     progress: RefCell<Option<Progress>>,
     /// Moves the progress bar on while playing.
     progress_tick: Timer,
     /// Ends a seek on the Device that the Tray app did not confirm.
     seek_hold: Timer,
+    /// Lets go of the previous look once its fade has ended.
+    fade_end: Timer,
     clock: Box<dyn Fn() -> Instant>,
     send: Box<dyn Fn(InputAction)>,
 }
 
+/// A Now Playing waiting for its Artwork.
+struct Awaited {
+    now_playing: NowPlaying,
+    /// When `now_playing` arrived, as of which its position holds.
+    received: Instant,
+    /// When the wait began; a Now Playing replacing the awaited one waits
+    /// no longer than the first did.
+    since: Instant,
+}
+
+/// What the screen shows of Now Playing, as far as telling a new song's own
+/// Artwork from the previous song's goes.
+#[derive(Debug, Default)]
+enum OnScreen {
+    /// Nothing yet since the Device app started: the first Now Playing is
+    /// the one the Device daemon kept, a song change settled already, so it
+    /// waits only for Artwork that is not here.
+    #[default]
+    NotYet,
+    Nothing {
+        /// The Artwork of the song shown before, which a player may still
+        /// name for the next song, as it does while a song is shown.
+        last_artwork: Option<ArtworkId>,
+    },
+    Song {
+        title: String,
+        artist: String,
+    },
+}
+
+impl OnScreen {
+    /// What the screen shows once it shows `now_playing`, after what it
+    /// shows now (`self`), whose song names `named`.
+    fn after(&self, now_playing: Option<&NowPlaying>, named: Option<ArtworkId>) -> Self {
+        match (now_playing, self) {
+            (Some(now_playing), _) => Self::Song {
+                title: now_playing.title.clone(),
+                artist: now_playing.artist.clone(),
+            },
+            (None, Self::Nothing { last_artwork }) => Self::Nothing {
+                last_artwork: *last_artwork,
+            },
+            (None, Self::NotYet | Self::Song { .. }) => Self::Nothing {
+                last_artwork: named,
+            },
+        }
+    }
+
+    /// Whether `now_playing` is another song than the one shown that names
+    /// no Artwork of its own yet: none, or the one the song shown names
+    /// (`named`), or, while nothing shows, the one shown last.
+    fn awaits_own_artwork(&self, now_playing: &NowPlaying, named: Option<ArtworkId>) -> bool {
+        let previous_artwork = match self {
+            Self::NotYet => return false,
+            Self::Song { title, artist }
+                if *title == now_playing.title && *artist == now_playing.artist =>
+            {
+                return false;
+            }
+            Self::Song { .. } => named,
+            Self::Nothing { last_artwork } => *last_artwork,
+        };
+        now_playing.artwork.is_none() || now_playing.artwork == previous_artwork
+    }
+}
+
 /// An Artwork decoded for drawing.
 struct DrawnArtwork {
-    id: ArtworkId,
     image: Image,
     backdrop: Image,
     accent: Color,
@@ -96,12 +204,14 @@ impl Screen {
             hold: Timer::default(),
             volume: Cell::new(None),
             volume_hold: Timer::default(),
-            artwork_id: Cell::new(None),
-            artwork: RefCell::new(None),
-            unavailable: Cell::new(None),
+            artworks: RefCell::new(Artworks::default()),
+            on_screen: RefCell::new(OnScreen::NotYet),
+            awaited: RefCell::new(None),
+            artwork_wait: Timer::default(),
             progress: RefCell::new(None),
             progress_tick: Timer::default(),
             seek_hold: Timer::default(),
+            fade_end: Timer::default(),
             clock: Box::new(clock),
             send: Box::new(send),
         });
@@ -127,54 +237,38 @@ impl Screen {
     }
 
     /// Updates the screen for `message`. Until a message says that the
-    /// Device is Connected, the screen says that it is not.
+    /// Device is Connected, the screen says that it is not. A message that
+    /// changes the Artwork, Backdrop, title or artist shown fades them in
+    /// ([`State::change_look`]); everything else changes at once. A new
+    /// song waits for its own Artwork first ([`State::report_now_playing`]).
     pub fn show(&self, message: DaemonMessage) {
         match message {
-            DaemonMessage::NowPlaying(now_playing) => {
-                let window = &self.state.window;
-                window.set_has_now_playing(now_playing.is_some());
-                self.state.artwork_id.set(
-                    now_playing
-                        .as_ref()
-                        .and_then(|now_playing| now_playing.artwork),
-                );
-                self.state.show_artwork();
-                let (title, artist, playback, progress) = now_playing
-                    .map(|now_playing| {
-                        (
-                            now_playing.title,
-                            now_playing.artist,
-                            now_playing.playback,
-                            now_playing.progress,
-                        )
-                    })
-                    .unwrap_or((String::new(), String::new(), PlaybackState::Paused, None));
-                let same_song = window.get_now_playing_title() == title.as_str()
-                    && window.get_now_playing_artist() == artist.as_str();
-                window.set_now_playing_title(title.into());
-                window.set_now_playing_artist(artist.into());
-                // The holds keep running: should this report end an
-                // optimistic state, the expiry later changes nothing.
-                self.state.play_pause.borrow_mut().report(playback);
-                self.state.report_progress(progress, playback, same_song);
-                self.state.show_play_pause();
-            }
+            DaemonMessage::NowPlaying(now_playing) => self.state.report_now_playing(now_playing),
             DaemonMessage::Volume(volume) => self.state.report_volume(volume),
             DaemonMessage::Artwork(artwork) => {
-                match DrawnArtwork::decode(&artwork) {
-                    Ok(drawn) => {
-                        self.state.artwork.replace(Some(drawn));
+                let id = artwork.id();
+                let decoding = Instant::now();
+                let taken = self
+                    .state
+                    .artworks
+                    .borrow_mut()
+                    .take_in(id, || DrawnArtwork::decode(&artwork));
+                match taken {
+                    Ok(TakenIn::Drawn) => tracing::debug!(
+                        ?id,
+                        decode_ms = decoding.elapsed().as_millis(),
+                        "Artwork from the Device daemon"
+                    ),
+                    Ok(TakenIn::HeldAlready) => {
+                        tracing::debug!(?id, "Artwork from the Device daemon, held already");
                     }
-                    Err(error) => {
-                        tracing::warn!(id = ?artwork.id(), %error, "cannot draw the Artwork");
-                        self.state.unavailable.set(Some(artwork.id()));
-                    }
+                    Err(error) => tracing::warn!(?id, %error, "cannot draw the Artwork"),
                 }
-                self.state.show_artwork();
+                self.state.artwork_news(id);
             }
             DaemonMessage::ArtworkUnavailable(id) => {
-                self.state.unavailable.set(Some(id));
-                self.state.show_artwork();
+                self.state.artworks.borrow_mut().take_in_unavailable(id);
+                self.state.artwork_news(id);
             }
             DaemonMessage::Connected(connected) => self.state.window.set_connected(connected),
         }
@@ -185,7 +279,6 @@ impl DrawnArtwork {
     fn decode(artwork: &Artwork) -> Result<Self, ImageError> {
         let protocol::Rgb { r, g, b } = artwork.accent();
         Ok(Self {
-            id: artwork.id(),
             image: slint_image(artwork.image())?,
             backdrop: slint_image(artwork.backdrop())?,
             accent: Color::from_rgb_u8(r, g, b),
@@ -286,27 +379,213 @@ fn act(state: &Weak<State>, action: InputAction) {
 }
 
 impl State {
+    /// Shows `now_playing`, or, when it waits for its own Artwork
+    /// ([`waits`](Self::waits)), keeps the screen as it is until a Now
+    /// Playing that needs no wait arrives, or that Artwork (or word that it
+    /// cannot be had) does, for at most [`ARTWORK_WAIT`] from the first Now
+    /// Playing that waited; then the song fades in once, with its Artwork.
+    /// Meanwhile only its play/pause shows, as the play/pause control acts
+    /// on it. A newer Now Playing replaces the one waiting, or, when it
+    /// needs no wait (nothing playing, say, or the song shown once more),
+    /// ends the wait and shows at once.
+    fn report_now_playing(self: &Rc<Self>, now_playing: Option<NowPlaying>) {
+        let now_playing = match now_playing {
+            Some(now_playing) if self.waits(&now_playing) => now_playing,
+            now_playing => {
+                self.artwork_wait.stop();
+                self.awaited.take();
+                self.show_now_playing(now_playing);
+                return;
+            }
+        };
+        self.play_pause.borrow_mut().report(now_playing.playback);
+        self.show_play_pause();
+        let since = match self.awaited.take() {
+            Some(awaited) => awaited.since,
+            None => {
+                let weak = Rc::downgrade(self);
+                self.artwork_wait
+                    .start(TimerMode::SingleShot, ARTWORK_WAIT, move || {
+                        if let Some(state) = weak.upgrade() {
+                            state.end_wait("the wait for its Artwork ran out");
+                        }
+                    });
+                self.now()
+            }
+        };
+        self.awaited.replace(Some(Awaited {
+            now_playing,
+            received: self.now(),
+            since,
+        }));
+    }
+
+    /// Whether `now_playing` waits for its own Artwork: it names Artwork
+    /// that is not here ([`Artworks::lacks`]), or it is a new song that
+    /// names none of its own yet ([`OnScreen::awaits_own_artwork`]).
+    fn waits(&self, now_playing: &NowPlaying) -> bool {
+        let artworks = self.artworks.borrow();
+        now_playing.artwork.is_some_and(|id| artworks.lacks(id))
+            || self
+                .on_screen
+                .borrow()
+                .awaits_own_artwork(now_playing, artworks.named())
+    }
+
+    /// The Artwork `id`, or word that it cannot be had, has arrived: ends
+    /// the wait for it, or shows it with the Now Playing shown.
+    fn artwork_news(self: &Rc<Self>, id: ArtworkId) {
+        let wait_over = self
+            .awaited
+            .borrow()
+            .as_ref()
+            .is_some_and(|awaited| !self.waits(&awaited.now_playing));
+        if wait_over {
+            self.artwork_wait.stop();
+            self.end_wait("its Artwork arrived");
+        } else if self.artworks.borrow().named() == Some(id) {
+            self.change_look(|| self.show_artwork());
+        }
+    }
+
+    /// Shows the Now Playing waiting for its Artwork, with its Artwork if it
+    /// is here.
+    fn end_wait(self: &Rc<Self>, why: &str) {
+        let Some(Awaited {
+            now_playing,
+            received,
+            since,
+        }) = self.awaited.take()
+        else {
+            return;
+        };
+        let now = self.now();
+        tracing::debug!(
+            id = ?now_playing.artwork,
+            waited_ms = now.saturating_duration_since(since).as_millis(),
+            "showing the new song: {why}"
+        );
+        // Its position has moved on while it waited.
+        self.show_now_playing(Some(
+            now_playing.aged(now.saturating_duration_since(received)),
+        ));
+    }
+
+    /// Shows `now_playing`, the look fading in when it changes.
+    fn show_now_playing(self: &Rc<Self>, now_playing: Option<NowPlaying>) {
+        self.change_look(|| {
+            let window = &self.window;
+            window.set_has_now_playing(now_playing.is_some());
+            let on_screen = self
+                .on_screen
+                .borrow()
+                .after(now_playing.as_ref(), self.artworks.borrow().named());
+            self.on_screen.replace(on_screen);
+            self.artworks.borrow_mut().name(
+                now_playing
+                    .as_ref()
+                    .and_then(|now_playing| now_playing.artwork),
+            );
+            self.show_artwork();
+            let (title, artist, playback, progress) = now_playing
+                .map(|now_playing| {
+                    (
+                        now_playing.title,
+                        now_playing.artist,
+                        now_playing.playback,
+                        now_playing.progress,
+                    )
+                })
+                .unwrap_or((String::new(), String::new(), PlaybackState::Paused, None));
+            let same_song = window.get_now_playing_title() == title.as_str()
+                && window.get_now_playing_artist() == artist.as_str();
+            window.set_now_playing_title(title.into());
+            window.set_now_playing_artist(artist.into());
+            // The holds keep running: should this report end an
+            // optimistic state, the expiry later changes nothing.
+            self.play_pause.borrow_mut().report(playback);
+            self.report_progress(progress, playback, same_song);
+            self.show_play_pause();
+        });
+    }
+
+    /// Makes `change` to the screen, and fades in the Artwork, Backdrop,
+    /// Accent, title and artist when it changes them: over the previous ones,
+    /// which stay beneath until the new ones cover them. A change early in a
+    /// fade (before [`JOIN_FADE_BEFORE`]) joins it (Artwork that arrives
+    /// just after [`ARTWORK_WAIT`] ran out, say), so the screen goes from
+    /// the previous song to the new one in one fade rather than jumping to a
+    /// half-finished one; a later change starts a fade of its own from what
+    /// is shown. Text that stays the same and in its place, and an Artwork
+    /// box that stays the same, do not fade. What joins a fade shows at once
+    /// at the alpha the fade has got to; so does the Accent, which then
+    /// heads for the new one from there: a step of less than
+    /// [`JOIN_FADE_BEFORE`] of the way, which ends with the fade.
+    fn change_look(self: &Rc<Self>, change: impl FnOnce()) {
+        let window = &self.window;
+        let fade_in = window.get_fade_in();
+        let before = window.get_look();
+        change();
+        let after = window.get_look();
+        if after == before {
+            return;
+        }
+        let title_changes = after.title != before.title || after.title_place != before.title_place;
+        let artist_changes =
+            after.artist != before.artist || after.artist_place != before.artist_place;
+        let artwork_changes = after.has_artwork != before.has_artwork
+            || after.artwork_shown != before.artwork_shown
+            || after.artwork != before.artwork;
+        if fade_in < JOIN_FADE_BEFORE {
+            window.set_title_fades(window.get_title_fades() || title_changes);
+            window.set_artist_fades(window.get_artist_fades() || artist_changes);
+            window.set_artwork_fades(window.get_artwork_fades() || artwork_changes);
+        } else {
+            window.set_previous(before);
+            window.set_title_fades(title_changes);
+            window.set_artist_fades(artist_changes);
+            window.set_artwork_fades(artwork_changes);
+            window.set_fades(window.get_fades().wrapping_add(1));
+            let song_fade = window.global::<Motion>().get_song_fade();
+            self.let_go_of_previous_after(Duration::from_millis(
+                u64::try_from(song_fade).unwrap_or(0),
+            ));
+        }
+    }
+
+    /// Lets go of the previous look (and its images) once the fade that
+    /// shows it has ended, `delay` from now or as soon after as it has.
+    fn let_go_of_previous_after(self: &Rc<Self>, delay: Duration) {
+        let weak = Rc::downgrade(self);
+        // Restarts the timer when it is running already.
+        self.fade_end.start(TimerMode::SingleShot, delay, move || {
+            if let Some(state) = weak.upgrade() {
+                if state.window.get_fading() {
+                    state.let_go_of_previous_after(FADE_END_RECHECK);
+                } else {
+                    state.window.set_previous(Look::default());
+                }
+            }
+        });
+    }
+
     /// Shows the Artwork Now Playing names, with its Backdrop and Accent,
     /// once it is here: never another song's Artwork, and white on black
     /// until then. Artwork that cannot be had shows as none: no box, the
     /// text across the full width.
     fn show_artwork(&self) {
         let window = &self.window;
-        let wanted = self.artwork_id.get();
-        let artwork = self.artwork.borrow();
-        let drawn = artwork
-            .as_ref()
-            .filter(|artwork| Some(artwork.id) == wanted);
-        let unavailable = drawn.is_none() && wanted.is_some() && self.unavailable.get() == wanted;
-        window.set_has_artwork(wanted.is_some() && !unavailable);
-        match drawn {
-            Some(artwork) => {
+        let artworks = self.artworks.borrow();
+        let shown = artworks.shown();
+        window.set_has_artwork(matches!(shown, Shown::Drawn(_) | Shown::OnItsWay));
+        match shown {
+            Shown::Drawn(artwork) => {
                 window.set_artwork(artwork.image.clone());
                 window.set_backdrop(artwork.backdrop.clone());
                 window.set_accent(artwork.accent);
                 window.set_artwork_shown(true);
             }
-            None => {
+            Shown::NoArtwork | Shown::OnItsWay | Shown::Unavailable => {
                 window.set_artwork_shown(false);
                 window.set_accent(Color::from_rgb_u8(255, 255, 255));
             }

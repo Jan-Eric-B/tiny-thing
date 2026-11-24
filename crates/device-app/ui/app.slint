@@ -36,6 +36,38 @@ export global Theme {
     out property <color> control-circle-tint: #ffffff1a;
 }
 
+// How the screen moves.
+export global Motion {
+    // How long a song change fades the new song in over the previous one.
+    // The Device renders in software and redraws the whole screen on every
+    // frame of a fade, so this stays short.
+    out property <duration> song-fade: 250ms;
+}
+
+// Where a line of text or the Artwork box sits on the screen.
+export struct Place {
+    x: length,
+    y: length,
+    width: length,
+}
+
+// What a song change fades: the Artwork, Backdrop, Accent, title and artist
+// of Now Playing, as shown, and where they are. Play/pause, the progress and
+// the Volume are not part of it; they change at once.
+export struct Look {
+    title: string,
+    artist: string,
+    title-place: Place,
+    artist-place: Place,
+    has-artwork: bool,
+    artwork-shown: bool,
+    // Where the Artwork box is; only while has-artwork.
+    artwork-place: Place,
+    artwork: image,
+    backdrop: image,
+    accent: color,
+}
+
 // Icons on a 24x24 grid.
 global Icons {
     out property <string> previous: "M 5 4 L 8 4 L 8 20 L 5 20 Z M 20 4 L 9 12 L 20 20 Z";
@@ -221,6 +253,56 @@ component ProgressBar {
     }
 }
 
+// A song's title. The current and the previous song (beneath it during a
+// song change) share it, so the previous title is drawn exactly as it was.
+component TitleText inherits Text {
+    color: #ffffff;
+    font-size: 44px;
+    font-weight: 700;
+    overflow: elide;
+}
+
+// A song's artist; shared like TitleText.
+component ArtistText inherits Text {
+    color: #ffffff;
+    font-size: 30px;
+    overflow: elide;
+}
+
+// The Artwork at its own pixel size.
+component ArtworkImage inherits Image {
+    width: self.source.width * 1px;
+    height: self.source.height * 1px;
+}
+
+// The box the Artwork sits in the middle of, with a placeholder while the
+// Artwork is on its way; shared like TitleText. The user of it sizes it.
+component ArtworkBox inherits Rectangle {
+    // Whether the Artwork is here and shown.
+    in property <bool> shown;
+    in property <image> artwork;
+    // Whether screen readers read the Artwork out.
+    in property <bool> read-out: true;
+
+    border-radius: 8px;
+    background: root.shown ? transparent : #ffffff10;
+
+    // Twice, as Slint takes only a constant accessible-role.
+    if root.shown && root.read-out: ArtworkImage {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.artwork;
+        accessible-role: image;
+        accessible-label: "Artwork";
+    }
+
+    if root.shown && !root.read-out: ArtworkImage {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.artwork;
+    }
+}
+
 // A round control. Every control has the same touch target, however large
 // its circle is drawn, so a row of them lines up. Pressed, the circle and its
 // icon shrink a little; the circle keeps its color, so the icon never stands
@@ -306,6 +388,65 @@ export component AppWindow inherits Window {
     // says so.
     in property <bool> connected;
 
+    // A song change: the look shown so far, set as `previous`, stays beneath
+    // while the current one fades in over it. Each time `fades` goes up, one
+    // fade of Motion.song-fade starts; once it ends, `previous` goes back
+    // to empty. The title and the artist fade only when they change or
+    // move, so text that stays the same stays crisp; the Artwork box only
+    // when it shows, goes, or gets another image, so an unchanged Artwork
+    // stays as it is. The ground (Backdrop or black) always fades, and only
+    // it crossfades truly: it is opaque, so it fades the previous look out
+    // beneath as it fades in. The text and the Artwork box fade in over
+    // what shows through it.
+    in property <Look> previous;
+    in property <int> fades;
+    in property <bool> title-fades;
+    in property <bool> artist-fades;
+    in property <bool> artwork-fades;
+    // The look shown now, for the next fade to start from.
+    out property <Look> look: {
+        title: root.now-playing-title,
+        artist: root.now-playing-artist,
+        title-place: {
+            x: title-text.absolute-position.x,
+            y: title-text.absolute-position.y,
+            width: title-text.width,
+        },
+        artist-place: {
+            x: artist-text.absolute-position.x,
+            y: artist-text.absolute-position.y,
+            width: artist-text.width,
+        },
+        has-artwork: root.has-artwork,
+        artwork-shown: root.artwork-shown,
+        artwork-place: {
+            x: artwork-slot.absolute-position.x,
+            y: artwork-slot.absolute-position.y,
+            width: artwork-slot.width,
+        },
+        artwork: root.artwork,
+        backdrop: root.backdrop,
+        accent: root.accent,
+    };
+    // How far the current look has faded in, from 0 to 1; 1 while no fade
+    // runs. `faded` follows `fades` over one fade, so the difference
+    // between the two runs from 1 down to 0 after each song change.
+    property <float> faded: root.fades;
+    animate faded {
+        duration: Motion.song-fade;
+        easing: ease-in-out;
+    }
+    out property <float> fade-in: 1 - clamp(root.fades - root.faded, 0, 1);
+    out property <bool> fading: root.fade-in < 1;
+    // The Accent the controls and the progress bar are drawn in: it goes
+    // from the previous look's to the current one's with the fade.
+    out property <color> shown-accent: root.accent.mix(root.previous.accent, root.fade-in);
+
+    // The margin around the Artwork box, and the box (ARTWORK_BOX in the
+    // protocol).
+    property <length> artwork-margin: 32px;
+    property <length> artwork-box-side: 352px;
+
     callback device-input(DeviceInput);
     callback touch-control(TouchControl);
     // The progress bar was tapped at this fraction of the way along.
@@ -317,12 +458,71 @@ export component AppWindow inherits Window {
     background: #000000;
     forward-focus: keys;
 
+    // The previous look, beneath the current one while it fades in. Drawn
+    // as it was, without the controls, which never fade; not for screen
+    // readers, which read the current look.
+    if root.fading: previous-song := Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        if root.previous.artwork-shown: Image {
+            x: 0;
+            y: 0;
+            width: root.previous.backdrop.width * 1px;
+            height: root.previous.backdrop.height * 1px;
+            source: root.previous.backdrop;
+        }
+
+        if root.previous.has-artwork: previous-artwork-box := ArtworkBox {
+            x: root.previous.artwork-place.x;
+            y: root.previous.artwork-place.y;
+            width: root.previous.artwork-place.width;
+            height: self.width;
+            shown: root.previous.artwork-shown;
+            artwork: root.previous.artwork;
+            read-out: false;
+        }
+
+        previous-title := TitleText {
+            x: root.previous.title-place.x;
+            y: root.previous.title-place.y;
+            width: root.previous.title-place.width;
+            text: root.previous.title;
+            accessible-role: none;
+            accessible-label: "";
+        }
+
+        previous-artist := ArtistText {
+            x: root.previous.artist-place.x;
+            y: root.previous.artist-place.y;
+            width: root.previous.artist-place.width;
+            text: root.previous.artist;
+            accessible-role: none;
+            accessible-label: "";
+        }
+    }
+
+    // The current look's ground: the Backdrop, or black while a fade covers
+    // a previous look with it. Opaque, so as it fades in, everything of the
+    // previous look beneath fades out.
     if root.artwork-shown: backdrop := Image {
         x: 0;
         y: 0;
         width: root.backdrop.width * 1px;
         height: root.backdrop.height * 1px;
         source: root.backdrop;
+        opacity: root.fade-in;
+    }
+
+    if !root.artwork-shown && root.fading: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #000000;
+        opacity: root.fade-in;
     }
 
     keys := FocusScope {
@@ -391,29 +591,25 @@ export component AppWindow inherits Window {
             }
 
             HorizontalLayout {
-                padding: root.has-artwork ? 32px : 48px;
-                spacing: 32px;
+                padding: root.has-artwork ? root.artwork-margin : 48px;
+                spacing: root.has-artwork ? 32px : 0px;
 
                 // As large as the Artwork can get (ARTWORK_BOX in the
-                // protocol); the Artwork sits in its middle.
-                if root.has-artwork: VerticalLayout {
+                // protocol), and empty without Artwork. Always there, so the
+                // look can say where the Artwork box is.
+                VerticalLayout {
                     alignment: center;
 
-                    artwork-box := Rectangle {
-                        width: 352px;
-                        height: 352px;
-                        border-radius: 8px;
-                        // A placeholder while the Artwork is on its way.
-                        background: root.artwork-shown ? transparent : #ffffff10;
+                    artwork-slot := Rectangle {
+                        width: root.has-artwork ? root.artwork-box-side : 0px;
+                        height: self.width;
 
-                        if root.artwork-shown: Image {
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                            width: root.artwork.width * 1px;
-                            height: root.artwork.height * 1px;
-                            source: root.artwork;
-                            accessible-role: image;
-                            accessible-label: "Artwork";
+                        if root.has-artwork: artwork-box := ArtworkBox {
+                            width: parent.width;
+                            height: parent.height;
+                            opacity: root.artwork-fades ? root.fade-in : 1;
+                            shown: root.artwork-shown;
+                            artwork: root.artwork;
                         }
                     }
                 }
@@ -422,19 +618,14 @@ export component AppWindow inherits Window {
                     spacing: 12px;
                     alignment: center;
 
-                    Text {
+                    title-text := TitleText {
                         text: root.now-playing-title;
-                        color: #ffffff;
-                        font-size: 44px;
-                        font-weight: 700;
-                        overflow: elide;
+                        opacity: root.title-fades ? root.fade-in : 1;
                     }
 
-                    Text {
+                    artist-text := ArtistText {
                         text: root.now-playing-artist;
-                        color: #ffffff;
-                        font-size: 30px;
-                        overflow: elide;
+                        opacity: root.artist-fades ? root.fade-in : 1;
                     }
 
                     if root.has-now-playing && root.has-progress: ProgressBar {
@@ -442,7 +633,7 @@ export component AppWindow inherits Window {
                         position-text: root.position-text;
                         duration-text: root.duration-text;
                         can-seek: root.can-seek;
-                        accent: root.accent;
+                        accent: root.shown-accent;
                         seek(fraction) => {
                             root.seek(fraction);
                         }
@@ -458,7 +649,7 @@ export component AppWindow inherits Window {
                         ControlButton {
                             label: "Previous";
                             icon: Icons.previous;
-                            icon-color: root.accent;
+                            icon-color: root.shown-accent;
                             clicked => {
                                 root.touch-control(TouchControl.previous);
                             }
@@ -467,7 +658,7 @@ export component AppWindow inherits Window {
                         ControlButton {
                             label: root.playing ? "Pause" : "Play";
                             icon: root.playing ? Icons.pause : Icons.play;
-                            icon-color: root.accent;
+                            icon-color: root.shown-accent;
                             size: 112px;
                             clicked => {
                                 root.touch-control(TouchControl.play-pause);
@@ -477,7 +668,7 @@ export component AppWindow inherits Window {
                         ControlButton {
                             label: "Next";
                             icon: Icons.next;
-                            icon-color: root.accent;
+                            icon-color: root.shown-accent;
                             clicked => {
                                 root.touch-control(TouchControl.next);
                             }

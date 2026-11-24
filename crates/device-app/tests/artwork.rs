@@ -5,7 +5,7 @@
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
 
-use device_app::screen::Screen;
+use device_app::screen::{ARTWORK_WAIT, Screen};
 use device_app::{AppWindow, Theme};
 use i_slint_backend_testing::ElementHandle;
 use protocol::local::DaemonMessage;
@@ -37,6 +37,12 @@ impl Harness {
             artwork: artwork.map(ArtworkId),
             progress: None,
         })));
+    }
+
+    /// Lets the wait for a Now Playing's Artwork run out, so the song shows
+    /// with its Artwork on its way.
+    fn wait_out(&self) {
+        i_slint_backend_testing::mock_elapsed_time(ARTWORK_WAIT);
     }
 
     fn send_artwork(&self, id: u64, (width, height): (u32, u32)) {
@@ -147,6 +153,7 @@ fn the_backdrop_fills_the_screen_at_its_own_pixel_size() {
 fn the_artwork_box_is_the_size_the_tray_app_scales_artwork_to() {
     let harness = Harness::new();
     harness.report("Teardrop", Some(1));
+    harness.wait_out();
 
     let artwork_box = harness.by_id("artwork-box").expect("no Artwork box");
 
@@ -200,6 +207,7 @@ fn artwork_shows_only_with_the_now_playing_that_names_its_id() {
 
     // The next song's Artwork is still on its way.
     harness.report("Angel", Some(2));
+    harness.wait_out();
     assert_eq!(harness.artwork(), None);
     assert!(harness.by_id("backdrop").is_none());
 
@@ -215,7 +223,10 @@ fn artwork_kept_from_before_shows_again_when_its_song_comes_back() {
     let harness = Harness::new();
     harness.report("Teardrop", Some(1));
     harness.send_artwork(1, (352, 352));
+    // A new song without Artwork waits for one of its own until the wait
+    // runs out.
     harness.report("Lecture 3", None);
+    harness.wait_out();
     assert_eq!(harness.artwork(), None);
 
     // The Device daemon sends no Artwork the Device app has already.
@@ -240,6 +251,7 @@ fn a_song_whose_artwork_cannot_be_had_shows_as_having_none() {
     harness.report("Lecture 3", None);
     let title_without_artwork = Rect::of(&harness.element("Lecture 3").unwrap());
     harness.report("Broken", Some(1));
+    harness.wait_out();
     assert!(
         harness.by_id("artwork-box").is_some(),
         "no box while it is on its way"
@@ -259,6 +271,7 @@ fn a_song_whose_artwork_cannot_be_had_shows_as_having_none() {
 fn word_about_other_artwork_leaves_the_box_waiting() {
     let harness = Harness::new();
     harness.report("Teardrop", Some(2));
+    harness.wait_out();
 
     // Late word about the previous song's Artwork.
     harness.send_unavailable(1);

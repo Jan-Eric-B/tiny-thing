@@ -3,6 +3,7 @@
 //! connection or update logic of its own. On the computer the same program
 //! runs as the Simulator.
 
+mod artworks;
 pub mod daemon_link;
 mod input;
 mod play_pause;
@@ -15,4 +16,4 @@ mod ui {
     slint::include_modules!();
 }
 
-pub use ui::{AppWindow, DeviceInput, Theme, TouchControl};
+pub use ui::{AppWindow, DeviceInput, Look, Motion, Place, Theme, TouchControl};

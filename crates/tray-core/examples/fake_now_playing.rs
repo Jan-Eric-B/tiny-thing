@@ -12,17 +12,31 @@
 //! cargo run -p device-app
 //! cargo run -p tray-core --example fake-now-playing -- --title "Teardrop" --artist "Massive Attack" --artwork cover.jpg --duration 331 --position 40 --rate 1.5
 //! ```
+//!
+//! With `--hover`, it replays what a browser reports while the mouse moves
+//! over YouTube thumbnails, every `--hover-every` seconds: a new title,
+//! paused, still with the previous Artwork; 5 ms later playing; 40 ms after
+//! the title (`--hover-artwork-after`) its own Artwork (the next `--hover`
+//! image, in turn); 2 seconds later paused. With `--hover-artwork-after 216`
+//! the image comes as late as TIDAL's did in ticket 05.
+//!
+//! ```text
+//! cargo run -p tray-core --example fake-now-playing -- --artwork a.png --hover b.png --hover c.png
+//! ```
 
 use clap::Parser;
 use protocol::PlaybackRate;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::time::Instant;
 use tray_core::Connection;
 use tray_core::link::{FakeLinkWatcher, Link};
-use tray_core::media::{Artwork, FakeMediaSource, NowPlaying, PlaybackState, Progress};
+use tray_core::media::{
+    Artwork, FakeMediaSource, NowPlaying, PlaybackState, Progress, UnreadableArtwork,
+};
 use tray_core::volume::{FakeVolumeControl, Percent, Volume};
 
 #[derive(Debug, Parser)]
@@ -61,6 +75,21 @@ struct Args {
     #[arg(long)]
     artwork: Option<PathBuf>,
 
+    /// Image file to replay a YouTube hover preview with; give it more than
+    /// once for previews with different images, taken in turn.
+    #[arg(long)]
+    hover: Vec<PathBuf>,
+
+    /// Seconds from one hover preview to the next; at least 3, as each one
+    /// lasts 2 seconds.
+    #[arg(long, default_value = "3", value_parser = clap::value_parser!(u64).range(3..))]
+    hover_every: u64,
+
+    /// Milliseconds from a hover preview's title to its own Artwork; from 5
+    /// (when it plays) to 1000.
+    #[arg(long, default_value = "40", value_parser = clap::value_parser!(u64).range(5..=1000))]
+    hover_artwork_after: u64,
+
     /// Volume level to start at, in percent.
     #[arg(long, default_value = "50", value_parser = percent)]
     volume: Percent,
@@ -92,21 +121,19 @@ async fn main() -> ExitCode {
         .init();
     let args = Args::parse();
 
-    let artwork = match &args.artwork {
-        Some(path) => match std::fs::read(path) {
-            Ok(encoded) => match Artwork::from_encoded(encoded) {
-                Ok(artwork) => Some(artwork),
-                Err(error) => {
-                    tracing::error!(path = %path.display(), %error, "not an Artwork");
-                    return ExitCode::FAILURE;
-                }
-            },
-            Err(error) => {
-                tracing::error!(path = %path.display(), %error, "cannot read the Artwork");
-                return ExitCode::FAILURE;
-            }
-        },
-        None => None,
+    let artwork = match args.artwork.as_deref().map(read_artwork).transpose() {
+        Ok(artwork) => artwork,
+        Err(error) => {
+            tracing::error!(%error, "cannot use the Artwork");
+            return ExitCode::FAILURE;
+        }
+    };
+    let hovers = match args.hover.iter().map(|path| read_artwork(path)).collect() {
+        Ok(hovers) => hovers,
+        Err(error) => {
+            tracing::error!(%error, "cannot use the hover image");
+            return ExitCode::FAILURE;
+        }
     };
     let progress = match args.duration.filter(|&duration| duration > 0) {
         Some(duration) => {
@@ -133,15 +160,27 @@ async fn main() -> ExitCode {
     let media = FakeMediaSource::new();
     media.set(Some(NowPlaying {
         title: args.title,
-        artist: args.artist,
+        artist: args.artist.clone(),
         playback: if args.paused {
             PlaybackState::Paused
         } else {
             PlaybackState::Playing
         },
-        artwork,
+        artwork: artwork.clone(),
         progress,
     }));
+    if !args.hover.is_empty() {
+        tokio::spawn(hover_previews(
+            media.clone(),
+            args.artist,
+            artwork,
+            hovers,
+            Hovers {
+                every: Duration::from_secs(args.hover_every),
+                artwork_after: Duration::from_millis(args.hover_artwork_after),
+            },
+        ));
+    }
 
     let volume = FakeVolumeControl::new(Volume {
         level: args.volume,
@@ -155,5 +194,75 @@ async fn main() -> ExitCode {
     tokio::select! {
         never = connection.run(&link, &media, &volume) => match never {},
         _ = tokio::signal::ctrl_c() => ExitCode::SUCCESS,
+    }
+}
+
+/// Why an image file is no Artwork.
+#[derive(Debug, thiserror::Error)]
+enum ArtworkFileError {
+    #[error("cannot read {}: {source}", path.display())]
+    Unreadable {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{} is no Artwork: {source}", path.display())]
+    NotAnArtwork {
+        path: PathBuf,
+        source: UnreadableArtwork,
+    },
+}
+
+/// The Artwork in the image file at `path`.
+fn read_artwork(path: &Path) -> Result<Artwork, ArtworkFileError> {
+    let encoded = std::fs::read(path).map_err(|source| ArtworkFileError::Unreadable {
+        path: path.to_owned(),
+        source,
+    })?;
+    Artwork::from_encoded(encoded).map_err(|source| ArtworkFileError::NotAnArtwork {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// When the hover previews come.
+struct Hovers {
+    /// From one hover preview to the next.
+    every: Duration,
+    /// From a hover preview's title to its own Artwork; at least the 5 ms
+    /// to its playing.
+    artwork_after: Duration,
+}
+
+/// Replays a YouTube hover preview as `hovers` says, each with the next of
+/// `images`, starting from `artwork` as the Artwork shown.
+async fn hover_previews(
+    media: FakeMediaSource,
+    artist: String,
+    mut artwork: Option<Artwork>,
+    images: Vec<Artwork>,
+    hovers: Hovers,
+) {
+    let playing_after = Duration::from_millis(5);
+    for (preview, image) in (1..).zip(images.into_iter().cycle()) {
+        tokio::time::sleep(hovers.every - Duration::from_secs(2)).await;
+        let title = format!("Hover preview {preview}");
+        let report = |playback, artwork: &Option<Artwork>| {
+            media.set(Some(NowPlaying {
+                title: title.clone(),
+                artist: artist.clone(),
+                playback,
+                artwork: artwork.clone(),
+                progress: None,
+            }));
+        };
+        tracing::info!(%title, "hover preview");
+        report(PlaybackState::Paused, &artwork);
+        tokio::time::sleep(playing_after).await;
+        report(PlaybackState::Playing, &artwork);
+        tokio::time::sleep(hovers.artwork_after - playing_after).await;
+        artwork = Some(image);
+        report(PlaybackState::Playing, &artwork);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        report(PlaybackState::Paused, &artwork);
     }
 }

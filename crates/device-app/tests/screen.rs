@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used)]
 
 use device_app::AppWindow;
-use device_app::screen::{OPTIMISTIC_HOLD, Screen, VOLUME_INDICATOR_HOLD};
+use device_app::screen::{ARTWORK_WAIT, OPTIMISTIC_HOLD, Screen, VOLUME_INDICATOR_HOLD};
 use i_slint_backend_testing::ElementHandle;
 use protocol::local::DaemonMessage;
 use protocol::{InputAction, NowPlaying, Percent, PlaybackState, Volume};
@@ -248,6 +248,9 @@ fn a_now_playing_with_the_same_playback_keeps_an_optimistic_play_pause() {
     // Something else changed before the player paused: here the song, later
     // also the position.
     harness.report_song("Angel", PlaybackState::Playing);
+    // Without Artwork, the new song shows once the wait for Artwork of its
+    // own runs out.
+    i_slint_backend_testing::mock_elapsed_time(ARTWORK_WAIT);
 
     assert!(harness.shows("Angel"));
     assert!(
@@ -255,7 +258,9 @@ fn a_now_playing_with_the_same_playback_keeps_an_optimistic_play_pause() {
         "still waiting for the player to pause"
     );
 
-    i_slint_backend_testing::mock_elapsed_time(OPTIMISTIC_HOLD + Duration::from_millis(100));
+    i_slint_backend_testing::mock_elapsed_time(
+        OPTIMISTIC_HOLD - ARTWORK_WAIT + Duration::from_millis(100),
+    );
     assert!(harness.shows("Pause"), "the player never paused");
 }
 

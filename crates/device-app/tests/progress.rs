@@ -7,7 +7,7 @@
 #![allow(clippy::unwrap_used)]
 
 use device_app::AppWindow;
-use device_app::screen::{OPTIMISTIC_HOLD, Screen};
+use device_app::screen::{ARTWORK_WAIT, OPTIMISTIC_HOLD, Screen};
 use i_slint_backend_testing::ElementHandle;
 use protocol::local::DaemonMessage;
 use protocol::{InputAction, MAX_DURATION, NowPlaying, PlaybackRate, PlaybackState, Progress};
@@ -92,6 +92,11 @@ impl Harness {
             artwork: None,
             progress,
         })));
+    }
+
+    /// The title shown.
+    fn title(&self) -> String {
+        self.window.get_now_playing_title().into()
     }
 
     fn bar(&self) -> Option<ElementHandle> {
@@ -411,8 +416,29 @@ fn a_new_song_while_a_seek_waits_shows_the_new_songs_position() {
         PlaybackState::Playing,
         Some(progress(41, TEARDROP)),
     );
+    // Without Artwork, it shows once the wait for Artwork of its own runs
+    // out.
+    harness.advance(ARTWORK_WAIT);
 
+    assert_eq!(harness.title(), "Angel");
     assert_eq!(harness.position().as_deref(), Some("0:41"));
+}
+
+#[test]
+fn a_new_song_that_waited_for_artwork_shows_the_position_it_has_got_to() {
+    let harness = Harness::new();
+    harness.report(PlaybackState::Playing, 40);
+
+    harness.report_song(
+        "Angel",
+        PlaybackState::Playing,
+        Some(progress(100, TEARDROP)),
+    );
+    harness.advance(ARTWORK_WAIT);
+    assert_eq!(harness.title(), "Angel");
+    harness.advance(Duration::from_secs(1) - ARTWORK_WAIT);
+
+    assert_eq!(harness.position().as_deref(), Some("1:41"));
 }
 
 #[test]
