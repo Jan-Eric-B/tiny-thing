@@ -46,3 +46,9 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 unwrap_used = "warn"
+
+# Optimise dependencies (image decoding and scaling, Slint) in debug builds,
+# so the Simulator behaves close to release while the workspace crates stay
+# fully debuggable.
+[profile.dev.package."*"]
+opt-level = 2
