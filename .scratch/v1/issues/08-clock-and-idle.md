@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** in-progress
+**Status:** done
 
 - [x] Time and time zone sent after every Handshake
 - [x] Seam 3 tests with a fake clock: clock screen after 2 minutes with nothing playing; back to Now Playing when something plays; back button toggles; no clock before the first Connected since boot; clock keeps running after the connection drops
