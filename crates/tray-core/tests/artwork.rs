@@ -18,10 +18,11 @@ use protocol::{
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::time::Duration;
-use support::RecordingDeviceApp;
+use support::{RecordingDeviceApp, spawn_session};
 use test_support::{PATIENCE, RunningDaemon, start_device_daemon};
 use tokio::net::TcpListener;
 use tray_core::Session;
+use tray_core::clock::FakeClock;
 use tray_core::media::{Artwork, FakeMediaSource, NowPlaying, PlaybackState};
 use tray_core::volume::FakeVolumeControl;
 
@@ -66,12 +67,7 @@ async fn connected() -> (RunningDaemon, RecordingDeviceApp, FakeMediaSource) {
     let device_app = RecordingDeviceApp::connect(daemon.app_address).await;
     let media = FakeMediaSource::new();
     let session = Session::connect(daemon.tray_address).await.unwrap();
-    let media_for_session = media.clone();
-    tokio::spawn(async move {
-        session
-            .run(&media_for_session, &FakeVolumeControl::default())
-            .await
-    });
+    spawn_session(session, media.clone());
     (daemon, device_app, media)
 }
 
@@ -574,7 +570,11 @@ async fn the_tray_core_sends_artwork_only_when_the_device_asks_for_it() {
     tokio::spawn(async move {
         let session = Session::connect(device_address).await.unwrap();
         session
-            .run(&media_for_session, &FakeVolumeControl::default())
+            .run(
+                &media_for_session,
+                &FakeVolumeControl::default(),
+                &FakeClock::default(),
+            )
             .await
     });
     let (stream, _) = listener.accept().await.unwrap();
@@ -585,14 +585,14 @@ async fn the_tray_core_sends_artwork_only_when_the_device_asks_for_it() {
         .exchange(&mut reader, &mut writer)
         .await
         .unwrap();
-    // The next message other than a heartbeat.
+    // The next message other than a heartbeat or the computer's Clock.
     let mut next = async || loop {
         let message = tokio::time::timeout(PATIENCE, reader.recv())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        if message != TrayMessage::Heartbeat {
+        if !matches!(message, TrayMessage::Heartbeat | TrayMessage::Clock(_)) {
             return message;
         }
     };

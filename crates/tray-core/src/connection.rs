@@ -2,6 +2,7 @@
 //! by itself after every drop.
 
 use crate::Session;
+use crate::clock::ComputerClock;
 use crate::link::{Link, LinkWatcher};
 use crate::media::MediaSource;
 use crate::volume::VolumeControl;
@@ -65,7 +66,7 @@ impl Connection {
     }
 
     /// Connects whenever `link` reports the Device's USB network, and runs a
-    /// session that forwards `media` and `volume` to the Device until it
+    /// session that forwards `media`, `volume` and `clock` to the Device until it
     /// ends; then connects again. Never returns: the caller drops it to stop.
     ///
     /// No link: waits for the link without trying anything. Link: tries to
@@ -78,11 +79,12 @@ impl Connection {
     ///
     /// A `media` source that stops ends each session it is part of, so the
     /// caller watches for that itself; this keeps going regardless.
-    pub async fn run<L, M, V>(&self, link: &L, media: &M, volume: &V) -> Infallible
+    pub async fn run<L, M, V, C>(&self, link: &L, media: &M, volume: &V, clock: &C) -> Infallible
     where
         L: LinkWatcher,
         M: MediaSource,
         V: VolumeControl,
+        C: ComputerClock,
     {
         let mut link = link.link();
         let mut failures = 0_u32;
@@ -93,7 +95,7 @@ impl Connection {
             }
             self.enter(ConnectionState::Link);
             tokio::select! {
-                () = self.attempt(media, volume, &mut failures) => {}
+                () = self.attempt(media, volume, clock, &mut failures) => {}
                 () = becomes(&mut link, Link::Absent) => {
                     tracing::info!("the Device's USB network is gone");
                 }
@@ -103,16 +105,17 @@ impl Connection {
 
     /// One attempt: connects and runs a session until it ends, then waits
     /// [`RETRY_DELAY`] in Link.
-    async fn attempt<M, V>(&self, media: &M, volume: &V, failures: &mut u32)
+    async fn attempt<M, V, C>(&self, media: &M, volume: &V, clock: &C, failures: &mut u32)
     where
         M: MediaSource,
         V: VolumeControl,
+        C: ComputerClock,
     {
         match Session::connect(self.device).await {
             Ok(session) => {
                 *failures = 0;
                 self.enter(ConnectionState::Connected);
-                match session.run(media, volume).await {
+                match session.run(media, volume, clock).await {
                     Ok(()) => tracing::info!("Now Playing stopped; session ended"),
                     Err(error) => {
                         tracing::info!(%error, "the session with the Device daemon ended");

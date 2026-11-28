@@ -7,6 +7,9 @@
 //! go, the Device daemon stays). It also keeps the last few Artworks and asks
 //! the Tray app only for Artwork it does not have.
 //!
+//! It keeps the computer's Clock too, also after the Tray app is gone, so the
+//! Device shows the time whenever it has been Connected since it started.
+//!
 //! Both sides send heartbeats; a Tray app connection that has been silent for
 //! 3 seconds is ended, and the Device app is told whether the Device is
 //! Connected.
@@ -17,7 +20,7 @@ mod newest_connection;
 mod tray_link;
 
 use artwork_cache::ArtworkCache;
-use protocol::{Artwork, ArtworkId, InputAction, NowPlaying, SoftwareVersion, Volume};
+use protocol::{Aged, Artwork, ArtworkId, Clock, InputAction, NowPlaying, SoftwareVersion, Volume};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -91,9 +94,10 @@ impl DeviceDaemon {
     /// failed connections are logged, and a new connection from either
     /// replaces the one before it.
     ///
-    /// Now Playing, its Artwork and the Volume are kept and handed to every
-    /// new Device app connection, Now Playing with its position moved on to
-    /// the moment it is handed over. The last [`ARTWORK_CACHE_LEN`] Artworks are
+    /// Now Playing, its Artwork, the Volume and the computer's Clock are kept
+    /// and handed to every new Device app connection, Now Playing and the
+    /// Clock moved on to the moment they are handed over. The Clock stays
+    /// when the Tray app goes, so the Device keeps showing the time. The last [`ARTWORK_CACHE_LEN`] Artworks are
     /// kept across Tray app connections; the Tray app is asked only for
     /// Artwork not among them.
     /// Input actions are not kept: one that arrives while no Tray app is
@@ -110,6 +114,7 @@ impl DeviceDaemon {
             artwork: watch::Sender::new(None),
             artworks: Arc::default(),
             sessions: watch::Sender::new(0),
+            clock: watch::Sender::new(None),
         };
         let app_view = state.subscribe();
         let (inputs, _) = broadcast::channel::<InputAction>(INPUT_QUEUE);
@@ -123,7 +128,7 @@ impl DeviceDaemon {
 /// The latest state the Tray app reported, kept for the Device app.
 #[derive(Debug, Clone)]
 struct State {
-    now_playing: watch::Sender<Option<Arrived>>,
+    now_playing: watch::Sender<Option<Arrived<NowPlaying>>>,
     volume: watch::Sender<Option<Volume>>,
     /// The Artwork of Now Playing once it is here, or word that it cannot
     /// be had; may still be about an earlier Now Playing, which the Device
@@ -136,36 +141,42 @@ struct State {
     /// count can drop to none for the moment of its Handshake; the Device app
     /// is told only of a drop that lasts [`NOT_CONNECTED_HOLD`].
     sessions: watch::Sender<usize>,
+    /// The computer's Clock as the Tray app last sent it; `None` until a Tray
+    /// app has, and never `None` again after that.
+    clock: watch::Sender<Option<Arrived<Clock>>>,
 }
 
 /// A view of [`State`] that follows its changes.
 #[derive(Debug, Clone)]
 struct StateView {
-    now_playing: watch::Receiver<Option<Arrived>>,
+    now_playing: watch::Receiver<Option<Arrived<NowPlaying>>>,
     volume: watch::Receiver<Option<Volume>>,
     artwork: watch::Receiver<Option<ArtworkNews>>,
     sessions: watch::Receiver<usize>,
+    clock: watch::Receiver<Option<Arrived<Clock>>>,
 }
 
-/// Now Playing as the Tray app reported it, and when it arrived.
+/// What the Tray app reported (Now Playing or the computer's Clock), and
+/// when it arrived.
 #[derive(Debug, Clone)]
-struct Arrived {
-    now_playing: NowPlaying,
+struct Arrived<T> {
+    reported: T,
     at: Instant,
 }
 
-impl Arrived {
-    fn new(now_playing: NowPlaying) -> Self {
+impl<T: Aged + Clone> Arrived<T> {
+    fn new(reported: T) -> Self {
         Self {
-            now_playing,
+            reported,
             at: Instant::now(),
         }
     }
 
-    /// Now Playing as it is now: a Device app that starts later gets the
-    /// position playback has got to since, not the one that arrived.
-    fn now(&self) -> NowPlaying {
-        self.now_playing.clone().aged(self.at.elapsed())
+    /// What was reported as it is now, moved on since it arrived: a Device
+    /// app that starts later gets the position playback has got to since,
+    /// and the time it is now, not the ones that arrived.
+    fn now(&self) -> T {
+        self.reported.clone().aged(self.at.elapsed())
     }
 }
 
@@ -211,6 +222,7 @@ impl State {
             volume: self.volume.subscribe(),
             artwork: self.artwork.subscribe(),
             sessions: self.sessions.subscribe(),
+            clock: self.clock.subscribe(),
         }
     }
 

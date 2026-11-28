@@ -9,9 +9,10 @@ mod support;
 use protocol::PlaybackRate;
 use protocol::local::DaemonMessage;
 use std::time::Duration;
-use support::RecordingDeviceApp;
+use support::{RecordingDeviceApp, spawn_session, spawn_session_with};
 use test_support::{RunningDaemon, keep_clock_still, start_device_daemon};
 use tokio::time::Instant;
+use tray_core::clock::FakeClock;
 use tray_core::media::{FakeMediaSource, NowPlaying, PlaybackState, Progress};
 use tray_core::volume::FakeVolumeControl;
 use tray_core::{NOTHING_PLAYING_HOLD, Session};
@@ -44,7 +45,7 @@ async fn title_and_artist_reach_the_device_app() {
     media.set(Some(song("Teardrop", "Massive Attack")));
 
     let session = Session::connect(daemon.tray_address).await.unwrap();
-    tokio::spawn(async move { session.run(&media, &FakeVolumeControl::default()).await });
+    spawn_session(session, media);
 
     device_app
         .wait_for(&shown("Teardrop", "Massive Attack"))
@@ -58,12 +59,7 @@ async fn a_song_change_reaches_the_device_app() {
     let media = FakeMediaSource::new();
     media.set(Some(song("Teardrop", "Massive Attack")));
     let session = Session::connect(daemon.tray_address).await.unwrap();
-    let media_for_session = media.clone();
-    tokio::spawn(async move {
-        session
-            .run(&media_for_session, &FakeVolumeControl::default())
-            .await
-    });
+    spawn_session(session, media.clone());
     device_app
         .wait_for(&shown("Teardrop", "Massive Attack"))
         .await;
@@ -81,12 +77,7 @@ async fn a_device_app_that_starts_late_still_gets_what_is_playing() {
     let media = FakeMediaSource::new();
     media.set(Some(song("Teardrop", "Massive Attack")));
     let session = Session::connect(daemon.tray_address).await.unwrap();
-    let media_for_session = media.clone();
-    tokio::spawn(async move {
-        session
-            .run(&media_for_session, &FakeVolumeControl::default())
-            .await
-    });
+    spawn_session(session, media.clone());
 
     // Give the Now Playing time to reach the Device daemon before the Device
     // app exists, then check that the Device app still learns about it.
@@ -109,12 +100,7 @@ async fn pausing_and_playing_reach_the_device_app() {
     let media = FakeMediaSource::new();
     media.set(Some(song("Teardrop", "Massive Attack")));
     let session = Session::connect(daemon.tray_address).await.unwrap();
-    let media_for_session = media.clone();
-    tokio::spawn(async move {
-        session
-            .run(&media_for_session, &FakeVolumeControl::default())
-            .await
-    });
+    spawn_session(session, media.clone());
     device_app
         .wait_for(&shown("Teardrop", "Massive Attack"))
         .await;
@@ -150,8 +136,7 @@ async fn playing() -> (
     media.set(Some(song("Teardrop", "Massive Attack")));
     let volume = FakeVolumeControl::default();
     let session = Session::connect(daemon.tray_address).await.unwrap();
-    let (media_for_session, volume_for_session) = (media.clone(), volume.clone());
-    tokio::spawn(async move { session.run(&media_for_session, &volume_for_session).await });
+    spawn_session_with(session, media.clone(), volume.clone(), FakeClock::default());
     device_app
         .wait_for(&shown("Teardrop", "Massive Attack"))
         .await;
@@ -298,8 +283,7 @@ async fn start_session(media: &FakeMediaSource) -> (RunningDaemon, RecordingDevi
     let daemon = start_device_daemon().await;
     let device_app = RecordingDeviceApp::connect(daemon.app_address).await;
     let session = Session::connect(daemon.tray_address).await.unwrap();
-    let media = media.clone();
-    tokio::spawn(async move { session.run(&media, &FakeVolumeControl::default()).await });
+    spawn_session(session, media.clone());
     (daemon, device_app)
 }
 

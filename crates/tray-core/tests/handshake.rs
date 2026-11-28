@@ -12,11 +12,10 @@ use protocol::{
     ProtocolVersion, SoftwareVersion, TrayMessage,
 };
 use std::net::SocketAddr;
-use support::RecordingDeviceApp;
+use support::{RecordingDeviceApp, spawn_session};
 use test_support::{PATIENCE, start_device_daemon};
 use tokio::net::{TcpListener, TcpStream};
 use tray_core::media::{FakeMediaSource, NowPlaying, PlaybackState};
-use tray_core::volume::FakeVolumeControl;
 use tray_core::{ConnectError, Session};
 
 fn other_protocol_version() -> ProtocolVersion {
@@ -138,7 +137,7 @@ async fn the_device_daemon_refuses_a_tray_app_speaking_another_protocol_version(
         progress: None,
     }));
     let session = Session::connect(daemon.tray_address).await.unwrap();
-    tokio::spawn(async move { session.run(&media, &FakeVolumeControl::default()).await });
+    spawn_session(session, media);
     device_app
         .wait_for(&DaemonMessage::NowPlaying(Some(protocol::NowPlaying {
             title: "Teardrop".to_owned(),

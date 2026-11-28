@@ -23,6 +23,7 @@ use test_support::{
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tray_core::clock::FakeClock;
 use tray_core::link::{FakeLinkWatcher, Link};
 use tray_core::media::{FakeMediaSource, NowPlaying, PlaybackState};
 use tray_core::volume::FakeVolumeControl;
@@ -55,7 +56,12 @@ fn run(connection: Connection, link: &FakeLinkWatcher) -> watch::Receiver<Connec
     media.set(Some(teardrop()));
     tokio::spawn(async move {
         connection
-            .run(&link, &media, &FakeVolumeControl::default())
+            .run(
+                &link,
+                &media,
+                &FakeVolumeControl::default(),
+                &FakeClock::default(),
+            )
             .await;
     });
     state

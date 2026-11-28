@@ -171,6 +171,9 @@ async fn receive_from_tray(
             TrayMessage::Volume(current) => {
                 state.volume.send_replace(current);
             }
+            TrayMessage::Clock(clock) => {
+                state.clock.send_replace(Some(Arrived::new(clock)));
+            }
             // Its arrival is all that counts.
             TrayMessage::Heartbeat => {}
         }
@@ -184,6 +187,6 @@ fn names(state: &State, id: ArtworkId) -> bool {
         .now_playing
         .borrow()
         .as_ref()
-        .and_then(|arrived| arrived.now_playing.artwork)
+        .and_then(|arrived| arrived.reported.artwork)
         == Some(id)
 }

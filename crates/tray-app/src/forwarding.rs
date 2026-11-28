@@ -1,13 +1,16 @@
 //! Wires the Tray core to Windows: Now Playing from the Windows
-//! `MediaSource` and the Volume from the Windows `VolumeControl` go through a
+//! `MediaSource`, the Volume from the Windows `VolumeControl` and the clock
+//! from the Windows `ComputerClock` go through a
 //! Tray core [`Connection`] to the Device whenever the Windows `LinkWatcher`
 //! sees the Device's USB network, and the Device's input back.
 
+use crate::windows_clock::WindowsClock;
 use crate::windows_link::WindowsLinkWatcher;
 use crate::windows_media::{StartError, WindowsMediaSource};
 use crate::windows_volume::WindowsVolumeControl;
 use tokio::sync::oneshot;
 use tray_core::Connection;
+use tray_core::clock::ComputerClock;
 use tray_core::link::LinkWatcher;
 use tray_core::media::MediaSource;
 use tray_core::volume::VolumeControl;
@@ -46,7 +49,7 @@ pub async fn forward_to_device(
     let media = WindowsMediaSource::start().await.map_err(Stopped::Media)?;
     let volume = WindowsVolumeControl::start().await;
     let link = WindowsLinkWatcher::start(connection.device().ip());
-    let outcome = forward(&connection, &link, &media, &volume, quit).await;
+    let outcome = forward(&connection, &link, &media, &volume, &WindowsClock, quit).await;
     tokio::join!(media.stop(), volume.stop(), link.stop());
     outcome
 }
@@ -54,21 +57,23 @@ pub async fn forward_to_device(
 /// Runs `connection` until `quit` resolves or `media` stops, whatever state
 /// the connection is in: a source that stops is noticed in No link and Link
 /// too, not only when a running session ends over it.
-async fn forward<L, M, V>(
+async fn forward<L, M, V, C>(
     connection: &Connection,
     link: &L,
     media: &M,
     volume: &V,
+    clock: &C,
     quit: oneshot::Receiver<()>,
 ) -> Result<(), Stopped>
 where
     L: LinkWatcher,
     M: MediaSource,
     V: VolumeControl,
+    C: ComputerClock,
 {
     let mut now_playing = media.now_playing();
     tokio::select! {
-        never = connection.run(link, media, volume) => match never {},
+        never = connection.run(link, media, volume, clock) => match never {},
         () = async { while now_playing.changed().await.is_ok() {} } => Err(Stopped::MediaEnded),
         _quit = quit => Ok(()),
     }
@@ -79,6 +84,7 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
     use std::time::Duration;
+    use tray_core::clock::FakeClock;
     use tray_core::link::{FakeLinkWatcher, Link};
     use tray_core::media::FakeMediaSource;
     use tray_core::volume::FakeVolumeControl;
@@ -91,7 +97,8 @@ mod tests {
         let media = FakeMediaSource::new();
         let volume = FakeVolumeControl::default();
         let (_quit, quit_requested) = oneshot::channel();
-        let forwarding = forward(&connection, &link, &media, &volume, quit_requested);
+        let clock = FakeClock::default();
+        let forwarding = forward(&connection, &link, &media, &volume, &clock, quit_requested);
 
         media.stop();
         let stopped = tokio::time::timeout(Duration::from_secs(5), forwarding)

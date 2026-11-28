@@ -4,6 +4,7 @@
 //! runs as the Simulator.
 
 mod artworks;
+mod clock_face;
 pub mod daemon_link;
 mod input;
 mod play_pause;

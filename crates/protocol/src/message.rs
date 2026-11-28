@@ -1,4 +1,4 @@
-use crate::{Artwork, ArtworkId, Percent, Progress};
+use crate::{Artwork, ArtworkId, Clock, Percent, Progress};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -84,6 +84,11 @@ pub enum TrayMessage {
     /// session supplied cannot be read). The Device shows the song without
     /// Artwork rather than waiting for it.
     ArtworkUnavailable(ArtworkId),
+    /// The computer's Clock: sent first after the Handshake, then whenever
+    /// the Device would otherwise show something else than the computer (a
+    /// change of time zone, daylight saving time, 12/24 h setting or date
+    /// text, or the computer's clock set).
+    Clock(Clock),
     /// The Tray app is still there ([`heartbeats`](crate::heartbeats)).
     Heartbeat,
 }

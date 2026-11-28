@@ -5,14 +5,38 @@
 
 use protocol::local::{AppMessage, DaemonMessage};
 use protocol::{
-    Artwork, ArtworkId, DeviceMessage, Handshake, Image, InputAction, MessageReader, MessageWriter,
-    NowPlaying, PROTOCOL_VERSION, Percent, PlaybackRate, PlaybackState, Progress, ProtocolVersion,
-    Rgb, RgbPixels, SoftwareVersion, TrayMessage, Volume,
+    Artwork, ArtworkId, Clock, DateText, DeviceMessage, Handshake, HourCycle, Image, InputAction,
+    MessageReader, MessageWriter, NowPlaying, PROTOCOL_VERSION, Percent, PlaybackRate,
+    PlaybackState, Progress, ProtocolVersion, Rgb, RgbPixels, SoftwareVersion, TrayMessage,
+    UtcOffset, Volume,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fmt::Debug;
 use std::time::Duration;
+
+/// A Clock in the 12-hour cycle with the dates of two days.
+fn clock() -> Clock {
+    Clock::new(
+        Duration::from_millis(1_795_525_530_250),
+        UtcOffset::from_seconds(-5 * 3600).unwrap(),
+        HourCycle::Twelve {
+            am: "AM".to_owned(),
+            pm: "PM".to_owned(),
+        },
+        vec![
+            DateText {
+                day: 20_781,
+                text: "Tuesday, November 24".to_owned(),
+            },
+            DateText {
+                day: 20_782,
+                text: "Wednesday, November 25".to_owned(),
+            },
+        ],
+    )
+    .unwrap()
+}
 
 fn percent(value: u8) -> Percent {
     Percent::try_from(value).unwrap()
@@ -95,6 +119,7 @@ fn tray_message_samples() -> Vec<TrayMessage> {
             | TrayMessage::Volume(_)
             | TrayMessage::Artwork(_)
             | TrayMessage::ArtworkUnavailable(_)
+            | TrayMessage::Clock(_)
             | TrayMessage::Heartbeat => {}
         }
     }
@@ -143,6 +168,16 @@ fn tray_message_samples() -> Vec<TrayMessage> {
             muted: true,
         })),
         TrayMessage::Volume(None),
+        TrayMessage::Clock(clock()),
+        TrayMessage::Clock(
+            Clock::new(
+                Duration::ZERO,
+                UtcOffset::UTC,
+                HourCycle::TwentyFour,
+                Vec::new(),
+            )
+            .unwrap(),
+        ),
         TrayMessage::Heartbeat,
     ];
     samples.iter().for_each(covered);
@@ -174,7 +209,8 @@ fn daemon_message_samples() -> Vec<DaemonMessage> {
             | DaemonMessage::Volume(_)
             | DaemonMessage::Artwork(_)
             | DaemonMessage::ArtworkUnavailable(_)
-            | DaemonMessage::Connected(_) => {}
+            | DaemonMessage::Connected(_)
+            | DaemonMessage::Clock(_) => {}
         }
     }
     let samples = vec![
@@ -193,6 +229,7 @@ fn daemon_message_samples() -> Vec<DaemonMessage> {
         DaemonMessage::Volume(None),
         DaemonMessage::Connected(true),
         DaemonMessage::Connected(false),
+        DaemonMessage::Clock(clock()),
     ];
     samples.iter().for_each(covered);
     samples

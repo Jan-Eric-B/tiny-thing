@@ -1,6 +1,6 @@
 //! Seam 1 harness: a recording stand-in for the Device app on the Device
-//! daemon's local socket. The Device daemon itself and the paused-clock
-//! helpers are in `test-support`.
+//! daemon's local socket, and sessions run in a task of their own. The
+//! Device daemon itself and the paused-clock helpers are in `test-support`.
 
 use protocol::local::{AppMessage, DaemonMessage};
 use protocol::{InputAction, MessageReader, MessageWriter};
@@ -8,6 +8,43 @@ use std::net::SocketAddr;
 use test_support::PATIENCE;
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::task::JoinHandle;
+use tray_core::clock::FakeClock;
+use tray_core::media::FakeMediaSource;
+use tray_core::volume::FakeVolumeControl;
+use tray_core::{Session, SessionError};
+
+/// Runs `session` in a task of its own with Now Playing from `media`, a fake
+/// Volume and the computer's real time at UTC, until it ends.
+#[allow(
+    dead_code,
+    reason = "each test file compiles this module, not all of them use it"
+)]
+pub fn spawn_session(
+    session: Session,
+    media: FakeMediaSource,
+) -> JoinHandle<Result<(), SessionError>> {
+    tokio::spawn(async move {
+        session
+            .run(&media, &FakeVolumeControl::default(), &FakeClock::default())
+            .await
+    })
+}
+
+/// Runs `session` in a task of its own with Now Playing from `media`, the
+/// Volume from `volume` and the computer's clock from `clock`, until it ends.
+#[allow(
+    dead_code,
+    reason = "each test file compiles this module, not all of them use it"
+)]
+pub fn spawn_session_with(
+    session: Session,
+    media: FakeMediaSource,
+    volume: FakeVolumeControl,
+    clock: FakeClock,
+) -> JoinHandle<Result<(), SessionError>> {
+    tokio::spawn(async move { session.run(&media, &volume, &clock).await })
+}
 
 /// Stands in for the Device app: connects to the Device daemon's local socket,
 /// records every message it receives and sends input actions on request.

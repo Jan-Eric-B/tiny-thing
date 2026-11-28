@@ -5,8 +5,8 @@
 //
 // Physical input arrives as key events. In the Simulator the keyboard
 // stands in for the Device: Enter is the dial press, 1, 2 and 3 are buttons
-// 1 to 3, and the right and left arrow keys (or the mouse wheel) turn the
-// dial clockwise and counter-clockwise. Which action an input stands for is
+// 1 to 3, Escape is the back button, and the right and left arrow keys (or
+// the mouse wheel) turn the dial clockwise and counter-clockwise. Which action an input stands for is
 // decided in Rust (input.rs).
 
 // A physical input on the Device.
@@ -18,6 +18,8 @@ export enum DeviceInput {
     // One click of the dial.
     dial-clockwise,
     dial-counter-clockwise,
+    // Switches between Now Playing and the Clock.
+    back,
 }
 
 // An on-screen control.
@@ -188,6 +190,54 @@ component NotConnectedHint inherits Rectangle {
             color: #ffffff;
             font-size: 20px;
             vertical-alignment: center;
+        }
+    }
+}
+
+// The Clock screen: the computer's time, large, with its date below, on
+// black. Opaque, so nothing of Now Playing shows through it.
+component ClockFace inherits Rectangle {
+    in property <string> time;
+    // Before or after noon, in 12 hours; empty in 24 hours.
+    in property <string> marker;
+    // Empty when the Device has no date for today.
+    in property <string> date;
+
+    background: #000000;
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 8px;
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: 16px;
+
+            Text {
+                text: root.time;
+                color: #ffffff;
+                font-size: 176px;
+                font-weight: 300;
+                vertical-alignment: center;
+                accessible-role: text;
+                accessible-label: "Clock";
+                accessible-value: root.time;
+            }
+
+            if root.marker != "": Text {
+                text: root.marker;
+                color: #ffffffb3;
+                font-size: 44px;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.date != "": Text {
+            text: root.date;
+            color: #ffffffb3;
+            font-size: 36px;
+            horizontal-alignment: center;
+            overflow: elide;
         }
     }
 }
@@ -387,6 +437,12 @@ export component AppWindow inherits Window {
     // Whether the Device is Connected to the Tray app; until it is, a hint
     // says so.
     in property <bool> connected;
+    // Whether the Clock screen shows instead of Now Playing, and what it
+    // shows.
+    in property <bool> clock-shown;
+    in property <string> clock-time;
+    in property <string> clock-marker;
+    in property <string> clock-date;
 
     // A song change: the look shown so far, set as `previous`, stays beneath
     // while the current one fades in over it. Each time `fades` goes up, one
@@ -556,6 +612,10 @@ export component AppWindow inherits Window {
                 root.device-input(DeviceInput.button-3);
                 return accept;
             }
+            if (event.text == Key.Escape) {
+                root.device-input(DeviceInput.back);
+                return accept;
+            }
             reject
         }
 
@@ -590,91 +650,102 @@ export component AppWindow inherits Window {
                 accept
             }
 
-            HorizontalLayout {
-                padding: root.has-artwork ? root.artwork-margin : 48px;
-                spacing: root.has-artwork ? 32px : 0px;
+            // Now Playing; hidden under the Clock, also from screen readers.
+            Rectangle {
+                visible: !root.clock-shown;
 
-                // As large as the Artwork can get (ARTWORK_BOX in the
-                // protocol), and empty without Artwork. Always there, so the
-                // look can say where the Artwork box is.
-                VerticalLayout {
-                    alignment: center;
+                HorizontalLayout {
+                    padding: root.has-artwork ? root.artwork-margin : 48px;
+                    spacing: root.has-artwork ? 32px : 0px;
 
-                    artwork-slot := Rectangle {
-                        width: root.has-artwork ? root.artwork-box-side : 0px;
-                        height: self.width;
-
-                        if root.has-artwork: artwork-box := ArtworkBox {
-                            width: parent.width;
-                            height: parent.height;
-                            opacity: root.artwork-fades ? root.fade-in : 1;
-                            shown: root.artwork-shown;
-                            artwork: root.artwork;
-                        }
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 12px;
-                    alignment: center;
-
-                    title-text := TitleText {
-                        text: root.now-playing-title;
-                        opacity: root.title-fades ? root.fade-in : 1;
-                    }
-
-                    artist-text := ArtistText {
-                        text: root.now-playing-artist;
-                        opacity: root.artist-fades ? root.fade-in : 1;
-                    }
-
-                    if root.has-now-playing && root.has-progress: ProgressBar {
-                        progress: root.progress;
-                        position-text: root.position-text;
-                        duration-text: root.duration-text;
-                        can-seek: root.can-seek;
-                        accent: root.shown-accent;
-                        seek(fraction) => {
-                            root.seek(fraction);
-                        }
-                    }
-
-                    if root.has-now-playing: HorizontalLayout {
-                        padding-top: 12px;
-                        // Three controls fill the text beside the Artwork
-                        // exactly.
-                        spacing: root.has-artwork ? 8px : 16px;
+                    // As large as the Artwork can get (ARTWORK_BOX in the
+                    // protocol), and empty without Artwork. Always there, so the
+                    // look can say where the Artwork box is.
+                    VerticalLayout {
                         alignment: center;
 
-                        ControlButton {
-                            label: "Previous";
-                            icon: Icons.previous;
-                            icon-color: root.shown-accent;
-                            clicked => {
-                                root.touch-control(TouchControl.previous);
+                        artwork-slot := Rectangle {
+                            width: root.has-artwork ? root.artwork-box-side : 0px;
+                            height: self.width;
+
+                            if root.has-artwork: artwork-box := ArtworkBox {
+                                width: parent.width;
+                                height: parent.height;
+                                opacity: root.artwork-fades ? root.fade-in : 1;
+                                shown: root.artwork-shown;
+                                artwork: root.artwork;
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 12px;
+                        alignment: center;
+
+                        title-text := TitleText {
+                            text: root.now-playing-title;
+                            opacity: root.title-fades ? root.fade-in : 1;
+                        }
+
+                        artist-text := ArtistText {
+                            text: root.now-playing-artist;
+                            opacity: root.artist-fades ? root.fade-in : 1;
+                        }
+
+                        if root.has-now-playing && root.has-progress: ProgressBar {
+                            progress: root.progress;
+                            position-text: root.position-text;
+                            duration-text: root.duration-text;
+                            can-seek: root.can-seek;
+                            accent: root.shown-accent;
+                            seek(fraction) => {
+                                root.seek(fraction);
                             }
                         }
 
-                        ControlButton {
-                            label: root.playing ? "Pause" : "Play";
-                            icon: root.playing ? Icons.pause : Icons.play;
-                            icon-color: root.shown-accent;
-                            size: 112px;
-                            clicked => {
-                                root.touch-control(TouchControl.play-pause);
-                            }
-                        }
+                        if root.has-now-playing: HorizontalLayout {
+                            padding-top: 12px;
+                            // Three controls fill the text beside the Artwork
+                            // exactly.
+                            spacing: root.has-artwork ? 8px : 16px;
+                            alignment: center;
 
-                        ControlButton {
-                            label: "Next";
-                            icon: Icons.next;
-                            icon-color: root.shown-accent;
-                            clicked => {
-                                root.touch-control(TouchControl.next);
+                            ControlButton {
+                                label: "Previous";
+                                icon: Icons.previous;
+                                icon-color: root.shown-accent;
+                                clicked => {
+                                    root.touch-control(TouchControl.previous);
+                                }
+                            }
+
+                            ControlButton {
+                                label: root.playing ? "Pause" : "Play";
+                                icon: root.playing ? Icons.pause : Icons.play;
+                                icon-color: root.shown-accent;
+                                size: 112px;
+                                clicked => {
+                                    root.touch-control(TouchControl.play-pause);
+                                }
+                            }
+
+                            ControlButton {
+                                label: "Next";
+                                icon: Icons.next;
+                                icon-color: root.shown-accent;
+                                clicked => {
+                                    root.touch-control(TouchControl.next);
+                                }
                             }
                         }
                     }
                 }
+            }
+
+            if root.clock-shown: ClockFace {
+                time: root.clock-time;
+                marker: root.clock-marker;
+                date: root.clock-date;
             }
         }
 

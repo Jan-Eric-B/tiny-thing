@@ -56,6 +56,7 @@ async fn send_to_app(
     state.volume.mark_changed();
     state.artwork.mark_changed();
     state.sessions.mark_changed();
+    state.clock.mark_changed();
     let mut told_connected = None;
     // While `holding`, runs out when not Connected has lasted the hold.
     let mut held = std::pin::pin!(tokio::time::sleep(NOT_CONNECTED_HOLD));
@@ -89,6 +90,13 @@ async fn send_to_app(
             changed = state.now_playing.changed() => {
                 changed.map_err(|_| AppLinkError::StateClosed)?;
                 DaemonMessage::NowPlaying(state.now_playing.borrow_and_update().as_ref().map(Arrived::now))
+            }
+            changed = state.clock.changed() => {
+                changed.map_err(|_| AppLinkError::StateClosed)?;
+                match state.clock.borrow_and_update().as_ref().map(Arrived::now) {
+                    Some(clock) => DaemonMessage::Clock(clock),
+                    None => continue,
+                }
             }
             changed = state.volume.changed() => {
                 changed.map_err(|_| AppLinkError::StateClosed)?;

@@ -3,7 +3,7 @@
 //! They use the same framing as the connection to the Tray app, but no
 //! Handshake: both programs run on the same Device.
 
-use crate::{Artwork, ArtworkId, InputAction, NowPlaying, Volume};
+use crate::{Artwork, ArtworkId, Clock, InputAction, NowPlaying, Volume};
 use serde::{Deserialize, Serialize};
 
 /// A message from the Device daemon to the Device app.
@@ -25,6 +25,11 @@ pub enum DaemonMessage {
     /// (closed, or silent for 3 seconds). Sent at once to every Device app
     /// connection, then on every change.
     Connected(bool),
+    /// The computer's Clock, as it is when sent. Kept by the Device daemon
+    /// once a Tray app has sent it, also after that connection ends, so a
+    /// Device app gets it whenever the Device has been Connected since boot,
+    /// and never before.
+    Clock(Clock),
 }
 
 /// A message from the Device app to the Device daemon.

@@ -9,11 +9,10 @@ mod support;
 use protocol::InputAction;
 use protocol::local::DaemonMessage;
 use std::time::Duration;
-use support::RecordingDeviceApp;
+use support::{RecordingDeviceApp, spawn_session};
 use test_support::{PATIENCE, RunningDaemon, start_device_daemon};
 use tokio::task::JoinHandle;
 use tray_core::media::{FakeMediaSource, NowPlaying, PlaybackState, TransportControl};
-use tray_core::volume::FakeVolumeControl;
 use tray_core::{Session, SessionError};
 
 /// How long a test lets messages already sent settle where nothing tells
@@ -59,12 +58,7 @@ async fn start_session(
     let media = FakeMediaSource::new();
     media.set(Some(song(title)));
     let session = Session::connect(daemon.tray_address).await.unwrap();
-    let media_for_session = media.clone();
-    let running = tokio::spawn(async move {
-        session
-            .run(&media_for_session, &FakeVolumeControl::default())
-            .await
-    });
+    let running = spawn_session(session, media.clone());
     device_app.wait_for(&shown(title)).await;
     (media, running)
 }

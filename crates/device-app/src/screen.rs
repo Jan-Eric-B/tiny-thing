@@ -2,11 +2,15 @@
 //! touch input into input actions.
 
 use crate::artworks::{Artworks, Shown, TakenIn};
+use crate::clock_face::ClockScreen;
+use crate::input::DeviceAction;
 use crate::play_pause::PlayPause;
 use crate::progress::Progress;
 use crate::{AppWindow, Look, Motion, input};
 use protocol::local::DaemonMessage;
-use protocol::{Artwork, ArtworkId, ImageError, InputAction, NowPlaying, PlaybackState, Volume};
+use protocol::{
+    Artwork, ArtworkId, Clock, ImageError, InputAction, NowPlaying, PlaybackState, Volume,
+};
 use slint::{Color, ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -60,6 +64,10 @@ pub const VOLUME_INDICATOR_HOLD: Duration = Duration::from_millis(1500);
 /// a debug build.
 pub const ARTWORK_WAIT: Duration = Duration::from_millis(300);
 
+/// How long nothing has to play (nothing, or a song paused) before the
+/// Clock screen shows by itself.
+pub const IDLE_AFTER: Duration = Duration::from_secs(2 * 60);
+
 /// How far a song change's fade may have got for a further change to join
 /// it: Artwork that arrives just after [`ARTWORK_WAIT`] ran out (so the
 /// empty box never shows in full), or a new song during the fade whose
@@ -108,7 +116,18 @@ struct State {
     seek_hold: Timer,
     /// Lets go of the previous look once its fade has ended.
     fade_end: Timer,
-    clock: Box<dyn Fn() -> Instant>,
+    /// Whether the Device is Connected, as the Device daemon last said.
+    connected: Cell<bool>,
+    /// The computer's Clock, known once the Device has been Connected (since
+    /// the Device app started, or the Device daemon kept it from before),
+    /// and whether the Clock or Now Playing shows.
+    clock_screen: RefCell<ClockScreen>,
+    /// Changes the screen when [`ClockScreen::next_change`] comes: turns the
+    /// minute while the Clock shows, or shows the Clock once nothing has
+    /// played for [`IDLE_AFTER`].
+    clock_screen_timer: Timer,
+    /// The monotonic time, by which everything on the screen moves on.
+    now_fn: Box<dyn Fn() -> Instant>,
     send: Box<dyn Fn(InputAction)>,
 }
 
@@ -191,13 +210,14 @@ impl Screen {
         Self::with_clock(window, send, Instant::now)
     }
 
-    /// Like [`new`](Self::new), with the progress moving on by `clock`
-    /// rather than the system's monotonic clock; for tests.
+    /// Like [`new`](Self::new), with the screen moving on by `now` rather
+    /// than the system's monotonic clock; for tests.
     pub fn with_clock(
         window: &AppWindow,
         send: impl Fn(InputAction) + 'static,
-        clock: impl Fn() -> Instant + 'static,
+        now: impl Fn() -> Instant + 'static,
     ) -> Self {
+        let started = now();
         let state = Rc::new(State {
             window: window.clone_strong(),
             play_pause: RefCell::new(PlayPause::new()),
@@ -212,14 +232,20 @@ impl Screen {
             progress_tick: Timer::default(),
             seek_hold: Timer::default(),
             fade_end: Timer::default(),
-            clock: Box::new(clock),
+            connected: Cell::new(false),
+            clock_screen: RefCell::new(ClockScreen::new(IDLE_AFTER, started)),
+            clock_screen_timer: Timer::default(),
+            now_fn: Box::new(now),
             send: Box::new(send),
         });
         // The window holds only weak references, so dropping the `Screen`
         // frees it even though the window outlives it.
         let weak = Rc::downgrade(&state);
         window.on_device_input(move |device_input| {
-            act(&weak, input::device_input_action(device_input));
+            match input::device_input_action(device_input) {
+                DeviceAction::Input(action) => act(&weak, action),
+                DeviceAction::Back => back(&weak),
+            }
         });
         let weak = Rc::downgrade(&state);
         window.on_touch_control(move |control| {
@@ -237,7 +263,8 @@ impl Screen {
     }
 
     /// Updates the screen for `message`. Until a message says that the
-    /// Device is Connected, the screen says that it is not. A message that
+    /// Device is Connected, the screen says that it is not; until one brings
+    /// the computer's Clock, there is no Clock screen. A message that
     /// changes the Artwork, Backdrop, title or artist shown fades them in
     /// ([`State::change_look`]); everything else changes at once. A new
     /// song waits for its own Artwork first ([`State::report_now_playing`]).
@@ -270,7 +297,13 @@ impl Screen {
                 self.state.artworks.borrow_mut().take_in_unavailable(id);
                 self.state.artwork_news(id);
             }
-            DaemonMessage::Connected(connected) => self.state.window.set_connected(connected),
+            DaemonMessage::Connected(connected) => {
+                self.state.connected.set(connected);
+                self.state.window.set_connected(connected);
+                // Whether anything plays depends on it.
+                self.state.update_idle();
+            }
+            DaemonMessage::Clock(clock) => self.state.report_clock(clock),
         }
     }
 }
@@ -321,6 +354,17 @@ fn seek(state: &Weak<State>, fraction: f32) {
     if let Some(position) = position {
         act(state, InputAction::Seek(position));
     }
+}
+
+/// The back button: switches between Now Playing and the Clock, once the
+/// Clock is known ([`ClockScreen::back`]).
+fn back(state: &Weak<State>) {
+    let Some(state) = state.upgrade() else {
+        return;
+    };
+    let now = state.now();
+    state.clock_screen.borrow_mut().back(now);
+    state.show_screen();
 }
 
 /// Carries out `action`: play/pause and seek show their result at once, a
@@ -592,10 +636,13 @@ impl State {
         }
     }
 
-    /// Shows the play/pause state, and the progress moving or not with it.
+    /// Shows the play/pause state, and the progress moving or not with it;
+    /// whether anything plays changes with it
+    /// ([`update_idle`](Self::update_idle)).
     fn show_play_pause(self: &Rc<Self>) {
         let shown = self.play_pause.borrow().shown();
         self.window.set_playing(shown == PlaybackState::Playing);
+        self.update_idle();
         let now = self.now();
         if let Some(progress) = self.progress.borrow_mut().as_mut() {
             progress.show_playback(shown, now);
@@ -603,8 +650,62 @@ impl State {
         self.show_progress();
     }
 
+    /// Takes in whether anything plays: the play/pause state shown is
+    /// playing, and the Device is Connected, as what the computer last
+    /// reported as playing may long have stopped otherwise. Playing ends the
+    /// Clock that shows for nothing playing; anything else starts the count
+    /// towards it ([`IDLE_AFTER`]).
+    fn update_idle(self: &Rc<Self>) {
+        let playing =
+            self.play_pause.borrow().shown() == PlaybackState::Playing && self.connected.get();
+        let now = self.now();
+        self.clock_screen.borrow_mut().playing(playing, now);
+        self.show_screen();
+    }
+
     fn now(&self) -> Instant {
-        (self.clock)()
+        (self.now_fn)()
+    }
+
+    /// Takes in the computer's Clock.
+    fn report_clock(self: &Rc<Self>, clock: Clock) {
+        let now = self.now();
+        self.clock_screen.borrow_mut().take_in(clock, now);
+        self.show_screen();
+    }
+
+    /// Shows the Clock screen or Now Playing ([`ClockScreen`]), the Clock as
+    /// it is now, and keeps it so until [`ClockScreen::next_change`]: the
+    /// minute turns on time while the Clock shows, and the Clock shows once
+    /// nothing has played for [`IDLE_AFTER`].
+    fn show_screen(self: &Rc<Self>) {
+        let now = self.now();
+        let clock_screen = self.clock_screen.borrow();
+        let (face, next_change) = (clock_screen.face(now), clock_screen.next_change(now));
+        drop(clock_screen);
+        let window = &self.window;
+        window.set_clock_shown(face.is_some());
+        if let Some(face) = face {
+            window.set_clock_time(face.time.into());
+            window.set_clock_marker(face.marker.into());
+            window.set_clock_date(face.date.into());
+        }
+        match next_change {
+            Some(next_change) => {
+                let weak = Rc::downgrade(self);
+                // Restarts the timer when it is running already.
+                self.clock_screen_timer.start(
+                    TimerMode::SingleShot,
+                    next_change.saturating_duration_since(now),
+                    move || {
+                        if let Some(state) = weak.upgrade() {
+                            state.show_screen();
+                        }
+                    },
+                );
+            }
+            None => self.clock_screen_timer.stop(),
+        }
     }
 
     /// Takes in the progress of a new Now Playing with `playback`; `None`

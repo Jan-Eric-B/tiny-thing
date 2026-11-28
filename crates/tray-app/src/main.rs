@@ -14,6 +14,8 @@ mod retry;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
+mod windows_clock;
+#[cfg(windows)]
 mod windows_link;
 #[cfg(windows)]
 mod windows_media;

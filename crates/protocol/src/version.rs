@@ -18,7 +18,8 @@ pub struct ProtocolVersion(pub u16);
 /// 6: Now Playing carries the position, duration, playback rate and whether
 ///    it can seek; the Device sends seeks.
 /// 7: both sides send heartbeats.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(7);
+/// 8: the Tray app sends the computer's Clock.
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(8);
 
 impl fmt::Display for ProtocolVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

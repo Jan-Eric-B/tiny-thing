@@ -5,7 +5,9 @@
 //! play/pause or seek on the Device falls back after a moment; Volume steps
 //! change the fake Volume, which the Device then shows. Like the Tray app,
 //! it connects again whenever the Device daemon comes back, and the link
-//! counts as always present, as for the Simulator:
+//! counts as always present, as for the Simulator. The Clock is the
+//! computer's real time at the UTC offset `--utc-offset` (minutes, UTC by
+//! default), in 24 hours unless `--twelve-hour`, with English dates:
 //!
 //! ```text
 //! cargo run -p device-daemon
@@ -30,9 +32,10 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 use tray_core::Connection;
+use tray_core::clock::{CivilDate, ComputerClock, FakeClock, HourCycle, LocalTime, UtcOffset};
 use tray_core::link::{FakeLinkWatcher, Link};
 use tray_core::media::{
     Artwork, FakeMediaSource, NowPlaying, PlaybackState, Progress, UnreadableArtwork,
@@ -97,6 +100,63 @@ struct Args {
     /// Report the Volume as muted.
     #[arg(long)]
     muted: bool,
+
+    /// The computer's UTC offset in minutes, at most 18 hours either way.
+    #[arg(long, default_value = "0", allow_negative_numbers = true, value_parser = utc_offset)]
+    utc_offset: UtcOffset,
+
+    /// Show the time in 12 hours with AM and PM.
+    #[arg(long)]
+    twelve_hour: bool,
+}
+
+/// Reads a UTC offset in minutes.
+fn utc_offset(argument: &str) -> Result<UtcOffset, String> {
+    let minutes: i32 = argument.parse().map_err(|error| format!("{error}"))?;
+    minutes
+        .checked_mul(60)
+        .ok_or_else(|| "too far from UTC".to_owned())
+        .and_then(|seconds| UtcOffset::from_seconds(seconds).map_err(|error| error.to_string()))
+}
+
+/// The computer's real time on a [`FakeClock`], with dates written as in
+/// English: `Tuesday, November 24`.
+struct EnglishClock(FakeClock);
+
+impl ComputerClock for EnglishClock {
+    fn now(&self) -> LocalTime {
+        self.0.now()
+    }
+
+    fn date_text(&self, day: i32) -> Option<String> {
+        const WEEKDAYS: [&str; 7] = [
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+        ];
+        const MONTHS: [&str; 12] = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
+        let date = CivilDate::from_day(day);
+        let weekday = WEEKDAYS.get(usize::from(date.weekday))?;
+        let month = MONTHS.get(usize::from(date.month).checked_sub(1)?)?;
+        Some(format!("{weekday}, {month} {}", date.day))
+    }
 }
 
 /// Reads a level from 0 to 100.
@@ -187,12 +247,21 @@ async fn main() -> ExitCode {
         muted: args.muted,
     });
 
+    let clock = FakeClock::new(SystemTime::now(), args.utc_offset);
+    if args.twelve_hour {
+        clock.set_hour_cycle(HourCycle::Twelve {
+            am: "AM".to_owned(),
+            pm: "PM".to_owned(),
+        });
+    }
+    let clock = EnglishClock(clock);
+
     // Logs each state it enters.
     let connection = Connection::new(args.device);
     let link = FakeLinkWatcher::new(Link::Present);
 
     tokio::select! {
-        never = connection.run(&link, &media, &volume) => match never {},
+        never = connection.run(&link, &media, &volume, &clock) => match never {},
         _ = tokio::signal::ctrl_c() => ExitCode::SUCCESS,
     }
 }

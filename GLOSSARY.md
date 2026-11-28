@@ -75,6 +75,12 @@ _Avoid_: Mark good, commit
 One archive holding the recent logs of the Tray app and the Device, saved on request for troubleshooting.
 _Avoid_: Logs (for the archive), bug report
 
+### Screens
+
+**Clock**:
+The Device screen that shows the computer's time and date, large. It shows when nothing has played for two minutes or when the back button chooses it, and only once the Device has been Connected since it started.
+_Avoid_: Idle screen, screensaver, standby
+
 ### Media
 
 **Media session**:

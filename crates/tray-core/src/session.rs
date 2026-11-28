@@ -4,22 +4,23 @@
 use crate::TRAY_APP_VERSION;
 use crate::artwork;
 use crate::artwork_supply::ArtworkSupply;
+use crate::clock::{ComputerClock, HourCycle, LocalTime};
 use crate::media::{ControlError, MediaSource, NowPlaying, TransportControl};
 use crate::volume::{Step, Volume, VolumeControl, VolumeError};
 use protocol::{
-    ArtworkId, DeviceMessage, FrameError, Handshake, HandshakeError, InputAction, MessageReader,
-    MessageWriter, SILENT_INTERVALS, Silence, TrayMessage,
+    ArtworkId, DateText, DeviceMessage, FrameError, Handshake, HandshakeError, InputAction,
+    MAX_DATE_TEXT, MAX_DATES, MessageReader, MessageWriter, SILENT_INTERVALS, Silence, TrayMessage,
 };
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, watch};
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 
 /// How many Volume steps from the Device may wait while one is carried out.
 /// Setting the Volume takes milliseconds, so this only fills up when the
@@ -42,6 +43,24 @@ pub const NOTHING_PLAYING_HOLD: Duration = Duration::from_millis(500);
 /// some report every few seconds while playing; within this the Device
 /// already shows the right second.
 const POSITION_TOLERANCE: Duration = Duration::from_secs(1);
+
+/// How often the computer's clock is looked at for a change the Device would
+/// not follow by itself: a change of time zone, daylight saving time, 12/24 h
+/// setting or date text, a new day, or the clock set. So such a change shows
+/// on the Device within a second.
+const CLOCK_CHECK: Duration = Duration::from_secs(1);
+
+/// How far the computer's wall time may be from where the Device has moved
+/// it on by itself before it is sent again. The two drift apart by far less
+/// in a day; this catches the computer's clock being set.
+const CLOCK_TOLERANCE: Duration = Duration::from_secs(1);
+
+/// How many days' dates a Clock carries: today and the six after it, so a
+/// Device on its own keeps turning the date for a week.
+const DATE_DAYS: i32 = 7;
+
+// A Clock carries at most `MAX_DATES` dates, which caps `DATE_DAYS`.
+const _: () = assert!(DATE_DAYS.unsigned_abs() as usize <= MAX_DATES);
 
 /// How long opening the TCP connection to the Device daemon may take. Over
 /// the USB network it takes a millisecond; a Device that is there but does
@@ -143,8 +162,9 @@ impl Session {
         &self.device_handshake
     }
 
-    /// Forwards Now Playing from `media` and the Volume from `volume` to the
-    /// Device, and the Device's input actions to `media`'s transport controls
+    /// Forwards Now Playing from `media`, the Volume from `volume` and the
+    /// computer's Clock from `clock` to the Device, and the Device's input
+    /// actions to `media`'s transport controls
     /// and to `volume`, until the session ends.
     ///
     /// Sends a heartbeat every second, and ends with `Ok(())` when `media`
@@ -162,10 +182,11 @@ impl Session {
     /// last tap on the progress bar is where the user wants to be. Volume
     /// steps run one after the other too, apart from the transport controls,
     /// so a slow player does not hold them up.
-    pub async fn run<M: MediaSource, V: VolumeControl>(
+    pub async fn run<M: MediaSource, V: VolumeControl, C: ComputerClock>(
         self,
         media: &M,
         volume: &V,
+        clock: &C,
     ) -> Result<(), SessionError> {
         let Self {
             mut reader,
@@ -196,7 +217,7 @@ impl Session {
             never = carry_out(media, &waiting_control) => match never {},
             () = adjust(volume, pending_steps) => Err(SessionError::DeviceGone),
             result = receive_from_device(&mut reader, routes) => result,
-            result = send_to_device(&mut writer, changes) => result,
+            result = send_to_device(&mut writer, changes, clock) => result,
         }
     }
 }
@@ -209,19 +230,23 @@ struct Changes {
     wanted_artwork: mpsc::Receiver<ArtworkId>,
 }
 
-/// Sends the current Now Playing and Volume at once, then every change, the
+/// Sends the computer's Clock first, then the current Now Playing and Volume,
+/// then every change, the
 /// Artwork of Now Playing when the Device asks for it, and a heartbeat every
 /// second ([`protocol::heartbeats`]). Nothing playing after something
 /// playing goes out only once it has lasted [`NOTHING_PLAYING_HOLD`]
 /// ([`Told`]). A change of position alone goes out only when it is more than
 /// [`POSITION_TOLERANCE`] from where the Device has got to by itself
-/// ([`Sent`]).
+/// ([`Sent`]). The Clock goes out again when a look at it every
+/// [`CLOCK_CHECK`] finds that the Device no longer shows the computer's
+/// ([`ToldClock`]).
 ///
 /// Artwork is prepared off this loop ([`ArtworkSupply`]), so Now Playing and
 /// the Volume never wait for it.
-async fn send_to_device(
+async fn send_to_device<C: ComputerClock>(
     writer: &mut MessageWriter<OwnedWriteHalf, TrayMessage>,
     changes: Changes,
+    clock: &C,
 ) -> Result<(), SessionError> {
     let Changes {
         mut now_playing,
@@ -233,6 +258,13 @@ async fn send_to_device(
     let mut artwork = ArtworkSupply::new(artwork::prepare);
     let mut told = Told::default();
     let mut heartbeats = protocol::heartbeats();
+    let mut told_clock: Option<ToldClock> = None;
+    if let Some(current) = read_clock(clock) {
+        writer.send(&TrayMessage::Clock(current.clone())).await?;
+        told_clock = Some(ToldClock::new(current));
+    }
+    let mut clock_checks = tokio::time::interval_at(Instant::now() + CLOCK_CHECK, CLOCK_CHECK);
+    clock_checks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let message = tokio::select! {
             changed = now_playing.changed() => {
@@ -272,6 +304,14 @@ async fn send_to_device(
                 None => continue,
             },
             _ = heartbeats.tick() => TrayMessage::Heartbeat,
+            _ = clock_checks.tick() => {
+                let Some(current) = read_clock(clock) else { continue };
+                if told_clock.as_ref().is_some_and(|told| told.agrees(&current)) {
+                    continue;
+                }
+                told_clock = Some(ToldClock::new(current.clone()));
+                TrayMessage::Clock(current)
+            }
         };
         writer.send(&message).await?;
     }
@@ -355,6 +395,88 @@ impl Sent {
             *aligned = aligned.with_position(shown.position());
         }
         aligned == shown
+    }
+}
+
+/// The computer's clock as the Device is told it: with today's date and the
+/// next days' ([`DATE_DAYS`]), and every text shortened to what a Clock
+/// holds. `None` (logged) for a wall time before 1970, which is a clock not
+/// set at all, and for one after the year 9999: the Device shows no time
+/// rather than a wrong one.
+fn read_clock<C: ComputerClock>(clock: &C) -> Option<protocol::Clock> {
+    let LocalTime {
+        utc,
+        utc_offset,
+        hour_cycle,
+    } = clock.now();
+    let Ok(utc) = utc.duration_since(SystemTime::UNIX_EPOCH) else {
+        tracing::debug!(
+            "cannot tell the Device the computer's clock: it is before 1970, not set at all"
+        );
+        return None;
+    };
+    let hour_cycle = match hour_cycle {
+        HourCycle::TwentyFour => HourCycle::TwentyFour,
+        HourCycle::Twelve { am, pm } => HourCycle::Twelve {
+            am: shortened(am),
+            pm: shortened(pm),
+        },
+    };
+    // Saturates for a wall time after the year 9999, which the Clock
+    // refuses below.
+    let today = utc_offset.local_day(utc);
+    let dates = (0..DATE_DAYS)
+        .filter_map(|ahead| {
+            let day = today.checked_add(ahead)?;
+            let text = shortened(clock.date_text(day)?);
+            Some(DateText { day, text })
+        })
+        .collect();
+    match protocol::Clock::new(utc, utc_offset, hour_cycle, dates) {
+        Ok(made) => Some(made),
+        Err(error) => {
+            tracing::debug!(%error, "cannot tell the Device the computer's clock");
+            None
+        }
+    }
+}
+
+/// `text` cut to at most [`MAX_DATE_TEXT`] bytes, at a character boundary.
+fn shortened(mut text: String) -> String {
+    if text.len() > MAX_DATE_TEXT {
+        let end = (0..=MAX_DATE_TEXT)
+            .rev()
+            .find(|&end| text.is_char_boundary(end))
+            .unwrap_or(0);
+        text.truncate(end);
+    }
+    text
+}
+
+/// The Clock the Device was last told, and when.
+#[derive(Debug)]
+struct ToldClock {
+    clock: protocol::Clock,
+    at: Instant,
+}
+
+impl ToldClock {
+    fn new(clock: protocol::Clock) -> Self {
+        Self {
+            clock,
+            at: Instant::now(),
+        }
+    }
+
+    /// Whether the Device, told this, already shows `current`: the same
+    /// offset, hour cycle and dates, and the wall time it has moved on to by
+    /// itself within [`CLOCK_TOLERANCE`] of `current`'s.
+    fn agrees(&self, current: &protocol::Clock) -> bool {
+        let shown = self.clock.clone().aged(self.at.elapsed());
+        shown.utc().abs_diff(current.utc()) <= CLOCK_TOLERANCE
+            && shown.utc_offset() == current.utc_offset()
+            && shown.hour_cycle() == current.hour_cycle()
+            && shown.dates() == current.dates()
     }
 }
 

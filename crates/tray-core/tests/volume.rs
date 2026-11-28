@@ -9,9 +9,10 @@ mod support;
 
 use protocol::InputAction;
 use protocol::local::DaemonMessage;
-use support::RecordingDeviceApp;
+use support::{RecordingDeviceApp, spawn_session_with};
 use test_support::{PATIENCE, RunningDaemon, start_device_daemon};
 use tray_core::Session;
+use tray_core::clock::FakeClock;
 use tray_core::media::{FakeMediaSource, NowPlaying, PlaybackState, TransportControl};
 use tray_core::volume::{FakeVolumeControl, Percent, Step, Volume, VolumeControl, stepped};
 
@@ -54,8 +55,12 @@ async fn connected(
     }));
     let computer = FakeVolumeControl::new(start);
     let session = Session::connect(daemon.tray_address).await.unwrap();
-    let (media_for_session, computer_for_session) = (media.clone(), computer.clone());
-    tokio::spawn(async move { session.run(&media_for_session, &computer_for_session).await });
+    spawn_session_with(
+        session,
+        media.clone(),
+        computer.clone(),
+        FakeClock::default(),
+    );
     device_app.wait_for(&shown(Some(start))).await;
     (daemon, device_app, media, computer)
 }
