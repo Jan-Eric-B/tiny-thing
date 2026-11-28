@@ -198,9 +198,10 @@ async fn artwork_reaches_the_device_app_at_the_exact_size_it_is_drawn() {
 #[tokio::test]
 async fn non_square_artwork_is_shown_whole_and_undistorted() {
     let (_daemon, mut device_app, media) = connected().await;
-    // A 16:9 thumbnail: white with a black frame one sixteenth wide.
+    // A 16:9 video thumbnail: white with a thin black frame, narrower than
+    // any bar that is trimmed (2.8 % of the width, 3.3 % of the height).
     let framed = cover(1280, 720, |x, y| {
-        let frame = !(80..1200).contains(&x) || !(45..675).contains(&y);
+        let frame = !(36..1244).contains(&x) || !(24..696).contains(&y);
         if frame { BLACK } else { WHITE }
     });
 
@@ -617,4 +618,144 @@ async fn the_tray_core_sends_artwork_only_when_the_device_asks_for_it() {
         TrayMessage::Artwork(artwork) => assert_eq!(artwork.id(), id),
         other => panic!("expected the Artwork, got {other:?}"),
     }
+}
+
+/// A picture of `width` by `height` pixels that is nowhere near black and
+/// has no uniform edge: red grows to the right, green downwards.
+fn scene(width: u32, height: u32) -> impl Fn(u32, u32) -> [u8; 3] {
+    move |x, y| {
+        [
+            (60 + 150 * x / (width - 1)) as u8,
+            (80 + 100 * y / (height - 1)) as u8,
+            120,
+        ]
+    }
+}
+
+/// An image of which only the box of `picture` size at `at` shows the
+/// [`scene`]; around it `bars` is drawn.
+fn bars_around(
+    at: (u32, u32),
+    picture: (u32, u32),
+    bars: impl Fn(u32, u32) -> [u8; 3],
+) -> impl Fn(u32, u32) -> [u8; 3] {
+    let scene = scene(picture.0, picture.1);
+    move |x, y| {
+        let inside = (at.0..at.0 + picture.0).contains(&x) && (at.1..at.1 + picture.1).contains(&y);
+        if inside {
+            scene(x - at.0, y - at.1)
+        } else {
+            bars(x, y)
+        }
+    }
+}
+
+/// The scene alone, as an Artwork of its own size.
+fn scene_cover(width: u32, height: u32) -> Artwork {
+    cover(width, height, scene(width, height))
+}
+
+/// Asserts that the Device gets the same Artwork, Backdrop and Accent from
+/// both: only the id may differ.
+fn assert_same_picture(shown: &protocol::Artwork, expected: &protocol::Artwork, what: &str) {
+    assert_eq!(
+        pixels(shown.image()),
+        pixels(expected.image()),
+        "{what}: Artwork"
+    );
+    assert_eq!(
+        pixels(shown.backdrop()),
+        pixels(expected.backdrop()),
+        "{what}: Backdrop"
+    );
+    assert_eq!(accent(shown), accent(expected), "{what}: Accent");
+}
+
+#[tokio::test]
+async fn black_bars_left_and_right_of_a_portrait_picture_are_trimmed() {
+    let (_daemon, mut device_app, media) = connected().await;
+    // A YouTube Short: a 9:16 picture in the middle of a 16:9 video
+    // thumbnail.
+    let short = cover(1280, 720, bars_around((438, 0), (404, 720), |_, _| BLACK));
+
+    let shown_short = shown(&media, &mut device_app, "Short", short).await;
+    let picture = shown(&media, &mut device_app, "Picture", scene_cover(404, 720)).await;
+
+    assert_eq!(shown_short.image().size(), Some((198, 352)));
+    assert_same_picture(&shown_short, &picture, "Short");
+}
+
+#[tokio::test]
+async fn black_bars_above_and_below_a_wide_picture_are_trimmed() {
+    let (_daemon, mut device_app, media) = connected().await;
+    // A 16:9 picture in the middle of a 4:3 image.
+    let letterboxed = cover(800, 600, bars_around((0, 75), (800, 450), |_, _| BLACK));
+
+    let shown_image = shown(&media, &mut device_app, "Letterbox", letterboxed).await;
+    let picture = shown(&media, &mut device_app, "Picture", scene_cover(800, 450)).await;
+
+    assert_eq!(shown_image.image().size(), Some((352, 198)));
+    assert_same_picture(&shown_image, &picture, "letterbox");
+}
+
+#[tokio::test]
+async fn a_black_frame_on_all_four_sides_is_trimmed_on_both_axes() {
+    let (_daemon, mut device_app, media) = connected().await;
+    // The frame is 6.25 % of the width and of the height.
+    let framed = cover(1280, 720, bars_around((80, 45), (1120, 630), |_, _| BLACK));
+
+    let shown_frame = shown(&media, &mut device_app, "Frame", framed).await;
+    let picture = shown(&media, &mut device_app, "Picture", scene_cover(1120, 630)).await;
+
+    assert_same_picture(&shown_frame, &picture, "frame");
+}
+
+#[tokio::test]
+async fn bars_that_were_compressed_with_loss_are_trimmed_to_within_a_few_pixels() {
+    let (_daemon, mut device_app, media) = connected().await;
+    let short = cover_as(
+        ImageFormat::Jpeg,
+        1280,
+        720,
+        bars_around((438, 0), (404, 720), |_, _| BLACK),
+    );
+
+    let artwork = shown(&media, &mut device_app, "Short as JPEG", short).await;
+
+    // The picture alone is 198 pixels wide on the Device; the blur around
+    // the picture's edge may leave a few pixels of bar.
+    let (width, height) = artwork.image().size().unwrap();
+    assert_eq!(height, 352);
+    assert!((198..=210).contains(&width), "{width} pixels wide");
+}
+
+#[tokio::test]
+async fn a_cover_with_a_large_light_center_on_black_is_not_trimmed() {
+    let (_daemon, mut device_app, media) = connected().await;
+    // A square cover with a logo of a third of the side in the middle: its
+    // black is no bar. Trimmed, it would be drawn at 200 pixels.
+    let logo = cover(300, 300, bars_around((100, 100), (100, 100), |_, _| BLACK));
+
+    let artwork = shown(&media, &mut device_app, "Logo", logo).await;
+
+    assert_eq!(artwork.image().size(), Some((352, 352)));
+}
+
+#[tokio::test]
+async fn the_artwork_id_names_the_image_as_received_not_the_trimmed_one() {
+    let (_daemon, mut device_app, media) = connected().await;
+    let short = || cover(1280, 720, bars_around((438, 0), (404, 720), |_, _| BLACK));
+    media.set(Some(song("Short", Some(short()))));
+    let id = artwork_id_of(&mut device_app, "Short").await;
+    media.set(Some(song("Picture", Some(scene_cover(404, 720)))));
+    let picture_id = artwork_id_of(&mut device_app, "Picture").await;
+
+    // The same image read anew has the same id; the picture alone, which it
+    // is trimmed to, is another image and has its own.
+    media.set(Some(song("Short again", Some(short()))));
+    let again = artwork_id_of(&mut device_app, "Short again").await;
+
+    assert!(id.is_some());
+    assert_eq!(again, id);
+    assert_ne!(picture_id, id);
 }

@@ -14,10 +14,12 @@ use protocol::{
 };
 use std::io::Cursor;
 
+mod letterbox;
+
 /// The version of this pipeline, part of every [`ArtworkId`]. Raise it when
 /// the pipeline makes different pixels or Accents from the same image, so
 /// the Device does not show Artwork it kept from an older Tray app.
-pub(crate) const PIPELINE_VERSION: u32 = 2;
+pub(crate) const PIPELINE_VERSION: u32 = 3;
 
 /// The largest source image read, per side. Media players hand out a few
 /// hundred to a few thousand pixels. At this size the pipeline takes about
@@ -115,7 +117,8 @@ pub(crate) fn prepare(artwork: &media::Artwork) -> Result<protocol::Artwork, Pre
     prepare_source(artwork.id(), source)
 }
 
-/// The Artwork, Backdrop and Accent for the decoded `source`.
+/// The Artwork, Backdrop and Accent for the decoded `source`, which is first
+/// trimmed of the bars baked into it (see [`letterbox`]).
 fn prepare_source(
     id: ArtworkId,
     source: image::RgbImage,
@@ -124,8 +127,7 @@ fn prepare_source(
     if width == 0 || height == 0 {
         return Err(PrepareError::Empty { width, height });
     }
-    let source = Pixels::from_vec_u8(width, height, source.into_raw(), PixelType::U8x3)
-        .expect("an RgbImage holds exactly width * height * 3 bytes");
+    let source = pixels_of_image(letterbox::trim_bars(source));
     // Converted once; the Artwork and the Backdrop both come from it.
     let srgb = create_srgb_mapper();
     let linear = to_linear(&srgb, &source)?;
@@ -145,6 +147,13 @@ fn prepare_source(
             b: accent[2],
         },
     )?)
+}
+
+/// `image` as pixels for the scaler.
+fn pixels_of_image(image: image::RgbImage) -> Pixels<'static> {
+    let (width, height) = image.dimensions();
+    Pixels::from_vec_u8(width, height, image.into_raw(), PixelType::U8x3)
+        .expect("an RgbImage holds exactly width * height * 3 bytes")
 }
 
 /// `source` in linear light, 16 bits per channel.

@@ -103,6 +103,14 @@ _Avoid_: Background, glow
 A color taken from the Artwork and adjusted until it stands out clearly on the Backdrop, used for the progress bar and icons.
 _Avoid_: Theme color, glow color
 
+**Bar**:
+A band of one color along two opposite edges of the Artwork, baked into the image by the player: the black sides of a portrait video in a 16:9 video thumbnail, or the black bands of a letterboxed film. Not a thin frame, and never part of a square cover.
+_Avoid_: Border, letterbox (for the band itself), padding
+
+**Trim**:
+Cutting the Bars off the Artwork before it is scaled, so the Device shows the picture itself and the Backdrop and Accent come from it. Only clear Bars are trimmed; otherwise the Artwork is used as it is.
+_Avoid_: Crop, strip
+
 **Volume**:
 The computer's master output volume. It is not the volume of an individual app.
 _Avoid_: App volume, session volume
