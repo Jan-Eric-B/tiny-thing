@@ -4,9 +4,10 @@
 //! connection to the Device.
 
 use crate::commands::{self, StatusWatch};
+use crate::diagnostics::DiagnosticsSource;
 use crate::forwarding::{Stopped, forward_to_device};
 use crate::settings_store::SettingsStore;
-use crate::{connection_icon, settings_window};
+use crate::{connection_icon, logging, settings_window};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tauri::async_runtime::{self, JoinHandle};
@@ -51,8 +52,14 @@ pub fn run(device: SocketAddr, default_device: SocketAddr) -> Result<i32, ShellE
                 .args(commands::autostart_args(device, default_device))
                 .build(),
         )
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(commands::handler())
         .build(tauri::generate_context!())?;
+    // The log files are in the app's log folder, which Tauri knows only once
+    // the app is built.
+    let log_dir = app.path().app_log_dir()?;
+    let tray_logs = logging::init(&log_dir);
+    tracing::info!(version = %tray_core::TRAY_APP_VERSION, %device, "Tray app starting");
     // The settings file is in the app's config folder, which Tauri knows only
     // once the app is built.
     let settings_file = SettingsFile::new(app.path().app_config_dir()?.join("settings.json"));
@@ -61,6 +68,10 @@ pub fn run(device: SocketAddr, default_device: SocketAddr) -> Result<i32, ShellE
     app.manage(StatusWatch {
         state: state.clone(),
         device: connection.device_info(),
+    });
+    app.manage(DiagnosticsSource {
+        device: connection.log_requester(),
+        tray: tray_logs,
     });
     app.manage(store);
     let app_icon = app

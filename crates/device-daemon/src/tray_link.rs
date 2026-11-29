@@ -1,10 +1,13 @@
 //! The connection to the Tray app.
 
+use crate::logs::{Answering, LogStream};
 use crate::{Arrived, ArtworkNews, DEVICE_DAEMON_VERSION, State, newest_connection};
 use protocol::{
     ArtworkId, DeviceMessage, DeviceStatus, FrameError, Handshake, HandshakeError, InputAction,
-    MessageReader, MessageWriter, SILENT_INTERVALS, Silence, TrayMessage,
+    LogsPart, MessageReader, MessageWriter, SILENT_INTERVALS, Silence, TrayMessage,
 };
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::error::RecvError;
@@ -63,26 +66,49 @@ async fn handle(
     // for writing to it: with both sides waiting to write, neither would
     // read.
     let (missing, missing_artwork) = mpsc::channel(ARTWORK_REQUEST_QUEUE);
+    // One answer to a request for the logs at a time ([`Answering`]).
+    let (collected, logs_ready) = mpsc::channel(1);
+    let answering = Arc::new(AtomicBool::new(false));
     tokio::select! {
-        result = send_to_tray(&mut writer, inputs, missing_artwork, state.status.subscribe()) => result,
-        result = receive_from_tray(&mut reader, &state, missing) => result,
+        result = send_to_tray(&mut writer, inputs, missing_artwork, logs_ready, state.status.subscribe()) => result,
+        result = receive_from_tray(&mut reader, &state, missing, collected, answering) => result,
     }
 }
 
 /// Sends the Device status (at once, then on every change), the input actions
-/// from the Device app and the requests for missing Artwork to the Tray app,
-/// in order, and a heartbeat every second ([`protocol::heartbeats`]).
+/// from the Device app, the requests for missing Artwork and the logs the Tray
+/// app asked for to the Tray app, in order, and a heartbeat every second
+/// ([`protocol::heartbeats`]).
+///
+/// The logs go out one part per turn of this loop, each a message of at most
+/// about 64 KiB, after everything else that is due: a heartbeat, a status, an
+/// input action. So however much the Device has kept (8 MiB), the Tray app
+/// hears something every few milliseconds and its silence rule works as it
+/// does without logs, and a heartbeat falling due meanwhile goes out before the
+/// next part. They are collected off this loop (`receive_from_tray` starts
+/// that), and reading from the Tray app goes on meanwhile.
 async fn send_to_tray(
     writer: &mut MessageWriter<OwnedWriteHalf, DeviceMessage>,
     mut inputs: broadcast::Receiver<InputAction>,
     mut missing_artwork: mpsc::Receiver<ArtworkId>,
+    mut logs_ready: mpsc::Receiver<LogStream>,
     mut status: watch::Receiver<DeviceStatus>,
 ) -> Result<(), TrayLinkError> {
     let mut heartbeats = protocol::heartbeats();
     // Marked changed, so the current status goes out first.
     status.mark_changed();
+    // The answer to a request for the logs being sent.
+    let mut streaming: Option<LogStream> = None;
     loop {
         let input = tokio::select! {
+            // In this order on every poll: the parts of the logs come last,
+            // so a heartbeat that falls due never waits for more than the
+            // one part being written.
+            biased;
+            _ = heartbeats.tick() => {
+                writer.send(&DeviceMessage::Heartbeat).await?;
+                continue;
+            }
             changed = status.changed() => {
                 // The Device daemon's own state outlives every connection;
                 // were it gone, there is nothing left to report.
@@ -97,8 +123,21 @@ async fn send_to_tray(
                 writer.send(&DeviceMessage::MissingArtwork(id)).await?;
                 continue;
             }
-            _ = heartbeats.tick() => {
-                writer.send(&DeviceMessage::Heartbeat).await?;
+            // Ends only with `receive_from_tray`, which ends the connection.
+            Some(stream) = logs_ready.recv(), if streaming.is_none() => {
+                tracing::info!("sending the logs to the Tray app");
+                streaming = Some(stream);
+                continue;
+            }
+            () = std::future::ready(()), if streaming.is_some() => {
+                let Some(stream) = streaming.as_mut() else { continue };
+                let part = stream.next_part();
+                if part == LogsPart::End {
+                    // Done before the end goes out, so a request that follows
+                    // it is answered anew.
+                    streaming = None;
+                }
+                writer.send(&DeviceMessage::Logs(part)).await?;
                 continue;
             }
         };
@@ -120,7 +159,9 @@ async fn send_to_tray(
 
 /// Keeps what the Tray app reports in `state`, until the Tray app closes the
 /// connection or falls silent ([`Silence`]). Artwork that Now Playing names
-/// and the Device does not keep is asked for through `missing`, once.
+/// and the Device does not keep is asked for through `missing`, once. A request
+/// for the logs is answered through `collected`, unless the answer to an
+/// earlier request is still on its way (it is the one answer for both).
 ///
 /// An Artwork that breaks the size contract does not get past
 /// [`MessageReader::recv`]: the message cannot be read, which ends the
@@ -129,6 +170,8 @@ async fn receive_from_tray(
     reader: &mut MessageReader<OwnedReadHalf, TrayMessage>,
     state: &State,
     missing: mpsc::Sender<ArtworkId>,
+    collected: mpsc::Sender<LogStream>,
+    answering: Arc<AtomicBool>,
 ) -> Result<(), TrayLinkError> {
     let mut asked_for: Option<ArtworkId> = None;
     // The Artwork the Tray app said it cannot make.
@@ -190,6 +233,20 @@ async fn receive_from_tray(
             TrayMessage::Settings(settings) => {
                 tracing::debug!(?settings, "settings from the Tray app");
                 state.settings.send_replace(Some(settings));
+            }
+            TrayMessage::RequestLogs => {
+                let Some(answering) = Answering::begin(&answering) else {
+                    tracing::debug!("the logs are already on their way");
+                    continue;
+                };
+                let logs = state.logs.clone();
+                let collected = collected.clone();
+                tokio::spawn(async move {
+                    let stream = logs.stream(answering).await;
+                    // The connection ended meanwhile: the answer goes
+                    // nowhere.
+                    let _ = collected.send(stream).await;
+                });
             }
             // Its arrival is all that counts.
             TrayMessage::Heartbeat => {}

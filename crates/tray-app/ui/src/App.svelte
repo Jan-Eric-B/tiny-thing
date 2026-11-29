@@ -1,11 +1,19 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { autostart, setAutostart, setDeviceSettings, settings as loadSettings, watchStatus } from './lib/api';
+  import {
+    autostart,
+    saveDiagnostics,
+    setAutostart,
+    setDeviceSettings,
+    settings as loadSettings,
+    watchStatus,
+  } from './lib/api';
   import {
     BRIGHTNESS,
     DIM_DELAY_MINUTES,
     SCREEN_OFF_DELAY_MINUTES,
     type Connection,
+    type SaveOutcome,
     type Settings,
     type Status,
     wholeMinutes,
@@ -21,6 +29,8 @@
   let settings = $state<Settings | null>(null);
   let startsAtLogin = $state<boolean | null>(null);
   let error = $state<string | null>(null);
+  let savingDiagnostics = $state(false);
+  let saved = $state<SaveOutcome | null>(null);
 
   const connection = $derived(status ? connectionText[status.connection] : null);
   const deviceInfo = $derived<[string, string | null | undefined][]>([
@@ -60,6 +70,20 @@
       // Show what the system really has.
       startsAtLogin = await autostart().catch(() => !wanted);
       box.checked = startsAtLogin;
+    }
+  }
+
+  /** Asks where to save, then saves the diagnostics archive. */
+  async function saveLogs() {
+    savingDiagnostics = true;
+    saved = null;
+    error = null;
+    try {
+      saved = await saveDiagnostics();
+    } catch (failure) {
+      error = describe(failure);
+    } finally {
+      savingDiagnostics = false;
     }
   }
 
@@ -215,6 +239,27 @@
       </fieldset>
     </section>
   {/if}
+
+  <section aria-labelledby="diagnostics-heading">
+    <h2 id="diagnostics-heading">Diagnostics</h2>
+    <p class="hint">Saves the logs of the Tray app and of the Device as one archive, for troubleshooting.</p>
+    <button type="button" onclick={saveLogs} disabled={savingDiagnostics}>
+      {savingDiagnostics ? 'Saving...' : 'Save diagnostics...'}
+    </button>
+    <div class="result" aria-live="polite">
+      {#if saved?.kind === 'saved'}
+        <p>Saved to {saved.path}.</p>
+        {#if saved.problems.length > 0}
+          <ul class="problems">
+            {#each saved.problems as problem (problem)}
+              <li>{problem}</li>
+            {/each}
+          </ul>
+          <p class="hint">The README in the archive says the same.</p>
+        {/if}
+      {/if}
+    </div>
+  </section>
 </main>
 
 <style>
@@ -299,6 +344,21 @@
   .hint {
     margin: 0.5rem 0 0;
     color: GrayText;
+  }
+  button {
+    margin-top: 0.75rem;
+    padding: 0.35rem 0.9rem;
+  }
+  .result {
+    margin: 0.5rem 0 0;
+    overflow-wrap: anywhere;
+  }
+  .result p {
+    margin: 0;
+  }
+  .problems {
+    margin: 0.5rem 0 0;
+    padding-left: 1.25rem;
   }
   .error {
     padding: 0.5rem 0.75rem;

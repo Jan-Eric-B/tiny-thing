@@ -6,6 +6,7 @@ use crate::TRAY_APP_VERSION;
 use crate::artwork;
 use crate::artwork_supply::ArtworkSupply;
 use crate::clock::{ComputerClock, HourCycle, LocalTime};
+use crate::device_logs::{AwaitingLogs, LogRequests, SessionLogs};
 use crate::media::{ControlError, MediaSource, NowPlaying, TransportControl};
 use crate::volume::{Step, Volume, VolumeControl, VolumeError};
 use protocol::{
@@ -126,6 +127,7 @@ fn is_connection_lost(error: &io::Error) -> bool {
 pub struct Session {
     device_handshake: Handshake,
     device_info: watch::Sender<Option<DeviceInfo>>,
+    log_requests: LogRequests,
     reader: MessageReader<OwnedReadHalf, DeviceMessage>,
     writer: MessageWriter<OwnedWriteHalf, TrayMessage>,
 }
@@ -169,9 +171,17 @@ impl Session {
         Ok(Self {
             device_info,
             device_handshake,
+            log_requests: LogRequests::new(),
             reader,
             writer,
         })
+    }
+
+    /// A handle for asking the Device of this session for its logs, once
+    /// [`run`](Self::run) has taken the session over; it fails when the session
+    /// has ended.
+    pub(crate) fn logs(&self) -> SessionLogs {
+        self.log_requests.handle()
     }
 
     /// The versions the Device daemon stated in the Handshake.
@@ -223,8 +233,10 @@ impl Session {
             mut reader,
             mut writer,
             device_info,
+            log_requests,
             ..
         } = self;
+        let awaiting_logs = AwaitingLogs::default();
         let waiting_control = WaitingControl::default();
         let (steps, pending_steps) = mpsc::channel(VOLUME_QUEUE);
         let (missing_artwork, wanted_artwork) = mpsc::channel(ARTWORK_REQUEST_QUEUE);
@@ -233,12 +245,15 @@ impl Session {
             steps,
             missing_artwork,
             device_info: &device_info,
+            awaiting_logs: &awaiting_logs,
         };
         let changes = Changes {
             now_playing: media.now_playing(),
             volume: volume.volume(),
             settings,
             wanted_artwork,
+            log_requests,
+            awaiting_logs: &awaiting_logs,
         };
         tokio::select! {
             // In this order on every poll, so `carry_out` and `adjust` take an
@@ -257,13 +272,17 @@ impl Session {
 }
 
 /// What [`send_to_device`] tells the Device about.
-struct Changes {
+struct Changes<'a> {
     now_playing: watch::Receiver<Option<NowPlaying>>,
     volume: watch::Receiver<Option<Volume>>,
     /// The settings that affect the Device.
     settings: watch::Receiver<DeviceSettings>,
     /// The Artwork the Device asked for.
     wanted_artwork: mpsc::Receiver<ArtworkId>,
+    /// Requests for the Device's logs; each is put in `awaiting_logs` and the
+    /// Device asked.
+    log_requests: LogRequests,
+    awaiting_logs: &'a AwaitingLogs,
 }
 
 /// Sends the computer's Clock first, then the settings, then the current Now
@@ -281,7 +300,7 @@ struct Changes {
 /// the Volume never wait for it.
 async fn send_to_device<C: ComputerClock>(
     writer: &mut MessageWriter<OwnedWriteHalf, TrayMessage>,
-    changes: Changes,
+    changes: Changes<'_>,
     clock: &C,
 ) -> Result<(), SessionError> {
     let Changes {
@@ -289,6 +308,8 @@ async fn send_to_device<C: ComputerClock>(
         mut volume,
         mut settings,
         mut wanted_artwork,
+        mut log_requests,
+        awaiting_logs,
     } = changes;
     now_playing.mark_changed();
     volume.mark_changed();
@@ -346,6 +367,13 @@ async fn send_to_device<C: ComputerClock>(
                 Some(answer) => answer,
                 None => continue,
             },
+            // Waits for the answer before the Device is asked, so the answer
+            // cannot arrive before there is someone to give it to. A closed
+            // channel disables this: nothing more to ask.
+            Some(reply) = log_requests.next() => {
+                awaiting_logs.wait(reply);
+                TrayMessage::RequestLogs
+            }
             _ = heartbeats.tick() => TrayMessage::Heartbeat,
             _ = clock_checks.tick() => {
                 let Some(current) = read_clock(clock) else { continue };
@@ -530,6 +558,8 @@ struct Routes<'a> {
     missing_artwork: mpsc::Sender<ArtworkId>,
     /// Takes in what the Device daemon reports about the Device.
     device_info: &'a watch::Sender<Option<DeviceInfo>>,
+    /// Who is waiting for the Device's logs.
+    awaiting_logs: &'a AwaitingLogs,
 }
 
 /// What an input action from the Device acts on.
@@ -594,6 +624,7 @@ async fn receive_from_device(
                     _ => false,
                 });
             }
+            DeviceMessage::Logs(part) => routes.awaiting_logs.part(part),
             DeviceMessage::MissingArtwork(id) => {
                 tracing::debug!(?id, "the Device asks for Artwork");
                 // Never waited on, so reading from the Device never waits

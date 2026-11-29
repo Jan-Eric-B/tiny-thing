@@ -5,10 +5,10 @@ use crate::{
     newest_connection,
 };
 use protocol::local::{AppMessage, DaemonMessage};
-use protocol::{DeviceStatus, FrameError, InputAction, MessageReader, MessageWriter};
+use protocol::{FrameError, InputAction, MessageReader, MessageWriter};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::broadcast;
 use tokio::time::Instant;
 
 #[derive(Debug, thiserror::Error)]
@@ -47,7 +47,7 @@ async fn handle(
     let mut writer = MessageWriter::new(write);
     tokio::select! {
         result = send_to_app(&mut writer, state.subscribe()) => result,
-        result = receive_from_app(&mut reader, &inputs, &state.status, &backlight) => result,
+        result = receive_from_app(&mut reader, &inputs, &state, &backlight) => result,
     }
 }
 
@@ -133,24 +133,26 @@ async fn send_to_app(
 }
 
 /// Passes the Device app's input actions on to the Tray app link, its version
-/// on to the Device status, and applies the backlight it chooses.
+/// on to the Device status, its log lines into the Device's logs, and applies
+/// the backlight it chooses.
 async fn receive_from_app(
     reader: &mut MessageReader<OwnedReadHalf, AppMessage>,
     inputs: &broadcast::Sender<InputAction>,
-    status: &watch::Sender<DeviceStatus>,
+    state: &State,
     backlight: &BacklightSafety,
 ) -> Result<(), AppLinkError> {
     while let Some(message) = reader.recv().await? {
         match message {
             AppMessage::Version(version) => {
                 tracing::info!(%version, "Device app version");
-                status.send_if_modified(|status| {
+                state.status.send_if_modified(|status| {
                     let changed = status.app_version != Some(version);
                     status.app_version = Some(version);
                     changed
                 });
             }
             AppMessage::Backlight(requested) => backlight.apply(requested),
+            AppMessage::Log(line) => state.logs.push_app_line(&line),
             AppMessage::Input(action) => {
                 tracing::debug!(?action, "input action from the Device app");
                 if inputs.send(action).is_err() {

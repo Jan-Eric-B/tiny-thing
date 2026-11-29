@@ -18,6 +18,10 @@
 //! put back on at the brightness of the settings, so a Device app that fails
 //! cannot leave the Device dark (ADR-0004).
 //!
+//! Its logs live in RAM ([`RamLog`], at most 8 MiB) and are handed to the Tray
+//! app when it asks (Save diagnostics), together with the crash reports in a
+//! crash folder; the Device app's log lines come in over the local socket.
+//!
 //! Both sides send heartbeats; a Tray app connection that has been silent for
 //! 3 seconds is ended, and the Device app is told whether the Device is
 //! Connected.
@@ -25,13 +29,18 @@
 mod app_link;
 mod artwork_cache;
 mod backlight;
+mod logs;
 mod newest_connection;
+mod ram_log;
 mod tray_link;
 
 pub use backlight::{BacklightOutput, LoggingBacklight};
+pub use ram_log::{Chunks, RamLog};
 
 use artwork_cache::ArtworkCache;
 use backlight::BacklightSafety;
+use device_crash::CrashDir;
+use logs::Logs;
 use protocol::{
     Aged, Artwork, ArtworkId, Clock, DeviceSettings, DeviceStatus, InputAction, NowPlaying,
     SoftwareVersion, Volume,
@@ -86,6 +95,7 @@ pub struct DeviceDaemon {
     tray_listener: TcpListener,
     app_listener: TcpListener,
     backlight: Arc<dyn BacklightOutput>,
+    logs: Logs,
 }
 
 impl fmt::Debug for DeviceDaemon {
@@ -114,7 +124,18 @@ impl DeviceDaemon {
             tray_listener: TcpListener::bind(config.tray_address).await?,
             app_listener: TcpListener::bind(config.app_address).await?,
             backlight,
+            logs: Logs::default(),
         })
+    }
+
+    /// Answers a Tray app's request for the Device's logs with what is in
+    /// `ram` (fill it with [`RamLog::layer`]; the Device app's lines are
+    /// added to it) and the crash reports in `crashes`, if there is a crash
+    /// folder.
+    #[must_use]
+    pub fn with_logs(mut self, ram: RamLog, crashes: Option<CrashDir>) -> Self {
+        self.logs = Logs::new(ram, crashes);
+        self
     }
 
     /// The address the Tray app connects to.
@@ -162,6 +183,7 @@ impl DeviceDaemon {
             clock: watch::Sender::new(None),
             settings: watch::Sender::new(None),
             status: watch::Sender::new(DeviceStatus::default()),
+            logs: self.logs,
         };
         let (inputs, _) = broadcast::channel::<InputAction>(INPUT_QUEUE);
         // Until a Device app says otherwise the screen is on.
@@ -200,6 +222,8 @@ struct State {
     /// the Device app's version once one has reported it. The OS version and
     /// the Slot stay unknown until the OS exists (tickets 11 to 14).
     status: watch::Sender<DeviceStatus>,
+    /// The Device's logs, for the Tray app to ask for.
+    logs: Logs,
 }
 
 /// A view of [`State`] that follows its changes.

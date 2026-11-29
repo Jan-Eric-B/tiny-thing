@@ -62,4 +62,14 @@ pub enum AppMessage {
     /// whenever the Device app's choice changes. The Device daemon applies it
     /// to the hardware.
     Backlight(Backlight),
+    /// One log line of the Device app, as it formats it (without the line
+    /// end, at most [`MAX_APP_LOG_LINE`] bytes). The Device daemon keeps it
+    /// in its RAM log, tagged `app`, for Save diagnostics. Sent as it is
+    /// logged and lossy: when the socket is slow or away the Device app
+    /// drops lines rather than hold anything up.
+    Log(String),
 }
+
+/// The most bytes of one [`AppMessage::Log`] line; the Device app cuts longer
+/// ones.
+pub const MAX_APP_LOG_LINE: usize = 4096;

@@ -80,6 +80,7 @@ impl Handshake {
         W: AsyncWrite + Unpin,
     {
         writer.send_frame(self).await?;
+        frame::log_message("sent", self);
         let payload = reader.recv_frame().await?.ok_or(HandshakeError::Closed)?;
 
         let (theirs, _) =
@@ -90,6 +91,8 @@ impl Handshake {
                 theirs,
             });
         }
-        Ok(frame::decode(&payload)?)
+        let handshake: Handshake = frame::decode(&payload)?;
+        frame::log_message("received", &handshake);
+        Ok(handshake)
     }
 }

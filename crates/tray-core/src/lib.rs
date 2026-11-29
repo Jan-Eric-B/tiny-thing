@@ -10,7 +10,10 @@ mod artwork_supply;
 pub mod clock;
 mod connection;
 mod device_info;
+mod device_logs;
+pub mod diagnostics;
 pub mod link;
+pub mod log_files;
 pub mod media;
 mod session;
 pub mod settings;
@@ -18,6 +21,7 @@ pub mod volume;
 
 pub use connection::{Connection, ConnectionState, RETRY_DELAY};
 pub use device_info::DeviceInfo;
+pub use device_logs::{LOGS_TIMEOUT, LogRequester, LogsUnavailable};
 pub use session::{CONNECT_TIMEOUT, ConnectError, NOTHING_PLAYING_HOLD, Session, SessionError};
 
 use protocol::SoftwareVersion;

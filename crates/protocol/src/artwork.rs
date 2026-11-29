@@ -67,13 +67,31 @@ pub struct Rgb {
 /// [`SCREEN_WIDTH`] by [`SCREEN_HEIGHT`]. So decoding either image never
 /// allocates more than a screen's worth, and the Artwork fits its box beside
 /// the text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "UncheckedArtwork")]
 pub struct Artwork {
     id: ArtworkId,
     image: Image,
     backdrop: Image,
     accent: Rgb,
+}
+
+impl fmt::Debug for Artwork {
+    /// The id and the sizes, never the pixels or the Accent: messages are
+    /// logged in readable form, and what is playing is not for logs.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let size = |image: &Image| match image.size() {
+            Some((width, height)) => format!("{width}x{height}"),
+            None => "invalid".to_owned(),
+        };
+        write!(
+            f,
+            "Artwork {{ id: {:?}, image: {}, backdrop: {} }}",
+            self.id,
+            size(&self.image),
+            size(&self.backdrop)
+        )
+    }
 }
 
 /// How an [`Artwork`] breaks the size contract with the Device.

@@ -2,8 +2,10 @@
 //! `command_names.rs` (for `build.rs`), registered in [`handler`] and granted
 //! in `capabilities/settings.json`; a test keeps the three together.
 
+use crate::diagnostics::{self, DiagnosticsSource, SaveOutcome};
 use crate::settings_store::SettingsStore;
 use crate::views::{self, SettingsView, StatusView};
+use crate::windows_clock::WindowsClock;
 use serde::{Serialize, Serializer};
 use std::fmt::Display;
 use std::future::Future;
@@ -13,7 +15,9 @@ use std::sync::Arc;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
-use tokio::sync::{Notify, watch};
+use tauri_plugin_dialog::DialogExt;
+use tokio::sync::{Notify, oneshot, watch};
+use tray_core::diagnostics::default_archive_name;
 use tray_core::{ConnectionState, DeviceInfo};
 
 /// What the settings window shows live: the state of the connection to the
@@ -55,6 +59,7 @@ pub fn autostart_args(device: SocketAddr, default_device: SocketAddr) -> Vec<Str
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         autostart,
+        save_diagnostics,
         set_autostart,
         settings,
         set_device_settings,
@@ -78,6 +83,43 @@ pub async fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), CommandE
         autolaunch.disable()?;
     }
     Ok(())
+}
+
+/// Save diagnostics: asks where to save the archive (a save dialog over the
+/// settings window, offering a name with today's date), then saves the logs of
+/// the Tray app and of the Device there. Resolves to what happened: saved (with
+/// what is missing from the archive and why, if anything: the Device's logs, or
+/// the Tray app's when it writes no log files), or cancelled by the user.
+///
+/// With the Device not connected this still saves the Tray app's logs; a Device
+/// that is connected but does not answer holds the command for up to 5 seconds.
+#[tauri::command]
+pub async fn save_diagnostics(
+    window: WebviewWindow,
+    source: State<'_, DiagnosticsSource>,
+) -> Result<SaveOutcome, CommandError> {
+    let (chosen, choice) = oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Save diagnostics")
+        .set_file_name(default_archive_name(&WindowsClock))
+        .add_filter("Zip archive", &["zip"])
+        .save_file(move |path| {
+            // The window closed meanwhile: nobody hears the choice.
+            let _ = chosen.send(path);
+        });
+    // A dialog that is gone without a choice counts as closed.
+    let picked = match choice.await.ok().flatten() {
+        Some(path) => Some(path.into_path()?),
+        None => None,
+    };
+    let outcome = diagnostics::save(picked, &source).await;
+    if let Err(error) = &outcome {
+        tracing::error!(%error, "cannot save the diagnostics");
+    }
+    Ok(outcome?)
 }
 
 #[tauri::command]

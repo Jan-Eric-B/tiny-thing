@@ -17,6 +17,14 @@ export interface Status {
   device: DeviceInfo;
 }
 
+/**
+ * What Save diagnostics did. `problems` says what is missing from the archive
+ * (the Device's logs when it could not be asked, the Tray app's when it writes
+ * no log files, a file that could not be read), each as a sentence; empty when
+ * the archive is complete.
+ */
+export type SaveOutcome = { kind: 'saved'; path: string; problems: string[] } | { kind: 'cancelled' };
+
 export interface DimWhenIdle {
   enabled: boolean;
   afterMinutes: number;

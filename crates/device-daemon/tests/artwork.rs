@@ -66,7 +66,7 @@ fn playing(title: &str, artwork: Option<u64>) -> TrayMessage {
 /// A Tray message as a broken or hostile Tray app could send it: the same
 /// variants in the same order as [`TrayMessage`], but with an Artwork whose
 /// sizes nobody checked.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 enum UncheckedTrayMessage {
     NowPlaying(Option<NowPlaying>),
     #[allow(dead_code, reason = "keeps the variant order of TrayMessage")]
@@ -75,7 +75,7 @@ enum UncheckedTrayMessage {
 }
 
 /// The fields of an [`Artwork`] in the same order.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct UncheckedArtwork {
     id: ArtworkId,
     image: Image,
@@ -89,7 +89,7 @@ struct TrayApp<M = TrayMessage> {
     writer: MessageWriter<OwnedWriteHalf, M>,
 }
 
-impl<M: Serialize> TrayApp<M> {
+impl<M: Serialize + std::fmt::Debug> TrayApp<M> {
     async fn connect(tray_address: SocketAddr) -> Self {
         let (read, write) = TcpStream::connect(tray_address).await.unwrap().into_split();
         let mut reader = MessageReader::new(read);

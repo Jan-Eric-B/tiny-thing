@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/tray-core", "crates/tray-app", "crates/device-daemon", "crates/device-app", "crates/test-support"]
+members = ["crates/protocol", "crates/device-crash", "crates/tray-core", "crates/tray-app", "crates/device-daemon", "crates/device-app", "crates/test-support"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 protocol = { path = "crates/protocol" }
+device-crash = { path = "crates/device-crash" }
 device-daemon = { path = "crates/device-daemon" }
 tray-core = { path = "crates/tray-core" }
 test-support = { path = "crates/test-support" }
@@ -41,6 +42,9 @@ windows-future = "0.3.2"
 # The version `windows` uses: its `#[implement]` macro expands to
 # `windows_core` paths.
 windows-core = "0.62.2"
+# The Diagnostics archive; only deflate, so no native compression libraries.
+# Pinned: 9.9.0 is newer than two weeks, 9.5.1 is the newest older than that.
+zip = { version = "=9.5.1", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

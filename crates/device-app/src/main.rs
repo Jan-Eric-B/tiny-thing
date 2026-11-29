@@ -1,14 +1,19 @@
 use clap::Parser;
 use device_app::screen::Screen;
-use device_app::{AppWindow, daemon_link};
+use device_app::{AppWindow, DEVICE_APP_VERSION, daemon_link, log_forwarding};
+use device_crash::{CrashDir, install_panic_hook};
 use protocol::Backlight;
 use protocol::InputAction;
 use protocol::local::DaemonMessage;
 use slint::ComponentHandle;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use tokio::sync::{mpsc, watch};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// How many input actions may wait for the local socket. Far more than anyone
 /// presses while one goes out; beyond that, presses are dropped.
@@ -34,16 +39,31 @@ struct Args {
     /// Loopback address of the Device daemon's local socket.
     #[arg(long, default_value_t = SocketAddr::from((Ipv4Addr::LOCALHOST, protocol::LOCAL_APP_PORT)))]
     daemon_address: SocketAddr,
+
+    /// Folder for crash reports, which survive a reboot. Without it a panic
+    /// leaves no report. At most five small files are kept.
+    #[arg(long)]
+    crash_dir: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
     let args = Args::parse();
+    // Logs go to the output and, as lines, to the Device daemon, which keeps
+    // them in RAM (the Device app keeps none of its own).
+    let (forwarding, log_lines) = log_forwarding::layer();
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(tracing_subscriber::fmt::layer())
+        .with(forwarding)
+        .init();
+    if let Some(crash_dir) = args.crash_dir {
+        install_panic_hook(
+            CrashDir::new(crash_dir),
+            "device-app",
+            env!("CARGO_PKG_VERSION"),
+        );
+    }
+    tracing::info!(version = %DEVICE_APP_VERSION, "Device app starting");
 
     let window = match AppWindow::new() {
         Ok(window) => window,
@@ -67,7 +87,15 @@ fn main() -> ExitCode {
     let backlight = screen.backlight();
     let link = std::thread::Builder::new()
         .name("daemon-link".to_owned())
-        .spawn(move || run_link(args.daemon_address, pending_actions, backlight, messages));
+        .spawn(move || {
+            run_link(
+                args.daemon_address,
+                pending_actions,
+                backlight,
+                log_lines,
+                messages,
+            );
+        });
     if let Err(error) = link {
         tracing::error!(%error, "cannot start the local socket thread");
         return ExitCode::FAILURE;
@@ -96,6 +124,7 @@ fn run_link(
     address: SocketAddr,
     actions: mpsc::Receiver<InputAction>,
     backlight: watch::Receiver<Backlight>,
+    log_lines: mpsc::Receiver<String>,
     messages: mpsc::UnboundedSender<DaemonMessage>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -108,10 +137,11 @@ fn run_link(
             return;
         }
     };
-    runtime.block_on(daemon_link::run(
+    runtime.block_on(daemon_link::run_with_logs(
         address,
         actions,
         backlight,
+        log_lines,
         |message| match messages.send(message) {
             Ok(()) => ControlFlow::Continue(()),
             // The UI has shut down.

@@ -6,6 +6,7 @@
 /// capability grants them.
 pub const COMMANDS: &[&str] = &[
     "autostart",
+    "save_diagnostics",
     "set_autostart",
     "settings",
     "set_device_settings",

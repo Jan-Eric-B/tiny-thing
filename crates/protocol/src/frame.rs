@@ -1,6 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::fmt::Debug;
 use std::io;
 use std::marker::PhantomData;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -50,7 +51,7 @@ impl<R: AsyncRead + Unpin, M> MessageReader<R, M> {
     }
 }
 
-impl<R: AsyncRead + Unpin, M: DeserializeOwned> MessageReader<R, M> {
+impl<R: AsyncRead + Unpin, M: DeserializeOwned + Debug> MessageReader<R, M> {
     /// The next message, or `None` when the peer closed the stream between
     /// two messages.
     ///
@@ -62,7 +63,11 @@ impl<R: AsyncRead + Unpin, M: DeserializeOwned> MessageReader<R, M> {
     /// same frame.
     pub async fn recv(&mut self) -> Result<Option<M>, FrameError> {
         match self.recv_frame().await? {
-            Some(payload) => decode(&payload).map(Some),
+            Some(payload) => {
+                let message = decode(&payload)?;
+                log_message("received", &message);
+                Ok(Some(message))
+            }
             None => Ok(None),
         }
     }
@@ -90,7 +95,7 @@ impl<W: AsyncWrite + Unpin, M> MessageWriter<W, M> {
     }
 }
 
-impl<W: AsyncWrite + Unpin, M: Serialize> MessageWriter<W, M> {
+impl<W: AsyncWrite + Unpin, M: Serialize + Debug> MessageWriter<W, M> {
     /// Sends `message` and flushes it to the stream.
     ///
     /// # Cancel safety
@@ -102,8 +107,21 @@ impl<W: AsyncWrite + Unpin, M: Serialize> MessageWriter<W, M> {
     /// running to completion (in a loop of its own) rather than racing it in a
     /// `select!`.
     pub async fn send(&mut self, message: &M) -> Result<(), FrameError> {
-        self.send_frame(message).await
+        self.send_frame(message).await?;
+        log_message("sent", message);
+        Ok(())
     }
+}
+
+/// Logs `message` in readable form at debug level, target `protocol`, in a
+/// debug build. A release build has no such code at all, so it never logs a
+/// message (which may name what is playing). `direction` is "sent" or
+/// "received". An Artwork's `Debug` form has no pixels.
+pub(crate) fn log_message(direction: &str, message: &impl Debug) {
+    #[cfg(debug_assertions)]
+    tracing::debug!(target: "protocol", "{direction} {message:?}");
+    #[cfg(not(debug_assertions))]
+    let _ = (direction, message);
 }
 
 pub(crate) fn decode<M: DeserializeOwned>(payload: &[u8]) -> Result<M, FrameError> {

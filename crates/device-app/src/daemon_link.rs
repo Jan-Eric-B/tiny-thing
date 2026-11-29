@@ -36,8 +36,25 @@ pub const RETRY_DELAY: Duration = Duration::from_millis(500);
 /// that the UI has shut down.
 pub async fn run(
     address: SocketAddr,
+    actions: mpsc::Receiver<InputAction>,
+    backlight: watch::Receiver<Backlight>,
+    on_message: impl FnMut(DaemonMessage) -> ControlFlow<()>,
+) {
+    // A closed queue: no log lines to send.
+    let (_, no_lines) = mpsc::channel(1);
+    run_with_logs(address, actions, backlight, no_lines, on_message).await;
+}
+
+/// Like [`run`], and sends the Device daemon every log line from `log_lines`
+/// ([`log_forwarding`](crate::log_forwarding)) as an [`AppMessage::Log`], in
+/// order. Lines that wait while there is no connection are sent once there
+/// is one (the queue is bounded, so the newest ones are dropped when it fills
+/// up). A queue that closes just stops sending lines.
+pub async fn run_with_logs(
+    address: SocketAddr,
     mut actions: mpsc::Receiver<InputAction>,
     mut backlight: watch::Receiver<Backlight>,
+    mut log_lines: mpsc::Receiver<String>,
     mut on_message: impl FnMut(DaemonMessage) -> ControlFlow<()>,
 ) {
     loop {
@@ -45,7 +62,15 @@ pub async fn run(
             Ok(stream) => {
                 tracing::info!(%address, "connected to the Device daemon");
                 drop_stale(&mut actions);
-                match handle(stream, &mut actions, &mut backlight, &mut on_message).await {
+                match handle(
+                    stream,
+                    &mut actions,
+                    &mut backlight,
+                    &mut log_lines,
+                    &mut on_message,
+                )
+                .await
+                {
                     Ok(ControlFlow::Break(())) => return,
                     Ok(ControlFlow::Continue(())) => {
                         tracing::info!("the Device daemon closed the local socket");
@@ -81,24 +106,26 @@ async fn handle(
     stream: TcpStream,
     actions: &mut mpsc::Receiver<InputAction>,
     backlight: &mut watch::Receiver<Backlight>,
+    log_lines: &mut mpsc::Receiver<String>,
     on_message: &mut impl FnMut(DaemonMessage) -> ControlFlow<()>,
 ) -> Result<ControlFlow<()>, FrameError> {
     let (read, write) = stream.into_split();
     let mut reader = MessageReader::new(read);
     let mut writer = MessageWriter::new(write);
     tokio::select! {
-        result = send_to_daemon(&mut writer, actions, backlight) => result,
+        result = send_to_daemon(&mut writer, actions, backlight, log_lines) => result,
         result = receive_from_daemon(&mut reader, on_message) => result,
     }
 }
 
 /// Sends the version and the current backlight, then every input action, in
-/// order, and every change of the backlight, until `actions` closes
-/// (`Break`).
+/// order, every change of the backlight and every log line, until `actions`
+/// closes (`Break`).
 async fn send_to_daemon(
     writer: &mut MessageWriter<OwnedWriteHalf, AppMessage>,
     actions: &mut mpsc::Receiver<InputAction>,
     backlight: &mut watch::Receiver<Backlight>,
+    log_lines: &mut mpsc::Receiver<String>,
 ) -> Result<ControlFlow<()>, FrameError> {
     writer
         .send(&AppMessage::Version(DEVICE_APP_VERSION))
@@ -117,6 +144,10 @@ async fn send_to_daemon(
             Ok(()) = backlight.changed() => {
                 let current = *backlight.borrow_and_update();
                 writer.send(&AppMessage::Backlight(current)).await?;
+            }
+            // A closed queue disables this branch: nothing more to send.
+            Some(line) = log_lines.recv() => {
+                writer.send(&AppMessage::Log(line)).await?;
             }
         }
     }

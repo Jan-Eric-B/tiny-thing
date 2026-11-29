@@ -56,3 +56,5 @@ jobs:
           npm run build
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Release builds have no protocol logging at all; this checks it.
+      - run: cargo test -p protocol --release --test logging

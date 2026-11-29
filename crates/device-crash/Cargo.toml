@@ -1,0 +1,18 @@
+[package]
+name = "device-crash"
+description = "Crash reports of the Device programs: a panic hook that writes a small file, and the files kept across reboots."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+protocol.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+test-support.workspace = true
+
+[lints]
+workspace = true

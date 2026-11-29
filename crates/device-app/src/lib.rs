@@ -8,6 +8,7 @@ mod backlight;
 mod clock_face;
 pub mod daemon_link;
 mod input;
+pub mod log_forwarding;
 mod play_pause;
 mod progress;
 pub mod screen;

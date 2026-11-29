@@ -15,9 +15,12 @@ serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "time"] }
 tokio-util = { workspace = true, features = ["codec"] }
+tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util", "time"] }
+# Captures what is logged in the tests of the protocol's own logging.
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

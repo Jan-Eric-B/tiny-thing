@@ -27,6 +27,21 @@ pub struct NowPlaying {
     pub progress: Option<Progress>,
 }
 
+/// Logs that Now Playing changed to `now_playing`, at debug level, without
+/// saying what plays: what is playing is not for logs (title and artist are
+/// the user's), and Artwork is named by its hash only.
+pub fn log_change(now_playing: &Option<NowPlaying>) {
+    match now_playing {
+        Some(now_playing) => tracing::debug!(
+            playback = ?now_playing.playback,
+            artwork = ?now_playing.artwork.as_ref().map(Artwork::id),
+            has_progress = now_playing.progress.is_some(),
+            "Now Playing changed"
+        ),
+        None => tracing::debug!("Now Playing changed: nothing plays"),
+    }
+}
+
 /// Where playback is in the song, and when it was there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {

@@ -1,4 +1,4 @@
-use crate::{Artwork, ArtworkId, Clock, DeviceSettings, DeviceStatus, Percent, Progress};
+use crate::{Artwork, ArtworkId, Clock, DeviceSettings, DeviceStatus, LogsPart, Percent, Progress};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -93,6 +93,9 @@ pub enum TrayMessage {
     /// following every Handshake, then on every change. The Tray app keeps
     /// them; the Device keeps them in memory only.
     Settings(DeviceSettings),
+    /// The Tray app asks for the Device's logs, for Save diagnostics. The
+    /// Device answers with [`DeviceMessage::Logs`].
+    RequestLogs,
     /// The Tray app is still there ([`heartbeats`](crate::heartbeats)).
     Heartbeat,
 }
@@ -107,6 +110,10 @@ pub enum DeviceMessage {
     /// What the Device daemon knows about the Device beyond its own version:
     /// sent right after the Handshake, then on every change.
     Status(DeviceStatus),
+    /// A part of the Device's logs, the answer to [`TrayMessage::RequestLogs`]:
+    /// pieces of text, the crash reports, then the end. Each part is a message
+    /// of its own (at most about 64 KiB), so the heartbeats go out between them.
+    Logs(LogsPart),
     /// The Device daemon is still there ([`heartbeats`](crate::heartbeats)).
     Heartbeat,
 }

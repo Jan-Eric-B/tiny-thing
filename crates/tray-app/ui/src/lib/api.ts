@@ -1,5 +1,14 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import type { Settings, Status } from './types';
+import type { SaveOutcome, Settings, Status } from './types';
+
+/**
+ * Asks where to save, then saves the logs of the Tray app and of the Device as
+ * one archive. Takes up to 5 seconds when the Device is connected but does not
+ * answer.
+ */
+export function saveDiagnostics(): Promise<SaveOutcome> {
+  return invoke<SaveOutcome>('save_diagnostics');
+}
 
 /** Whether the Tray app starts at login. */
 export function autostart(): Promise<boolean> {

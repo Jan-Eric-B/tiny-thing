@@ -2,6 +2,7 @@
 //! by itself after every drop.
 
 use crate::clock::ComputerClock;
+use crate::device_logs::{LogRequester, LogSlot};
 use crate::link::{Link, LinkWatcher};
 use crate::media::MediaSource;
 use crate::volume::VolumeControl;
@@ -46,6 +47,8 @@ pub struct Connection {
     state: watch::Sender<ConnectionState>,
     settings: watch::Sender<DeviceSettings>,
     device_info: watch::Sender<Option<DeviceInfo>>,
+    /// Where the running session takes requests for the Device's logs.
+    logs: LogSlot,
 }
 
 impl Connection {
@@ -59,6 +62,7 @@ impl Connection {
             state: watch::Sender::new(ConnectionState::NoLink),
             settings: watch::Sender::new(settings),
             device_info: watch::Sender::new(None),
+            logs: LogSlot::default(),
         }
     }
 
@@ -78,6 +82,13 @@ impl Connection {
     /// more (the Device app's version may come later than the Handshake).
     pub fn device_info(&self) -> watch::Receiver<Option<DeviceInfo>> {
         self.device_info.subscribe()
+    }
+
+    /// A handle for asking the Device for its logs, for Save diagnostics: take
+    /// it before the connection is moved into the task that runs it. It asks
+    /// the session that runs when it is used.
+    pub fn log_requester(&self) -> LogRequester {
+        LogRequester::new(self.logs.clone())
     }
 
     /// The settings sent to the Device: change them with `send_replace` (or
@@ -142,6 +153,9 @@ impl Connection {
                 *failures = 0;
                 self.enter(ConnectionState::Connected);
                 let settings = self.settings.subscribe();
+                // Requests for the Device's logs go to this session until it
+                // ends.
+                let _asking = self.logs.offer(session.logs());
                 let ended = session.run(media, volume, clock, settings).await;
                 match ended {
                     Ok(()) => tracing::info!("Now Playing stopped; session ended"),

@@ -21,6 +21,7 @@ mod frame;
 mod handshake;
 mod heartbeat;
 pub mod local;
+mod logs;
 mod message;
 mod percent;
 mod progress;
@@ -40,6 +41,11 @@ pub use clock::{
 pub use frame::{FrameError, MAX_FRAME_LEN, MessageReader, MessageWriter};
 pub use handshake::{HANDSHAKE_TIMEOUT, Handshake, HandshakeError};
 pub use heartbeat::{HEARTBEAT_INTERVAL, SILENT_INTERVALS, Silence, heartbeats};
+pub use logs::{
+    CrashReport, CrashReportError, DeviceLogs, LogsAssembler, LogsError, LogsPart, LogsPartTooLong,
+    MAX_CRASH_REPORT_LEN, MAX_CRASH_REPORT_NAME, MAX_CRASH_REPORTS, MAX_LOGS_PART_TEXT,
+    MAX_LOGS_TOTAL,
+};
 pub use message::{DeviceMessage, InputAction, NowPlaying, PlaybackState, TrayMessage, Volume};
 pub use percent::{AbovePercentRange, Percent};
 pub use progress::{MAX_DURATION, OutOfRateRange, PlaybackRate, Progress, ProgressError};

@@ -268,7 +268,7 @@ impl Follower {
             if *published == now_playing {
                 return false;
             }
-            tracing::debug!(?now_playing, "Now Playing changed");
+            tray_core::media::log_change(&now_playing);
             *published = now_playing;
             true
         });

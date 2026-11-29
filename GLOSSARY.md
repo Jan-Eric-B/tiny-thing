@@ -72,8 +72,16 @@ Marking a freshly booted Slot as good once the Device app has run healthily for 
 _Avoid_: Mark good, commit
 
 **Diagnostics**:
-One archive holding the recent logs of the Tray app and the Device, saved on request for troubleshooting.
-_Avoid_: Logs (for the archive), bug report
+One zip archive holding the recent logs of the Tray app and the Device, saved on request ("Save diagnostics" in the Settings window) at a place the user chooses, for troubleshooting. It always holds the Tray app's logs; when the Device cannot be asked (No link, or it does not answer within 5 seconds) the Device part is missing, and a README in the archive says so and why.
+_Avoid_: Logs (for the archive), bug report, log bundle
+
+**Device log**:
+The log lines of the Device daemon and the Device app, kept in RAM only (at most 8 MiB; when full the oldest lines go) and gone after a reboot. The Device app sends its lines to the Device daemon, which tags them `app`. The Tray app's own logs are files instead: at most 5 files of 2 MB.
+_Avoid_: Syslog, console output
+
+**Crash report**:
+A small file a Device program writes when it panics, kept on the Device across reboots (at most five). It is the only part of the Device's logging that survives a reboot, and Diagnostics carries it.
+_Avoid_: Core dump, stack trace file
 
 ### Screens
 

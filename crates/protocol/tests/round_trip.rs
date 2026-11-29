@@ -5,11 +5,11 @@
 
 use protocol::local::{AppMessage, DaemonMessage};
 use protocol::{
-    Artwork, ArtworkId, Backlight, Brightness, Clock, DateText, DeviceMessage, DeviceSettings,
-    DeviceStatus, DimDelay, DimWhenIdle, Handshake, HourCycle, Image, InputAction, MessageReader,
-    MessageWriter, NowPlaying, PROTOCOL_VERSION, Percent, PlaybackRate, PlaybackState, Progress,
-    ProtocolVersion, Rgb, RgbPixels, ScreenOff, ScreenOffDelay, Slot, SoftwareVersion, TrayMessage,
-    UtcOffset, Volume,
+    Artwork, ArtworkId, Backlight, Brightness, Clock, CrashReport, DateText, DeviceMessage,
+    DeviceSettings, DeviceStatus, DimDelay, DimWhenIdle, Handshake, HourCycle, Image, InputAction,
+    LogsPart, MessageReader, MessageWriter, NowPlaying, PROTOCOL_VERSION, Percent, PlaybackRate,
+    PlaybackState, Progress, ProtocolVersion, Rgb, RgbPixels, ScreenOff, ScreenOffDelay, Slot,
+    SoftwareVersion, TrayMessage, UtcOffset, Volume,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -138,6 +138,7 @@ fn tray_message_samples() -> Vec<TrayMessage> {
             | TrayMessage::ArtworkUnavailable(_)
             | TrayMessage::Clock(_)
             | TrayMessage::Settings(_)
+            | TrayMessage::RequestLogs
             | TrayMessage::Heartbeat => {}
         }
     }
@@ -198,6 +199,7 @@ fn tray_message_samples() -> Vec<TrayMessage> {
         ),
         TrayMessage::Settings(settings()),
         TrayMessage::Settings(DeviceSettings::default()),
+        TrayMessage::RequestLogs,
         TrayMessage::Heartbeat,
     ];
     samples.iter().for_each(covered);
@@ -210,6 +212,7 @@ fn device_message_samples() -> Vec<DeviceMessage> {
             DeviceMessage::Input(_)
             | DeviceMessage::MissingArtwork(_)
             | DeviceMessage::Status(_)
+            | DeviceMessage::Logs(_)
             | DeviceMessage::Heartbeat => {}
         }
     }
@@ -224,6 +227,21 @@ fn device_message_samples() -> Vec<DeviceMessage> {
         os: Some(SoftwareVersion::new(1, 2, 3)),
         slot: Some(Slot::B),
     }));
+    samples.push(DeviceMessage::Logs(LogsPart::Text(String::new())));
+    samples.push(DeviceMessage::Logs(LogsPart::Text(
+        "2026-11-29T10:00:00Z  INFO device_daemon: listening\n[app] up\n".to_owned(),
+    )));
+    samples.push(DeviceMessage::Logs(LogsPart::Crash(
+        CrashReport::new(
+            "crash-1764410000-00-device-app.txt",
+            "panicked at src/main.rs:1:1:\nboom\n",
+        )
+        .unwrap(),
+    )));
+    samples.push(DeviceMessage::Logs(LogsPart::Crash(
+        CrashReport::new("crash-1764410100-00-device-daemon.txt", "").unwrap(),
+    )));
+    samples.push(DeviceMessage::Logs(LogsPart::End));
     samples.push(DeviceMessage::Heartbeat);
     samples.iter().for_each(covered);
     samples
@@ -267,7 +285,10 @@ fn daemon_message_samples() -> Vec<DaemonMessage> {
 fn app_message_samples() -> Vec<AppMessage> {
     fn covered(message: &AppMessage) {
         match message {
-            AppMessage::Input(_) | AppMessage::Version(_) | AppMessage::Backlight(_) => {}
+            AppMessage::Input(_)
+            | AppMessage::Version(_)
+            | AppMessage::Backlight(_)
+            | AppMessage::Log(_) => {}
         }
     }
     let mut samples: Vec<AppMessage> = all_input_actions()
@@ -279,6 +300,10 @@ fn app_message_samples() -> Vec<AppMessage> {
         Brightness::new(20).unwrap(),
     )));
     samples.push(AppMessage::Backlight(Backlight::Off));
+    samples.push(AppMessage::Log(
+        "2026-11-29T10:00:00Z  WARN device_app: no Artwork".to_owned(),
+    ));
+    samples.push(AppMessage::Log(String::new()));
     samples.iter().for_each(covered);
     samples
 }

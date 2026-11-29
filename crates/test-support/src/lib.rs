@@ -1,6 +1,6 @@
 //! Test helpers shared by the workspace's integration tests: the real Device
-//! daemon on loopback ports, and a paused clock kept still while messages
-//! travel over them.
+//! daemon on loopback ports, a paused clock kept still while messages
+//! travel over them, a capture of what is logged and a temporary folder.
 //!
 //! A dev-dependency only. It depends on `device-daemon`, which also uses it in
 //! its own integration tests; Cargo allows that cycle for dev-dependencies,
@@ -9,7 +9,14 @@
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
 
-use device_daemon::{BacklightOutput, DaemonConfig, DeviceDaemon};
+mod log_capture;
+mod temp_folder;
+
+pub use log_capture::{LogCapture, capture_logs};
+pub use temp_folder::TempFolder;
+
+use device_crash::CrashDir;
+use device_daemon::{BacklightOutput, DaemonConfig, DeviceDaemon, RamLog};
 use protocol::Backlight;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -68,7 +75,26 @@ pub async fn start_device_daemon() -> RunningDaemon {
 /// A Device daemon that listens for the Tray app at `tray_address`, as one
 /// that starts (again) where the Tray app looks for it.
 pub async fn start_device_daemon_at(tray_address: SocketAddr) -> RunningDaemon {
-    start_device_daemon_with(tray_address, Arc::new(device_daemon::LoggingBacklight)).await
+    start_device_daemon_with(
+        tray_address,
+        Arc::new(device_daemon::LoggingBacklight),
+        None,
+    )
+    .await
+}
+
+/// A Device daemon on loopback ports of its own that answers a request for
+/// its logs with what is in `ram` and the crash reports in `crashes`.
+pub async fn start_device_daemon_with_logs(
+    ram: RamLog,
+    crashes: Option<CrashDir>,
+) -> RunningDaemon {
+    start_device_daemon_with(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Arc::new(device_daemon::LoggingBacklight),
+        Some((ram, crashes)),
+    )
+    .await
 }
 
 /// A Device daemon on loopback ports of its own that applies the backlight to
@@ -76,12 +102,13 @@ pub async fn start_device_daemon_at(tray_address: SocketAddr) -> RunningDaemon {
 pub async fn start_device_daemon_with_backlight(
     backlight: Arc<dyn BacklightOutput>,
 ) -> RunningDaemon {
-    start_device_daemon_with(SocketAddr::from(([127, 0, 0, 1], 0)), backlight).await
+    start_device_daemon_with(SocketAddr::from(([127, 0, 0, 1], 0)), backlight, None).await
 }
 
 async fn start_device_daemon_with(
     tray_address: SocketAddr,
     backlight: Arc<dyn BacklightOutput>,
+    logs: Option<(RamLog, Option<CrashDir>)>,
 ) -> RunningDaemon {
     let loopback_any_port = SocketAddr::from(([127, 0, 0, 1], 0));
     let daemon = DeviceDaemon::bind_with(
@@ -93,6 +120,10 @@ async fn start_device_daemon_with(
     )
     .await
     .unwrap();
+    let daemon = match logs {
+        Some((ram, crashes)) => daemon.with_logs(ram, crashes),
+        None => daemon,
+    };
     let tray_address = daemon.tray_address().unwrap();
     let app_address = daemon.app_address().unwrap();
     let task = tokio::spawn(async move {

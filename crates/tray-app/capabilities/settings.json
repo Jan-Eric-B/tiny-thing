@@ -5,6 +5,7 @@
   "windows": ["settings"],
   "permissions": [
     "allow-autostart",
+    "allow-save-diagnostics",
     "allow-set-autostart",
     "allow-settings",
     "allow-set-device-settings",

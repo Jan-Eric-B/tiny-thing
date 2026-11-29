@@ -12,7 +12,11 @@ mod commands;
 #[cfg(windows)]
 mod connection_icon;
 #[cfg(windows)]
+mod diagnostics;
+#[cfg(windows)]
 mod forwarding;
+#[cfg(windows)]
+mod logging;
 #[cfg(windows)]
 mod retry;
 #[cfg(windows)]
@@ -55,14 +59,8 @@ fn default_device() -> std::net::SocketAddr {
 fn main() -> ExitCode {
     use clap::Parser;
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    // Logging starts inside `shell::run`, once the app's log folder is known.
     let args = Args::parse();
-    tracing::info!(version = %tray_core::TRAY_APP_VERSION, device = %args.device, "Tray app starting");
 
     match shell::run(args.device, default_device()) {
         Ok(code) => {
@@ -71,6 +69,8 @@ fn main() -> ExitCode {
         }
         Err(error) => {
             tracing::error!(%error, "the Tray app failed");
+            // Also where a start that failed before logging began is seen.
+            eprintln!("the Tray app failed: {error}");
             ExitCode::FAILURE
         }
     }
