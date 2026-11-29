@@ -13,7 +13,11 @@ publish.workspace = true
 [target.'cfg(windows)'.dependencies]
 clap.workspace = true
 protocol.workspace = true
+serde.workspace = true
 tauri = { workspace = true, features = ["tray-icon"] }
+# Autostart at login: used from Rust only (the Windows registry Run key is the
+# source of truth), the settings window gets no permission for its commands.
+tauri-plugin-autostart = "2.7.0"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
@@ -40,6 +44,7 @@ windows-future.workspace = true
 [target.'cfg(windows)'.dev-dependencies]
 # Encodes the small images the tests hand around as Artwork.
 image.workspace = true
+serde_json.workspace = true
 
 # Not gated: build scripts run on the host, which can differ from the target,
 # so build.rs asks Cargo for the target instead (no Tauri system libraries

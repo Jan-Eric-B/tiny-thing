@@ -1,11 +1,12 @@
 //! The connection to the Device: No link, Link or Connected, and back again
 //! by itself after every drop.
 
-use crate::Session;
 use crate::clock::ComputerClock;
 use crate::link::{Link, LinkWatcher};
 use crate::media::MediaSource;
 use crate::volume::VolumeControl;
+use crate::{DeviceInfo, Session};
+use protocol::DeviceSettings;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -43,15 +44,21 @@ pub enum ConnectionState {
 pub struct Connection {
     device: SocketAddr,
     state: watch::Sender<ConnectionState>,
+    settings: watch::Sender<DeviceSettings>,
+    device_info: watch::Sender<Option<DeviceInfo>>,
 }
 
 impl Connection {
     /// A connection to the Device daemon at `device`, in No link until it
-    /// runs.
-    pub fn new(device: SocketAddr) -> Self {
+    /// runs, that sends `settings` (as loaded from the
+    /// [`SettingsFile`](crate::settings::SettingsFile), or the defaults) to
+    /// the Device.
+    pub fn new(device: SocketAddr, settings: DeviceSettings) -> Self {
         Self {
             device,
             state: watch::Sender::new(ConnectionState::NoLink),
+            settings: watch::Sender::new(settings),
+            device_info: watch::Sender::new(None),
         }
     }
 
@@ -65,9 +72,28 @@ impl Connection {
         self.state.subscribe()
     }
 
+    /// What is known about the Device as it changes: `None` while no session
+    /// runs (No link, Link, and the moment after a session ended), and
+    /// `Some` from the Handshake on, filled in as the Device daemon reports
+    /// more (the Device app's version may come later than the Handshake).
+    pub fn device_info(&self) -> watch::Receiver<Option<DeviceInfo>> {
+        self.device_info.subscribe()
+    }
+
+    /// The settings sent to the Device: change them with `send_replace` (or
+    /// `send_modify`) and every session that runs, now or later, sends the
+    /// new ones to the Device, now and after every Handshake. The sender is
+    /// a handle to the one the connection holds, so take it before the
+    /// connection is moved into the task that runs it. Saving the settings
+    /// is up to the caller ([`SettingsFile`](crate::settings::SettingsFile)).
+    pub fn device_settings(&self) -> watch::Sender<DeviceSettings> {
+        self.settings.clone()
+    }
+
     /// Connects whenever `link` reports the Device's USB network, and runs a
-    /// session that forwards `media`, `volume` and `clock` to the Device until it
-    /// ends; then connects again. Never returns: the caller drops it to stop.
+    /// session that forwards `media`, `volume`, `clock` and the
+    /// [settings](Self::device_settings) to the Device until it ends; then
+    /// connects again. Never returns: the caller drops it to stop.
     ///
     /// No link: waits for the link without trying anything. Link: tries to
     /// start a session at once (also the moment the link appears). Connected:
@@ -111,16 +137,19 @@ impl Connection {
         V: VolumeControl,
         C: ComputerClock,
     {
-        match Session::connect(self.device).await {
+        match Session::connect_publishing(self.device, self.device_info.clone()).await {
             Ok(session) => {
                 *failures = 0;
                 self.enter(ConnectionState::Connected);
-                match session.run(media, volume, clock).await {
+                let settings = self.settings.subscribe();
+                let ended = session.run(media, volume, clock, settings).await;
+                match ended {
                     Ok(()) => tracing::info!("Now Playing stopped; session ended"),
                     Err(error) => {
                         tracing::info!(%error, "the session with the Device daemon ended");
                     }
                 }
+                self.device_info.send_replace(None);
                 self.enter(ConnectionState::Link);
             }
             Err(error) => {

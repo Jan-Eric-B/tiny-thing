@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 #[serde(try_from = "u8", into = "u8")]
-pub struct Percent(u8);
+pub struct Percent(pub(crate) u8);
 
 impl Percent {
     /// 0 %.

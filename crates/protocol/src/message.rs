@@ -1,4 +1,4 @@
-use crate::{Artwork, ArtworkId, Clock, Percent, Progress};
+use crate::{Artwork, ArtworkId, Clock, DeviceSettings, DeviceStatus, Percent, Progress};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -89,19 +89,24 @@ pub enum TrayMessage {
     /// change of time zone, daylight saving time, 12/24 h setting or date
     /// text, or the computer's clock set).
     Clock(Clock),
+    /// The settings that affect the Device: sent right after the Clock
+    /// following every Handshake, then on every change. The Tray app keeps
+    /// them; the Device keeps them in memory only.
+    Settings(DeviceSettings),
     /// The Tray app is still there ([`heartbeats`](crate::heartbeats)).
     Heartbeat,
 }
 
 /// A message from the Device daemon to the Tray app, after the Handshake.
-///
-/// Device status follows in later protocol versions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceMessage {
     /// The user asked for this on the Device.
     Input(InputAction),
     /// The Device does not have the Artwork of the current Now Playing.
     MissingArtwork(ArtworkId),
+    /// What the Device daemon knows about the Device beyond its own version:
+    /// sent right after the Handshake, then on every change.
+    Status(DeviceStatus),
     /// The Device daemon is still there ([`heartbeats`](crate::heartbeats)).
     Heartbeat,
 }

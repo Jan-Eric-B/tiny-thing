@@ -1,0 +1,411 @@
+//! What the settings window sees: the data transfer objects of the Tauri
+//! commands. Pure, so they are tested without a window.
+
+use protocol::{BrightnessError, MinutesError};
+use serde::{Deserialize, Serialize};
+use tray_core::settings::{
+    Brightness, DeviceSettings, DimDelay, DimWhenIdle, ScreenOff, ScreenOffDelay,
+};
+use tray_core::{ConnectionState, DeviceInfo};
+
+/// The lowest Device brightness the settings window offers, in percent.
+pub const MIN_BRIGHTNESS: u8 = 10;
+/// The highest Device brightness, in percent.
+pub const MAX_BRIGHTNESS: u8 = 100;
+/// The step of the brightness slider, in percent.
+pub const BRIGHTNESS_STEP: u8 = 5;
+/// The brightness the Device starts with, in percent.
+pub const DEFAULT_BRIGHTNESS: u8 = 100;
+/// The brightness when dimmed when idle, in percent.
+pub const DEFAULT_DIM_BRIGHTNESS: u8 = 20;
+/// The default delay before dimming when idle, in minutes.
+pub const DEFAULT_DIM_MINUTES: u16 = 5;
+/// The default delay before the screen goes off, in minutes.
+pub const DEFAULT_SCREEN_OFF_MINUTES: u16 = 30;
+/// The shortest delay before dimming when idle, in minutes.
+pub const MIN_DIM_MINUTES: u16 = 1;
+/// The longest delay before dimming when idle, in minutes.
+pub const MAX_DIM_MINUTES: u16 = 60;
+/// The shortest delay before the screen goes off, in minutes.
+pub const MIN_SCREEN_OFF_MINUTES: u16 = 5;
+/// The longest delay before the screen goes off, in minutes.
+pub const MAX_SCREEN_OFF_MINUTES: u16 = 240;
+
+/// The state of the connection to the Device, as the settings window shows
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConnectionView {
+    NoLink,
+    Link,
+    Connected,
+}
+
+impl From<ConnectionState> for ConnectionView {
+    fn from(state: ConnectionState) -> Self {
+        match state {
+            ConnectionState::NoLink => Self::NoLink,
+            ConnectionState::Link => Self::Link,
+            ConnectionState::Connected => Self::Connected,
+        }
+    }
+}
+
+/// What the Device reported about itself; a field is `None` until known.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfoView {
+    pub daemon_version: Option<String>,
+    pub app_version: Option<String>,
+    pub os_version: Option<String>,
+    /// The Slot the Device booted from.
+    pub slot: Option<String>,
+}
+
+/// Everything the settings window shows about the Device, live.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusView {
+    pub connection: ConnectionView,
+    pub device: DeviceInfoView,
+}
+
+impl From<&DeviceInfo> for DeviceInfoView {
+    fn from(info: &DeviceInfo) -> Self {
+        Self {
+            daemon_version: Some(info.daemon_version.to_string()),
+            app_version: info.status.app_version.map(|version| version.to_string()),
+            os_version: info.status.os.map(|version| version.to_string()),
+            slot: info.status.slot.map(|slot| slot.to_string()),
+        }
+    }
+}
+
+impl StatusView {
+    /// The status while the connection is in `state` and the Device has
+    /// reported `device` (`None` without a session: nothing is known then).
+    pub fn from_connection(state: ConnectionState, device: Option<&DeviceInfo>) -> Self {
+        Self {
+            connection: state.into(),
+            device: device.map(DeviceInfoView::from).unwrap_or_default(),
+        }
+    }
+}
+
+/// Dim when idle: after nothing has played and there has been no input on the
+/// Device for `after_minutes`, the screen dims to `brightness_percent`, never
+/// above the normal brightness. Input, a song starting or a new Connected
+/// wakes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DimWhenIdleView {
+    pub enabled: bool,
+    pub after_minutes: u16,
+    pub brightness_percent: u8,
+}
+
+/// Screen off when not Connected: the screen goes fully off after the Device
+/// has not been Connected for `after_minutes`. A new Connected or any input
+/// wakes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenOffView {
+    pub enabled: bool,
+    pub after_minutes: u16,
+}
+
+/// The settings that affect the Device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsView {
+    pub brightness_percent: u8,
+    pub dim_when_idle: DimWhenIdleView,
+    pub screen_off: ScreenOffView,
+}
+
+impl Default for SettingsView {
+    /// Full brightness; dimming when idle (after 5 minutes, down to 20 %) and
+    /// screen off when not Connected (after 30 minutes) are off.
+    fn default() -> Self {
+        Self {
+            brightness_percent: DEFAULT_BRIGHTNESS,
+            dim_when_idle: DimWhenIdleView {
+                enabled: false,
+                after_minutes: DEFAULT_DIM_MINUTES,
+                brightness_percent: DEFAULT_DIM_BRIGHTNESS,
+            },
+            screen_off: ScreenOffView {
+                enabled: false,
+                after_minutes: DEFAULT_SCREEN_OFF_MINUTES,
+            },
+        }
+    }
+}
+
+impl SettingsView {
+    /// These settings with every value brought into the range the settings
+    /// window offers: brightness to 10 to 100 % in steps of 5 (the dim
+    /// brightness also never above the normal brightness), the dim delay to
+    /// 1 to 60 minutes and the screen-off delay to 5 to 240 minutes.
+    pub fn sanitized(mut self) -> Self {
+        self.brightness_percent = sanitize_brightness(self.brightness_percent);
+        self.dim_when_idle.brightness_percent =
+            sanitize_brightness(self.dim_when_idle.brightness_percent).min(self.brightness_percent);
+        self.dim_when_idle.after_minutes = self
+            .dim_when_idle
+            .after_minutes
+            .clamp(MIN_DIM_MINUTES, MAX_DIM_MINUTES);
+        self.screen_off.after_minutes = self
+            .screen_off
+            .after_minutes
+            .clamp(MIN_SCREEN_OFF_MINUTES, MAX_SCREEN_OFF_MINUTES);
+        self
+    }
+}
+
+/// Settings the Device cannot hold. Never happens after
+/// [`SettingsView::sanitized`]; it is an error rather than a panic so that a
+/// mismatch between the two ranges shows up as a failed command.
+#[derive(Debug, thiserror::Error)]
+pub enum InvalidSettings {
+    #[error(transparent)]
+    Brightness(#[from] BrightnessError),
+    #[error(transparent)]
+    Minutes(#[from] MinutesError),
+}
+
+/// The settings as the settings window shows them.
+pub fn settings_view(settings: &DeviceSettings) -> SettingsView {
+    SettingsView {
+        brightness_percent: settings.brightness.get(),
+        dim_when_idle: DimWhenIdleView {
+            enabled: settings.dim_when_idle.enabled,
+            after_minutes: settings.dim_when_idle.after.minutes(),
+            brightness_percent: settings.dim_when_idle.brightness.get(),
+        },
+        screen_off: ScreenOffView {
+            enabled: settings.screen_off.enabled,
+            after_minutes: settings.screen_off.after.minutes(),
+        },
+    }
+}
+
+/// The settings the Device takes from what the settings window sent, after
+/// bringing every value into range.
+pub fn device_settings(view: SettingsView) -> Result<DeviceSettings, InvalidSettings> {
+    let view = view.sanitized();
+    Ok(DeviceSettings {
+        brightness: Brightness::new(view.brightness_percent)?,
+        dim_when_idle: DimWhenIdle {
+            enabled: view.dim_when_idle.enabled,
+            after: DimDelay::new(view.dim_when_idle.after_minutes)?,
+            brightness: Brightness::new(view.dim_when_idle.brightness_percent)?,
+        },
+        screen_off: ScreenOff {
+            enabled: view.screen_off.enabled,
+            after: ScreenOffDelay::new(view.screen_off.after_minutes)?,
+        },
+    })
+}
+
+/// `percent` within the brightness range, rounded to the nearest step (up on
+/// a tie).
+fn sanitize_brightness(percent: u8) -> u8 {
+    let clamped = percent.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS);
+    (clamped + BRIGHTNESS_STEP / 2) / BRIGHTNESS_STEP * BRIGHTNESS_STEP
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn with_brightness(percent: u8) -> SettingsView {
+        SettingsView {
+            brightness_percent: percent,
+            ..SettingsView::default()
+        }
+    }
+
+    #[test]
+    fn connection_states_map_one_to_one() {
+        assert_eq!(
+            ConnectionView::from(ConnectionState::NoLink),
+            ConnectionView::NoLink
+        );
+        assert_eq!(
+            ConnectionView::from(ConnectionState::Link),
+            ConnectionView::Link
+        );
+        assert_eq!(
+            ConnectionView::from(ConnectionState::Connected),
+            ConnectionView::Connected
+        );
+    }
+
+    #[test]
+    fn status_serializes_in_camel_case_with_unknown_device_info_as_null() {
+        let json =
+            serde_json::to_string(&StatusView::from_connection(ConnectionState::NoLink, None))
+                .expect("a status serializes");
+        assert_eq!(
+            json,
+            r#"{"connection":"noLink","device":{"daemonVersion":null,"appVersion":null,"osVersion":null,"slot":null}}"#
+        );
+    }
+
+    #[test]
+    fn settings_deserialize_from_camel_case() {
+        let json = r#"{"brightnessPercent":60,"dimWhenIdle":{"enabled":true,"afterMinutes":15,"brightnessPercent":20},"screenOff":{"enabled":false,"afterMinutes":30}}"#;
+        let settings: SettingsView = serde_json::from_str(json).expect("settings deserialize");
+        assert_eq!(settings.brightness_percent, 60);
+        assert!(settings.dim_when_idle.enabled);
+        assert_eq!(settings.dim_when_idle.after_minutes, 15);
+    }
+
+    #[test]
+    fn defaults_are_full_brightness_with_dimming_and_screen_off_off() {
+        let settings = SettingsView::default();
+        assert_eq!(settings.brightness_percent, 100);
+        assert!(!settings.dim_when_idle.enabled);
+        assert_eq!(settings.dim_when_idle.after_minutes, 5);
+        assert_eq!(settings.dim_when_idle.brightness_percent, 20);
+        assert!(!settings.screen_off.enabled);
+        assert_eq!(settings.screen_off.after_minutes, 30);
+    }
+
+    #[test]
+    fn values_on_the_range_boundaries_pass_through_unchanged() {
+        for (brightness, dim_brightness, dim_minutes, off_minutes) in
+            [(10, 10, 1, 5), (100, 100, 60, 240)]
+        {
+            let settings = SettingsView {
+                brightness_percent: brightness,
+                dim_when_idle: DimWhenIdleView {
+                    enabled: true,
+                    after_minutes: dim_minutes,
+                    brightness_percent: dim_brightness,
+                },
+                screen_off: ScreenOffView {
+                    enabled: true,
+                    after_minutes: off_minutes,
+                },
+            };
+            assert_eq!(settings.clone().sanitized(), settings);
+        }
+    }
+
+    #[test]
+    fn defaults_are_already_in_range() {
+        let defaults = SettingsView::default();
+        assert_eq!(defaults.clone().sanitized(), defaults);
+    }
+
+    #[test]
+    fn brightness_is_clamped_to_10_to_100() {
+        assert_eq!(with_brightness(0).sanitized().brightness_percent, 10);
+        assert_eq!(with_brightness(5).sanitized().brightness_percent, 10);
+        assert_eq!(with_brightness(250).sanitized().brightness_percent, 100);
+    }
+
+    #[test]
+    fn brightness_is_rounded_to_steps_of_5() {
+        assert_eq!(with_brightness(42).sanitized().brightness_percent, 40);
+        assert_eq!(with_brightness(43).sanitized().brightness_percent, 45);
+        assert_eq!(with_brightness(98).sanitized().brightness_percent, 100);
+    }
+
+    #[test]
+    fn dim_brightness_uses_the_same_range() {
+        let mut settings = SettingsView::default();
+        settings.dim_when_idle.brightness_percent = 3;
+        assert_eq!(settings.sanitized().dim_when_idle.brightness_percent, 10);
+    }
+
+    #[test]
+    fn dim_brightness_never_exceeds_the_normal_brightness() {
+        let mut settings = with_brightness(30);
+        settings.dim_when_idle.brightness_percent = 60;
+        assert_eq!(settings.sanitized().dim_when_idle.brightness_percent, 30);
+    }
+
+    #[test]
+    fn dim_delay_is_clamped_to_1_to_60_minutes() {
+        let mut settings = SettingsView::default();
+        settings.dim_when_idle.after_minutes = 0;
+        assert_eq!(settings.clone().sanitized().dim_when_idle.after_minutes, 1);
+        settings.dim_when_idle.after_minutes = 1000;
+        assert_eq!(settings.sanitized().dim_when_idle.after_minutes, 60);
+    }
+
+    #[test]
+    fn screen_off_delay_is_clamped_to_5_to_240_minutes() {
+        let mut settings = SettingsView::default();
+        settings.screen_off.after_minutes = 1;
+        assert_eq!(settings.clone().sanitized().screen_off.after_minutes, 5);
+        settings.screen_off.after_minutes = 1000;
+        assert_eq!(settings.sanitized().screen_off.after_minutes, 240);
+    }
+
+    #[test]
+    fn the_defaults_of_the_window_and_the_device_are_the_same() {
+        assert_eq!(
+            settings_view(&DeviceSettings::default()),
+            SettingsView::default()
+        );
+        assert_eq!(
+            device_settings(SettingsView::default()).unwrap(),
+            DeviceSettings::default()
+        );
+    }
+
+    #[test]
+    fn settings_survive_the_round_trip_through_the_window() {
+        let view = SettingsView {
+            brightness_percent: 60,
+            dim_when_idle: DimWhenIdleView {
+                enabled: true,
+                after_minutes: 15,
+                brightness_percent: 25,
+            },
+            screen_off: ScreenOffView {
+                enabled: true,
+                after_minutes: 90,
+            },
+        };
+        let settings = device_settings(view.clone()).unwrap();
+        assert_eq!(settings.brightness.get(), 60);
+        assert_eq!(settings.dim_when_idle.after.minutes(), 15);
+        assert_eq!(settings.screen_off.after.minutes(), 90);
+        assert_eq!(settings_view(&settings), view);
+    }
+
+    #[test]
+    fn values_out_of_range_are_brought_into_range_on_the_way_to_the_device() {
+        let mut view = with_brightness(3);
+        view.screen_off.after_minutes = 1000;
+        let settings = device_settings(view).unwrap();
+        assert_eq!(settings.brightness.get(), 10);
+        assert_eq!(settings.screen_off.after.minutes(), 240);
+    }
+
+    #[test]
+    fn what_the_device_reported_shows_in_the_status() {
+        use protocol::{DeviceStatus, Slot, SoftwareVersion};
+        let info = DeviceInfo {
+            daemon_version: SoftwareVersion::new(0, 3, 1),
+            status: DeviceStatus {
+                app_version: Some(SoftwareVersion::new(0, 3, 2)),
+                os: None,
+                slot: Some(Slot::B),
+            },
+        };
+        let status = StatusView::from_connection(ConnectionState::Connected, Some(&info));
+        assert_eq!(status.connection, ConnectionView::Connected);
+        assert_eq!(status.device.daemon_version.as_deref(), Some("0.3.1"));
+        assert_eq!(status.device.app_version.as_deref(), Some("0.3.2"));
+        assert_eq!(status.device.os_version, None);
+        assert_eq!(status.device.slot.as_deref(), Some("B"));
+    }
+}

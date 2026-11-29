@@ -19,7 +19,9 @@ pub struct ProtocolVersion(pub u16);
 ///    it can seek; the Device sends seeks.
 /// 7: both sides send heartbeats.
 /// 8: the Tray app sends the computer's Clock.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(8);
+/// 9: the Tray app sends the settings that affect the Device; the Device
+///    daemon sends the Device status.
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(9);
 
 impl fmt::Display for ProtocolVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

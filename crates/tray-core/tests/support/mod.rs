@@ -3,11 +3,14 @@
 //! Device daemon itself and the paused-clock helpers are in `test-support`.
 
 use protocol::local::{AppMessage, DaemonMessage};
-use protocol::{InputAction, MessageReader, MessageWriter};
+use protocol::{
+    Backlight, DeviceSettings, InputAction, MessageReader, MessageWriter, SoftwareVersion,
+};
 use std::net::SocketAddr;
 use test_support::PATIENCE;
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tray_core::clock::FakeClock;
 use tray_core::media::FakeMediaSource;
@@ -15,7 +18,8 @@ use tray_core::volume::FakeVolumeControl;
 use tray_core::{Session, SessionError};
 
 /// Runs `session` in a task of its own with Now Playing from `media`, a fake
-/// Volume and the computer's real time at UTC, until it ends.
+/// Volume, the computer's real time at UTC and the default settings, until it
+/// ends.
 #[allow(
     dead_code,
     reason = "each test file compiles this module, not all of them use it"
@@ -26,13 +30,19 @@ pub fn spawn_session(
 ) -> JoinHandle<Result<(), SessionError>> {
     tokio::spawn(async move {
         session
-            .run(&media, &FakeVolumeControl::default(), &FakeClock::default())
+            .run(
+                &media,
+                &FakeVolumeControl::default(),
+                &FakeClock::default(),
+                watch::channel(DeviceSettings::default()).1,
+            )
             .await
     })
 }
 
 /// Runs `session` in a task of its own with Now Playing from `media`, the
-/// Volume from `volume` and the computer's clock from `clock`, until it ends.
+/// Volume from `volume` and the computer's clock from `clock`, and the
+/// default settings, until it ends.
 #[allow(
     dead_code,
     reason = "each test file compiles this module, not all of them use it"
@@ -43,7 +53,38 @@ pub fn spawn_session_with(
     volume: FakeVolumeControl,
     clock: FakeClock,
 ) -> JoinHandle<Result<(), SessionError>> {
-    tokio::spawn(async move { session.run(&media, &volume, &clock).await })
+    tokio::spawn(async move {
+        session
+            .run(
+                &media,
+                &volume,
+                &clock,
+                watch::channel(DeviceSettings::default()).1,
+            )
+            .await
+    })
+}
+
+/// Runs `session` in a task of its own with the settings from `settings`, until
+/// it ends, and otherwise as [`spawn_session`].
+#[allow(
+    dead_code,
+    reason = "each test file compiles this module, not all of them use it"
+)]
+pub fn spawn_session_with_settings(
+    session: Session,
+    settings: watch::Receiver<DeviceSettings>,
+) -> JoinHandle<Result<(), SessionError>> {
+    tokio::spawn(async move {
+        session
+            .run(
+                &FakeMediaSource::new(),
+                &FakeVolumeControl::default(),
+                &FakeClock::default(),
+                settings,
+            )
+            .await
+    })
 }
 
 /// Stands in for the Device app: connects to the Device daemon's local socket,
@@ -71,6 +112,30 @@ impl RecordingDeviceApp {
     )]
     pub async fn send(&mut self, action: InputAction) {
         self.writer.send(&AppMessage::Input(action)).await.unwrap();
+    }
+
+    /// Sends `version` as the Device app does when it starts.
+    #[allow(
+        dead_code,
+        reason = "each test file compiles this module, not all of them use it"
+    )]
+    pub async fn report_version(&mut self, version: SoftwareVersion) {
+        self.writer
+            .send(&AppMessage::Version(version))
+            .await
+            .unwrap();
+    }
+
+    /// Sends `backlight` as the Device app does when its choice changes.
+    #[allow(
+        dead_code,
+        reason = "each test file compiles this module, not all of them use it"
+    )]
+    pub async fn report_backlight(&mut self, backlight: Backlight) {
+        self.writer
+            .send(&AppMessage::Backlight(backlight))
+            .await
+            .unwrap();
     }
 
     /// Waits until `expected` arrives, failing the test after [`PATIENCE`].

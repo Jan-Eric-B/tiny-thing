@@ -12,8 +12,8 @@ mod support;
 use image::{ImageFormat, RgbImage};
 use protocol::local::DaemonMessage;
 use protocol::{
-    ArtworkId, CONTROL_CIRCLE_WHITE_ALPHA, DeviceMessage, Handshake, MessageReader, MessageWriter,
-    RgbPixels, SoftwareVersion, TrayMessage,
+    ArtworkId, CONTROL_CIRCLE_WHITE_ALPHA, DeviceMessage, DeviceSettings, Handshake, MessageReader,
+    MessageWriter, RgbPixels, SoftwareVersion, TrayMessage,
 };
 use std::io::Cursor;
 use std::net::SocketAddr;
@@ -21,6 +21,7 @@ use std::time::Duration;
 use support::{RecordingDeviceApp, spawn_session};
 use test_support::{PATIENCE, RunningDaemon, start_device_daemon};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tray_core::Session;
 use tray_core::clock::FakeClock;
 use tray_core::media::{Artwork, FakeMediaSource, NowPlaying, PlaybackState};
@@ -575,6 +576,7 @@ async fn the_tray_core_sends_artwork_only_when_the_device_asks_for_it() {
                 &media_for_session,
                 &FakeVolumeControl::default(),
                 &FakeClock::default(),
+                watch::channel(DeviceSettings::default()).1,
             )
             .await
     });
@@ -586,14 +588,18 @@ async fn the_tray_core_sends_artwork_only_when_the_device_asks_for_it() {
         .exchange(&mut reader, &mut writer)
         .await
         .unwrap();
-    // The next message other than a heartbeat or the computer's Clock.
+    // The next message other than a heartbeat, the computer's Clock or the
+    // settings.
     let mut next = async || loop {
         let message = tokio::time::timeout(PATIENCE, reader.recv())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        if !matches!(message, TrayMessage::Heartbeat | TrayMessage::Clock(_)) {
+        if !matches!(
+            message,
+            TrayMessage::Heartbeat | TrayMessage::Clock(_) | TrayMessage::Settings(_)
+        ) {
             return message;
         }
     };

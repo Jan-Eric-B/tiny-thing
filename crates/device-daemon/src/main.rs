@@ -1,7 +1,8 @@
 use clap::Parser;
-use device_daemon::{DEVICE_DAEMON_VERSION, DaemonConfig, DeviceDaemon};
+use device_daemon::{DEVICE_DAEMON_VERSION, DaemonConfig, DeviceDaemon, LoggingBacklight};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 /// The always-running TinyThing background program on the Device.
 #[derive(Debug, Parser)]
@@ -31,7 +32,9 @@ async fn main() -> ExitCode {
         tray_address: args.tray_address,
         app_address: args.app_address,
     };
-    let daemon = match DeviceDaemon::bind(&config).await {
+    // Ticket 12 replaces this with the display's backlight in sysfs.
+    let backlight = Arc::new(LoggingBacklight);
+    let daemon = match DeviceDaemon::bind_with(&config, backlight).await {
         Ok(daemon) => daemon,
         Err(error) => {
             tracing::error!(%error, ?config, "cannot listen");

@@ -6,14 +6,43 @@
 
 use device_app::daemon_link;
 use protocol::local::{AppMessage, DaemonMessage};
-use protocol::{InputAction, MessageReader, MessageWriter};
+use protocol::{Backlight, Brightness, InputAction, MessageReader, MessageWriter, SoftwareVersion};
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const PATIENCE: Duration = Duration::from_secs(5);
+
+/// The next input action the Device daemon receives; the version and the
+/// backlight the Device app reports on connecting are skipped.
+async fn next_input(
+    reader: &mut MessageReader<tokio::net::tcp::OwnedReadHalf, AppMessage>,
+) -> AppMessage {
+    loop {
+        let message = tokio::time::timeout(PATIENCE, reader.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("the Device app closed the local socket");
+        if matches!(message, AppMessage::Input(_)) {
+            return message;
+        }
+    }
+}
+
+/// The next message the Device daemon receives, failing the test after
+/// [`PATIENCE`].
+async fn next_message(
+    reader: &mut MessageReader<tokio::net::tcp::OwnedReadHalf, AppMessage>,
+) -> AppMessage {
+    tokio::time::timeout(PATIENCE, reader.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the Device app closed the local socket")
+}
 
 #[tokio::test]
 async fn input_actions_reach_the_device_daemon_in_order() {
@@ -25,6 +54,7 @@ async fn input_actions_reach_the_device_daemon_in_order() {
     tokio::spawn(daemon_link::run(
         listener.local_addr().unwrap(),
         pending_actions,
+        watch::channel(Backlight::default()).1,
         move |message| match received.send(message) {
             Ok(()) => ControlFlow::Continue(()),
             Err(_) => ControlFlow::Break(()),
@@ -43,8 +73,7 @@ async fn input_actions_reach_the_device_daemon_in_order() {
     actions.send(InputAction::Next).await.unwrap();
 
     for expected in [InputAction::PlayPause, InputAction::Next] {
-        let message = tokio::time::timeout(PATIENCE, reader.recv()).await;
-        assert_eq!(message.unwrap().unwrap(), Some(AppMessage::Input(expected)));
+        assert_eq!(next_input(&mut reader).await, AppMessage::Input(expected));
     }
 }
 
@@ -61,6 +90,7 @@ async fn input_actions_from_while_the_device_daemon_was_away_are_dropped() {
     tokio::spawn(daemon_link::run(
         address,
         pending_actions,
+        watch::channel(Backlight::default()).1,
         move |message| match received.send(message) {
             Ok(()) => ControlFlow::Continue(()),
             Err(_) => ControlFlow::Break(()),
@@ -85,10 +115,9 @@ async fn input_actions_from_while_the_device_daemon_was_away_are_dropped() {
 
     actions.send(InputAction::Next).await.unwrap();
 
-    let message = tokio::time::timeout(PATIENCE, reader.recv()).await;
     assert_eq!(
-        message.unwrap().unwrap(),
-        Some(AppMessage::Input(InputAction::Next)),
+        next_input(&mut reader).await,
+        AppMessage::Input(InputAction::Next),
         "only the press made while connected arrives"
     );
 }
@@ -103,6 +132,7 @@ async fn losing_the_device_daemon_counts_as_not_connected() {
     tokio::spawn(daemon_link::run(
         listener.local_addr().unwrap(),
         pending_actions,
+        watch::channel(Backlight::default()).1,
         move |message| match received.send(message) {
             Ok(()) => ControlFlow::Continue(()),
             Err(_) => ControlFlow::Break(()),
@@ -120,4 +150,120 @@ async fn losing_the_device_daemon_counts_as_not_connected() {
 
     let next = tokio::time::timeout(PATIENCE, messages.recv()).await;
     assert_eq!(next.unwrap(), Some(DaemonMessage::Connected(false)));
+}
+
+/// Starts the link to a stand-in Device daemon and returns what the stand-in
+/// receives; the backlight channel is the caller's.
+async fn linked(
+    backlight: watch::Receiver<Backlight>,
+) -> (
+    TcpListener,
+    MessageReader<tokio::net::tcp::OwnedReadHalf, AppMessage>,
+    MessageWriter<tokio::net::tcp::OwnedWriteHalf, DaemonMessage>,
+) {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let (actions, pending_actions) = mpsc::channel(8);
+    tokio::spawn({
+        let address = listener.local_addr().unwrap();
+        async move {
+            // Keeps the action channel's sender alive for as long as it runs.
+            let _actions = actions;
+            daemon_link::run(address, pending_actions, backlight, |_| {
+                ControlFlow::Continue(())
+            })
+            .await;
+        }
+    });
+    let (read, write) = listener.accept().await.unwrap().0.into_split();
+    (
+        listener,
+        MessageReader::new(read),
+        MessageWriter::new(write),
+    )
+}
+
+#[tokio::test]
+async fn the_device_app_reports_its_version_and_backlight_when_it_connects() {
+    let (backlight, receiver) = watch::channel(Backlight::default());
+    drop(backlight);
+    let (_listener, mut reader, _writer) = linked(receiver).await;
+
+    assert_eq!(
+        next_message(&mut reader).await,
+        AppMessage::Version(device_app::DEVICE_APP_VERSION)
+    );
+    assert_eq!(
+        next_message(&mut reader).await,
+        AppMessage::Backlight(Backlight::On(Brightness::MAX))
+    );
+}
+
+#[test]
+fn the_reported_version_is_the_one_of_this_build() {
+    assert_eq!(
+        device_app::DEVICE_APP_VERSION,
+        SoftwareVersion::from_parts(
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH")
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_change_of_the_backlight_reaches_the_device_daemon() {
+    let (backlight, receiver) = watch::channel(Backlight::default());
+    let (_listener, mut reader, _writer) = linked(receiver).await;
+    next_message(&mut reader).await;
+    next_message(&mut reader).await;
+
+    backlight.send_replace(Backlight::On(Brightness::new(20).unwrap()));
+    assert_eq!(
+        next_message(&mut reader).await,
+        AppMessage::Backlight(Backlight::On(Brightness::new(20).unwrap()))
+    );
+    backlight.send_replace(Backlight::Off);
+    assert_eq!(
+        next_message(&mut reader).await,
+        AppMessage::Backlight(Backlight::Off)
+    );
+}
+
+#[tokio::test]
+async fn a_device_daemon_that_comes_back_hears_the_backlight_again() {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let (_actions, pending_actions) = mpsc::channel(8);
+    let (backlight, receiver) = watch::channel(Backlight::Off);
+    tokio::spawn(daemon_link::run(address, pending_actions, receiver, |_| {
+        ControlFlow::Continue(())
+    }));
+    let (read, _write) = listener.accept().await.unwrap().0.into_split();
+    let mut first = MessageReader::<_, AppMessage>::new(read);
+    next_message(&mut first).await;
+    next_message(&mut first).await;
+    // The backlight changes while the Device daemon is away.
+    drop((first, _write));
+    backlight.send_replace(Backlight::On(Brightness::new(20).unwrap()));
+
+    let (read, _write) = tokio::time::timeout(PATIENCE, listener.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+        .into_split();
+    let mut second = MessageReader::<_, AppMessage>::new(read);
+
+    assert_eq!(
+        next_message(&mut second).await,
+        AppMessage::Version(device_app::DEVICE_APP_VERSION)
+    );
+    assert_eq!(
+        next_message(&mut second).await,
+        AppMessage::Backlight(Backlight::On(Brightness::new(20).unwrap()))
+    );
 }

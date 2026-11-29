@@ -2,6 +2,7 @@
 //! touch input into input actions.
 
 use crate::artworks::{Artworks, Shown, TakenIn};
+use crate::backlight::{ScreenBacklight, Woke};
 use crate::clock_face::ClockScreen;
 use crate::input::DeviceAction;
 use crate::play_pause::PlayPause;
@@ -9,12 +10,14 @@ use crate::progress::Progress;
 use crate::{AppWindow, Look, Motion, input};
 use protocol::local::DaemonMessage;
 use protocol::{
-    Artwork, ArtworkId, Clock, ImageError, InputAction, NowPlaying, PlaybackState, Volume,
+    Artwork, ArtworkId, Backlight, Clock, DeviceSettings, ImageError, InputAction, NowPlaying,
+    PlaybackState, Volume,
 };
 use slint::{Color, ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// How often the progress bar moves on while playing. Often enough that the
 /// bar moves smoothly (a pixel or less a step for a song of a few minutes)
@@ -126,8 +129,12 @@ struct State {
     /// minute while the Clock shows, or shows the Clock once nothing has
     /// played for [`IDLE_AFTER`].
     clock_screen_timer: Timer,
+    /// How bright the screen is: what the settings, the input, what plays and
+    /// the connection say, shown and told to the Device daemon
+    /// ([`Screen::backlight`]).
+    backlight: Rc<ScreenBacklight>,
     /// The monotonic time, by which everything on the screen moves on.
-    now_fn: Box<dyn Fn() -> Instant>,
+    now_fn: Rc<dyn Fn() -> Instant>,
     send: Box<dyn Fn(InputAction)>,
 }
 
@@ -217,6 +224,7 @@ impl Screen {
         send: impl Fn(InputAction) + 'static,
         now: impl Fn() -> Instant + 'static,
     ) -> Self {
+        let now: Rc<dyn Fn() -> Instant> = Rc::new(now);
         let started = now();
         let state = Rc::new(State {
             window: window.clone_strong(),
@@ -235,7 +243,8 @@ impl Screen {
             connected: Cell::new(false),
             clock_screen: RefCell::new(ClockScreen::new(IDLE_AFTER, started)),
             clock_screen_timer: Timer::default(),
-            now_fn: Box::new(now),
+            backlight: ScreenBacklight::new(window, Rc::clone(&now)),
+            now_fn: now,
             send: Box::new(send),
         });
         // The window holds only weak references, so dropping the `Screen`
@@ -253,7 +262,27 @@ impl Screen {
         });
         let weak = Rc::downgrade(&state);
         window.on_seek(move |fraction| seek(&weak, fraction));
+        let weak = Rc::downgrade(&state);
+        window.on_touched(move || {
+            if let Some(state) = weak.upgrade() {
+                // A touch that hits no control; one that hits a control acts
+                // through `touch_control`. While the screen is off this is
+                // the touch that only wakes it, which the window hands over
+                // instead of any control.
+                // It acts on nothing, so the result of the wake is of no
+                // interest.
+                let _ = state.backlight.wake();
+            }
+        });
         Self { state }
+    }
+
+    /// How bright the screen is meant to be, as it changes: the Device app's
+    /// choice, for the Device daemon to apply to the hardware (ADR-0006). Full
+    /// brightness until settings say otherwise. The Simulator also shows it
+    /// with a black overlay, unless the window's `draws-overlay` is off.
+    pub fn backlight(&self) -> watch::Receiver<Backlight> {
+        self.state.backlight.receiver()
     }
 
     /// Whether the timer that moves the progress bar on runs: only while
@@ -300,10 +329,12 @@ impl Screen {
             DaemonMessage::Connected(connected) => {
                 self.state.connected.set(connected);
                 self.state.window.set_connected(connected);
+                self.state.backlight.connected(connected);
                 // Whether anything plays depends on it.
                 self.state.update_idle();
             }
             DaemonMessage::Clock(clock) => self.state.report_clock(clock),
+            DaemonMessage::Settings(settings) => self.state.report_settings(settings),
         }
     }
 }
@@ -341,25 +372,39 @@ fn slint_image(image: &protocol::Image) -> Result<Image, ImageError> {
     Ok(Image::from_rgb8(pixels))
 }
 
+/// Input on the Device (touch, dial or button) meant to do something: wakes a
+/// dimmed or dark screen, and gives the state when the input goes on to act.
+/// A screen that was dark only wakes, whoever touched the Device did not see
+/// what the control was; so does `None` after the state is gone. Every input
+/// that acts goes through here.
+fn acting(state: &Weak<State>) -> Option<Rc<State>> {
+    let state = state.upgrade()?;
+    match state.backlight.wake() {
+        Woke::AlreadyOn => Some(state),
+        Woke::JustWoke => None,
+    }
+}
+
 /// The user tapped the progress bar `fraction` of the way along: seeks
 /// there, unless the Media session cannot seek.
 fn seek(state: &Weak<State>, fraction: f32) {
-    let position = state.upgrade().and_then(|state| {
-        state
-            .progress
-            .borrow()
-            .as_ref()
-            .and_then(|progress| progress.seek_position(fraction))
-    });
+    let Some(state) = acting(state) else {
+        return;
+    };
+    let position = state
+        .progress
+        .borrow()
+        .as_ref()
+        .and_then(|progress| progress.seek_position(fraction));
     if let Some(position) = position {
-        act(state, InputAction::Seek(position));
+        carry_out(&state, InputAction::Seek(position));
     }
 }
 
 /// The back button: switches between Now Playing and the Clock, once the
 /// Clock is known ([`ClockScreen::back`]).
 fn back(state: &Weak<State>) {
-    let Some(state) = state.upgrade() else {
+    let Some(state) = acting(state) else {
         return;
     };
     let now = state.now();
@@ -367,18 +412,22 @@ fn back(state: &Weak<State>) {
     state.show_screen();
 }
 
+/// The user asked for `action` on the Device.
+fn act(state: &Weak<State>, action: InputAction) {
+    if let Some(state) = acting(state) {
+        carry_out(&state, action);
+    }
+}
+
 /// Carries out `action`: play/pause and seek show their result at once, a
 /// Volume step shows the Volume indicator; every action goes to the Device
 /// daemon.
-fn act(state: &Weak<State>, action: InputAction) {
-    let Some(state) = state.upgrade() else {
-        return;
-    };
+fn carry_out(state: &Rc<State>, action: InputAction) {
     match action {
         InputAction::PlayPause => {
             state.play_pause.borrow_mut().toggle();
             state.show_play_pause();
-            let weak = Rc::downgrade(&state);
+            let weak = Rc::downgrade(state);
             // Restarts the hold when it is running already.
             state
                 .hold
@@ -403,7 +452,7 @@ fn act(state: &Weak<State>, action: InputAction) {
                 progress.seek(position, now);
             }
             state.show_progress();
-            let weak = Rc::downgrade(&state);
+            let weak = Rc::downgrade(state);
             // Restarts the hold when it is running already.
             state
                 .seek_hold
@@ -660,7 +709,13 @@ impl State {
             self.play_pause.borrow().shown() == PlaybackState::Playing && self.connected.get();
         let now = self.now();
         self.clock_screen.borrow_mut().playing(playing, now);
+        self.backlight.playing(playing);
         self.show_screen();
+    }
+
+    /// Takes in the settings that affect the Device.
+    fn report_settings(&self, settings: DeviceSettings) {
+        self.backlight.set_settings(settings);
     }
 
     fn now(&self) -> Instant {

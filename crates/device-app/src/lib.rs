@@ -4,6 +4,7 @@
 //! runs as the Simulator.
 
 mod artworks;
+mod backlight;
 mod clock_face;
 pub mod daemon_link;
 mod input;
@@ -18,3 +19,13 @@ mod ui {
 }
 
 pub use ui::{AppWindow, DeviceInput, Look, Motion, Place, Theme, TouchControl};
+
+use protocol::SoftwareVersion;
+
+/// The version of this Device app, which it reports to the Device daemon
+/// whenever it connects.
+pub const DEVICE_APP_VERSION: SoftwareVersion = SoftwareVersion::from_parts(
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    env!("CARGO_PKG_VERSION_MINOR"),
+    env!("CARGO_PKG_VERSION_PATCH"),
+);

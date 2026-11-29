@@ -9,12 +9,15 @@ mod artwork;
 mod artwork_supply;
 pub mod clock;
 mod connection;
+mod device_info;
 pub mod link;
 pub mod media;
 mod session;
+pub mod settings;
 pub mod volume;
 
 pub use connection::{Connection, ConnectionState, RETRY_DELAY};
+pub use device_info::DeviceInfo;
 pub use session::{CONNECT_TIMEOUT, ConnectError, NOTHING_PLAYING_HOLD, Session, SessionError};
 
 use protocol::SoftwareVersion;

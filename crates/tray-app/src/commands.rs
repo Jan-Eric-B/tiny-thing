@@ -1,0 +1,362 @@
+//! The commands the settings window calls. Their names are listed in
+//! `command_names.rs` (for `build.rs`), registered in [`handler`] and granted
+//! in `capabilities/settings.json`; a test keeps the three together.
+
+use crate::settings_store::SettingsStore;
+use crate::views::{self, SettingsView, StatusView};
+use serde::{Serialize, Serializer};
+use std::fmt::Display;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::pin;
+use std::sync::Arc;
+use tauri::ipc::Channel;
+use tauri::{AppHandle, State, WebviewWindow, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
+use tokio::sync::{Notify, watch};
+use tray_core::{ConnectionState, DeviceInfo};
+
+/// What the settings window shows live: the state of the connection to the
+/// Device and what the Device reported about itself, for [`watch_status`].
+#[derive(Debug)]
+pub struct StatusWatch {
+    pub state: watch::Receiver<ConnectionState>,
+    pub device: watch::Receiver<Option<DeviceInfo>>,
+}
+
+/// Why a command failed, as the settings window shows it.
+#[derive(Debug)]
+pub struct CommandError(String);
+
+impl<E: Display> From<E> for CommandError {
+    fn from(error: E) -> Self {
+        Self(error.to_string())
+    }
+}
+
+impl Serialize for CommandError {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+/// The arguments the Tray app is started with at login: `--device` when the
+/// Tray app runs with a Device address other than the default, so the
+/// autostart entry keeps it.
+pub fn autostart_args(device: SocketAddr, default_device: SocketAddr) -> Vec<String> {
+    if device == default_device {
+        Vec::new()
+    } else {
+        vec!["--device".to_owned(), device.to_string()]
+    }
+}
+
+/// The handler of the settings window's commands.
+pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        autostart,
+        set_autostart,
+        settings,
+        set_device_settings,
+        watch_status,
+    ]
+}
+
+/// Whether the Tray app starts at login. The Windows registry's Run key
+/// answers: nothing about it is stored in a file.
+#[tauri::command]
+pub async fn autostart(app: AppHandle) -> Result<bool, CommandError> {
+    Ok(app.autolaunch().is_enabled()?)
+}
+
+#[tauri::command]
+pub async fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), CommandError> {
+    let autolaunch = app.autolaunch();
+    if enabled {
+        autolaunch.enable()?;
+    } else {
+        autolaunch.disable()?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn settings(store: State<'_, SettingsStore>) -> Result<SettingsView, CommandError> {
+    Ok(views::settings_view(&store.current()))
+}
+
+/// Applies `settings` to the Device after bringing them into range, saves
+/// them, and returns what was applied. When saving fails the settings stay
+/// applied (the Device has them, and the window shows them) and the error
+/// says that they will be lost when the Tray app quits; it is logged too.
+#[tauri::command]
+pub async fn set_device_settings(
+    store: State<'_, SettingsStore>,
+    settings: SettingsView,
+) -> Result<SettingsView, CommandError> {
+    let settings = views::device_settings(settings)?;
+    if let Err(error) = store.apply(settings) {
+        tracing::error!(%error, "cannot save the settings");
+        return Err(CommandError(format!(
+            "The settings are applied but could not be saved, so they are lost when TinyThing quits: {error}"
+        )));
+    }
+    Ok(views::settings_view(&settings))
+}
+
+/// Sends the current state of the connection to the Device through
+/// `on_status` at once and every change after it, until the window is
+/// destroyed (sending to a destroyed window still succeeds, so the window
+/// is watched).
+#[tauri::command]
+pub async fn watch_status(
+    window: WebviewWindow,
+    status: State<'_, StatusWatch>,
+    on_status: Channel<StatusView>,
+) -> Result<(), CommandError> {
+    let destroyed = Arc::new(Notify::new());
+    window.on_window_event({
+        let destroyed = Arc::clone(&destroyed);
+        move |event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                destroyed.notify_one();
+            }
+        }
+    });
+    stream_status(
+        status.state.clone(),
+        status.device.clone(),
+        |status| on_status.send(status).is_ok(),
+        destroyed.notified(),
+    )
+    .await;
+    Ok(())
+}
+
+/// Calls `send` with the status for the current connection state and Device
+/// info and for each change of either, until `send` returns false, `gone` completes or the
+/// connection is gone.
+async fn stream_status(
+    mut state: watch::Receiver<ConnectionState>,
+    mut device: watch::Receiver<Option<DeviceInfo>>,
+    mut send: impl FnMut(StatusView) -> bool,
+    gone: impl Future<Output = ()>,
+) {
+    let mut gone = pin!(gone);
+    loop {
+        let current = *state.borrow_and_update();
+        let info = device.borrow_and_update().clone();
+        if !send(StatusView::from_connection(current, info.as_ref())) {
+            return;
+        }
+        tokio::select! {
+            () = &mut gone => return,
+            changed = state.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            changed = device.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::command_names::COMMANDS;
+    use crate::views::ConnectionView;
+    use std::cell::RefCell;
+    use tokio::sync::oneshot;
+
+    fn addr(text: &str) -> SocketAddr {
+        text.parse().expect("a socket address")
+    }
+
+    #[test]
+    fn the_default_device_adds_no_autostart_arguments() {
+        let default = addr("127.0.0.1:7000");
+        assert!(autostart_args(default, default).is_empty());
+    }
+
+    #[test]
+    fn another_device_is_kept_in_the_autostart_arguments() {
+        assert_eq!(
+            autostart_args(addr("192.168.7.2:7000"), addr("127.0.0.1:7000")),
+            ["--device", "192.168.7.2:7000"]
+        );
+    }
+
+    #[tokio::test]
+    async fn status_streams_the_current_state_then_every_change() {
+        let (sender, receiver) = watch::channel(ConnectionState::NoLink);
+        let (_info, info_receiver) = watch::channel(None);
+        let (_keep, gone) = oneshot::channel::<()>();
+        let seen = RefCell::new(Vec::new());
+        let streaming = stream_status(
+            receiver,
+            info_receiver,
+            |status| {
+                seen.borrow_mut().push(status.connection);
+                true
+            },
+            async {
+                gone.await.ok();
+            },
+        );
+        // A yield between the changes lets the stream see each of them.
+        let changing = async {
+            for state in [ConnectionState::Link, ConnectionState::Connected] {
+                tokio::task::yield_now().await;
+                sender.send_replace(state);
+            }
+            tokio::task::yield_now().await;
+            drop(sender);
+        };
+        tokio::join!(streaming, changing);
+        assert_eq!(
+            *seen.borrow(),
+            [
+                ConnectionView::NoLink,
+                ConnectionView::Link,
+                ConnectionView::Connected
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn status_streams_what_the_device_reports_as_it_changes() {
+        use protocol::SoftwareVersion;
+        let info = |app: Option<SoftwareVersion>| DeviceInfo {
+            daemon_version: SoftwareVersion::new(0, 3, 1),
+            status: protocol::DeviceStatus {
+                app_version: app,
+                os: None,
+                slot: None,
+            },
+        };
+        let (state_sender, state) = watch::channel(ConnectionState::Connected);
+        let (device_sender, device) = watch::channel(Some(info(None)));
+        let (_keep, gone) = oneshot::channel::<()>();
+        let seen = RefCell::new(Vec::new());
+        let streaming = stream_status(
+            state,
+            device,
+            |status| {
+                seen.borrow_mut()
+                    .push((status.connection, status.device.app_version));
+                true
+            },
+            async {
+                gone.await.ok();
+            },
+        );
+        let changing = async {
+            tokio::task::yield_now().await;
+            device_sender.send_replace(Some(info(Some(SoftwareVersion::new(0, 3, 2)))));
+            tokio::task::yield_now().await;
+            device_sender.send_replace(None);
+            state_sender.send_replace(ConnectionState::Link);
+            tokio::task::yield_now().await;
+            drop(state_sender);
+        };
+        tokio::join!(streaming, changing);
+        let seen = seen.into_inner();
+        assert_eq!(seen[0], (ConnectionView::Connected, None));
+        assert!(seen.contains(&(ConnectionView::Connected, Some("0.3.2".to_owned()))));
+        assert_eq!(seen.last().unwrap(), &(ConnectionView::Link, None));
+    }
+
+    #[tokio::test]
+    async fn status_stops_when_the_window_is_gone() {
+        // The sender stays alive: only the window being gone ends the stream.
+        let (_sender, receiver) = watch::channel(ConnectionState::Connected);
+        let (_info, info_receiver) = watch::channel(None);
+        let (window_gone, gone) = oneshot::channel::<()>();
+        let sent = RefCell::new(0);
+        let streaming = stream_status(
+            receiver,
+            info_receiver,
+            |_| {
+                *sent.borrow_mut() += 1;
+                true
+            },
+            async {
+                gone.await.ok();
+            },
+        );
+        let closing = async {
+            tokio::task::yield_now().await;
+            window_gone.send(()).expect("the stream still listens");
+        };
+        tokio::join!(streaming, closing);
+        assert_eq!(*sent.borrow(), 1);
+    }
+
+    #[tokio::test]
+    async fn status_stops_when_sending_fails() {
+        let (_sender, receiver) = watch::channel(ConnectionState::Connected);
+        let (_info, info_receiver) = watch::channel(None);
+        let mut calls = 0;
+        stream_status(
+            receiver,
+            info_receiver,
+            |_| {
+                calls += 1;
+                false
+            },
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(calls, 1);
+    }
+
+    /// The names in `command_names.rs` (which `build.rs` uses), in `handler`
+    /// and in the capability are the same.
+    #[test]
+    fn the_command_lists_do_not_drift() {
+        let source = include_str!("commands.rs");
+        let marker = "generate_handler![";
+        let start = source.find(marker).expect("the handler") + marker.len();
+        let end = start + source[start..].find(']').expect("the end of the handler");
+        let mut registered: Vec<&str> = source[start..end]
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect();
+        registered.sort_unstable();
+        let mut listed = COMMANDS.to_vec();
+        listed.sort_unstable();
+        assert_eq!(registered, listed, "handler and command_names.rs differ");
+
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/settings.json"))
+                .expect("the capability is JSON");
+        assert_eq!(
+            capability["windows"],
+            serde_json::json!([crate::settings_window::LABEL])
+        );
+        let mut granted: Vec<&str> = capability["permissions"]
+            .as_array()
+            .expect("the capability's permissions")
+            .iter()
+            .map(|permission| permission.as_str().expect("a permission name"))
+            .collect();
+        granted.sort_unstable();
+        let mut expected: Vec<String> = COMMANDS
+            .iter()
+            .map(|name| format!("allow-{}", name.replace('_', "-")))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(
+            granted, expected,
+            "the capability and command_names.rs differ"
+        );
+    }
+}

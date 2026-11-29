@@ -123,6 +123,13 @@ async fn the_device_daemon_sends_heartbeats() {
     let (tray_address, _app_address) = (daemon.tray_address, daemon.app_address);
     let (mut reader, _writer) = connect_tray_app(tray_address).await;
 
+    // The Device status comes first, at once.
+    let first = tokio::time::timeout(PATIENCE, reader.recv())
+        .await
+        .expect("no Device status")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, DeviceMessage::Status(_)), "{first:?}");
     for _ in 0..2 {
         let message = tokio::time::timeout(PATIENCE, reader.recv())
             .await

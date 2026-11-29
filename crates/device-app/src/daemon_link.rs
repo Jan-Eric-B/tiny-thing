@@ -1,13 +1,14 @@
 //! The Device app's end of the local socket to the Device daemon.
 
+use crate::DEVICE_APP_VERSION;
 use protocol::local::{AppMessage, DaemonMessage};
-use protocol::{FrameError, InputAction, MessageReader, MessageWriter};
+use protocol::{Backlight, FrameError, InputAction, MessageReader, MessageWriter};
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// How long to wait before connecting again when the Device daemon is not
 /// (or no longer) there, for example while it starts.
@@ -16,6 +17,11 @@ pub const RETRY_DELAY: Duration = Duration::from_millis(500);
 /// Receives messages from the Device daemon at `address` and hands each to
 /// `on_message`, and sends it every input action from `actions`, connecting
 /// again whenever the local socket closes.
+///
+/// On every connection the Device app first tells the Device daemon its
+/// version ([`DEVICE_APP_VERSION`]) and the `backlight` it has chosen, then
+/// every change of it, so a Device daemon that restarts learns the backlight
+/// again. A `backlight` channel that closes just stops changing.
 ///
 /// Input actions that pile up while there is no connection are dropped on
 /// connecting: a press is meant for now, not for whenever the Device daemon
@@ -31,6 +37,7 @@ pub const RETRY_DELAY: Duration = Duration::from_millis(500);
 pub async fn run(
     address: SocketAddr,
     mut actions: mpsc::Receiver<InputAction>,
+    mut backlight: watch::Receiver<Backlight>,
     mut on_message: impl FnMut(DaemonMessage) -> ControlFlow<()>,
 ) {
     loop {
@@ -38,7 +45,7 @@ pub async fn run(
             Ok(stream) => {
                 tracing::info!(%address, "connected to the Device daemon");
                 drop_stale(&mut actions);
-                match handle(stream, &mut actions, &mut on_message).await {
+                match handle(stream, &mut actions, &mut backlight, &mut on_message).await {
                     Ok(ControlFlow::Break(())) => return,
                     Ok(ControlFlow::Continue(())) => {
                         tracing::info!("the Device daemon closed the local socket");
@@ -73,26 +80,46 @@ fn drop_stale(actions: &mut mpsc::Receiver<InputAction>) {
 async fn handle(
     stream: TcpStream,
     actions: &mut mpsc::Receiver<InputAction>,
+    backlight: &mut watch::Receiver<Backlight>,
     on_message: &mut impl FnMut(DaemonMessage) -> ControlFlow<()>,
 ) -> Result<ControlFlow<()>, FrameError> {
     let (read, write) = stream.into_split();
     let mut reader = MessageReader::new(read);
     let mut writer = MessageWriter::new(write);
     tokio::select! {
-        result = send_to_daemon(&mut writer, actions) => result,
+        result = send_to_daemon(&mut writer, actions, backlight) => result,
         result = receive_from_daemon(&mut reader, on_message) => result,
     }
 }
 
-/// Sends every input action, in order, until `actions` closes (`Break`).
+/// Sends the version and the current backlight, then every input action, in
+/// order, and every change of the backlight, until `actions` closes
+/// (`Break`).
 async fn send_to_daemon(
     writer: &mut MessageWriter<OwnedWriteHalf, AppMessage>,
     actions: &mut mpsc::Receiver<InputAction>,
+    backlight: &mut watch::Receiver<Backlight>,
 ) -> Result<ControlFlow<()>, FrameError> {
-    while let Some(action) = actions.recv().await {
-        writer.send(&AppMessage::Input(action)).await?;
+    writer
+        .send(&AppMessage::Version(DEVICE_APP_VERSION))
+        .await?;
+    // Marked changed, so the current backlight goes out first.
+    backlight.mark_changed();
+    loop {
+        tokio::select! {
+            action = actions.recv() => {
+                let Some(action) = action else {
+                    return Ok(ControlFlow::Break(()));
+                };
+                writer.send(&AppMessage::Input(action)).await?;
+            }
+            // A closed channel keeps its last value: nothing more to send.
+            Ok(()) = backlight.changed() => {
+                let current = *backlight.borrow_and_update();
+                writer.send(&AppMessage::Backlight(current)).await?;
+            }
+        }
     }
-    Ok(ControlFlow::Break(()))
 }
 
 /// Hands every message to `on_message` until the local socket closes

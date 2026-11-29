@@ -7,7 +7,16 @@
 //! it connects again whenever the Device daemon comes back, and the link
 //! counts as always present, as for the Simulator. The Clock is the
 //! computer's real time at the UTC offset `--utc-offset` (minutes, UTC by
-//! default), in 24 hours unless `--twelve-hour`, with English dates:
+//! default), in 24 hours unless `--twelve-hour`, with English dates. The
+//! settings that affect the Device are `--brightness` (10 to 100 % in steps of
+//! 5), `--dim-after` (minutes; turns dimming when idle on, down to
+//! `--dim-brightness`) and `--screen-off-after` (minutes; turns screen off when
+//! not Connected on); try them in the Simulator, whose overlay shows the
+//! backlight:
+//!
+//! ```text
+//! cargo run -p tray-core --example fake-now-playing -- --paused --brightness 60 --dim-after 1 --dim-brightness 20
+//! ```
 //!
 //! ```text
 //! cargo run -p device-daemon
@@ -39,6 +48,9 @@ use tray_core::clock::{CivilDate, ComputerClock, FakeClock, HourCycle, LocalTime
 use tray_core::link::{FakeLinkWatcher, Link};
 use tray_core::media::{
     Artwork, FakeMediaSource, NowPlaying, PlaybackState, Progress, UnreadableArtwork,
+};
+use tray_core::settings::{
+    Brightness, DeviceSettings, DimDelay, DimWhenIdle, ScreenOff, ScreenOffDelay,
 };
 use tray_core::volume::{FakeVolumeControl, Percent, Volume};
 
@@ -108,6 +120,43 @@ struct Args {
     /// Show the time in 12 hours with AM and PM.
     #[arg(long)]
     twelve_hour: bool,
+
+    /// The Device's brightness in percent: 10 to 100 in steps of 5.
+    #[arg(long, default_value = "100", value_parser = brightness)]
+    brightness: Brightness,
+
+    /// Turn dimming when idle on: dim after this many minutes (1 to 60) in
+    /// which nothing plays and there is no input on the Device.
+    #[arg(long, value_parser = dim_delay)]
+    dim_after: Option<DimDelay>,
+
+    /// The brightness to dim to, in percent: 10 to 100 in steps of 5, never
+    /// above `--brightness`.
+    #[arg(long, default_value = "20", value_parser = brightness)]
+    dim_brightness: Brightness,
+
+    /// Turn screen off when not Connected on: off after this many minutes
+    /// (5 to 240) not Connected.
+    #[arg(long, value_parser = screen_off_delay)]
+    screen_off_after: Option<ScreenOffDelay>,
+}
+
+/// Reads a brightness in percent.
+fn brightness(argument: &str) -> Result<Brightness, String> {
+    let percent: u8 = argument.parse().map_err(|error| format!("{error}"))?;
+    Brightness::new(percent).map_err(|error| error.to_string())
+}
+
+/// Reads a dim delay in minutes.
+fn dim_delay(argument: &str) -> Result<DimDelay, String> {
+    let minutes: u16 = argument.parse().map_err(|error| format!("{error}"))?;
+    DimDelay::new(minutes).map_err(|error| error.to_string())
+}
+
+/// Reads a screen-off delay in minutes.
+fn screen_off_delay(argument: &str) -> Result<ScreenOffDelay, String> {
+    let minutes: u16 = argument.parse().map_err(|error| format!("{error}"))?;
+    ScreenOffDelay::new(minutes).map_err(|error| error.to_string())
 }
 
 /// Reads a UTC offset in minutes.
@@ -256,8 +305,22 @@ async fn main() -> ExitCode {
     }
     let clock = EnglishClock(clock);
 
+    let defaults = DeviceSettings::default();
+    let settings = DeviceSettings {
+        brightness: args.brightness,
+        dim_when_idle: DimWhenIdle {
+            enabled: args.dim_after.is_some(),
+            after: args.dim_after.unwrap_or(defaults.dim_when_idle.after),
+            brightness: args.dim_brightness,
+        },
+        screen_off: ScreenOff {
+            enabled: args.screen_off_after.is_some(),
+            after: args.screen_off_after.unwrap_or(defaults.screen_off.after),
+        },
+    };
+
     // Logs each state it enters.
-    let connection = Connection::new(args.device);
+    let connection = Connection::new(args.device, settings);
     let link = FakeLinkWatcher::new(Link::Present);
 
     tokio::select! {

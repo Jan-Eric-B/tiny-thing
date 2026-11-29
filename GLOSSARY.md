@@ -15,7 +15,7 @@ The TinyThing program on the computer. It lives in the notification area and has
 _Avoid_: Server, host app, desktop app, DeskThing
 
 **Device daemon**:
-The always-running TinyThing background program on the Device. It owns the connection to the Tray app, Device updates, Confirm and screen brightness, and keeps the Device reachable when the Device app fails.
+The always-running TinyThing background program on the Device. It owns the connection to the Tray app, Device updates, Confirm and the hardware Backlight (it applies what the Device app decides and turns the screen on again when the Device app's link ends, ADR-0006), and keeps the Device reachable when the Device app fails.
 _Avoid_: Agent, service, server
 
 **Device app**:
@@ -80,6 +80,32 @@ _Avoid_: Logs (for the archive), bug report
 **Clock**:
 The Device screen that shows the computer's time and date, large. It shows when nothing has played for two minutes or when the back button chooses it, and only once the Device has been Connected since it started.
 _Avoid_: Idle screen, screensaver, standby
+
+### Screen and settings
+
+**Settings window**:
+The one window of the Tray app, opened from the tray icon's menu and destroyed when closed. It shows the connection state and what the Device reports about itself, and holds the autostart switch and the Device's settings.
+_Avoid_: Preferences, options, config
+
+**Brightness**:
+The setting for how bright the Device's screen is when it is on: 10 to 100 % in steps of 5, 100 % by default. The Backlight is the value in force right now; Brightness is what the user chose.
+_Avoid_: Screen brightness, luminosity
+
+**Device info**:
+What the Device reports about itself in the Settings window: the Device daemon's and Device app's versions and the active Slot. Shown as "Not reported" until the Device can say.
+_Avoid_: Device status page, about
+
+**Backlight**:
+How bright the Device's screen is right now: on at some brightness, or fully off. The Device app decides it from the settings and what happens on the Device; the Device daemon applies it to the hardware.
+_Avoid_: Screen brightness (for the decided value), display power
+
+**Dim when idle**:
+The setting that lowers the Backlight after nothing has played and nothing has been touched on the Device for a delay. Input, a song playing or a new Connected restores it. Off by default.
+_Avoid_: Night dimming, sleep, screensaver
+
+**Screen off**:
+The setting that turns the Backlight fully off once the Device has not been Connected for a delay (No link counts as not Connected). Input or a new Connected turns it on again; the first input while it is off only wakes the screen. Off by default.
+_Avoid_: Sleep, standby, display off
 
 ### Media
 

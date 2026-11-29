@@ -5,9 +5,10 @@
 
 use protocol::local::{AppMessage, DaemonMessage};
 use protocol::{
-    Artwork, ArtworkId, Clock, DateText, DeviceMessage, Handshake, HourCycle, Image, InputAction,
-    MessageReader, MessageWriter, NowPlaying, PROTOCOL_VERSION, Percent, PlaybackRate,
-    PlaybackState, Progress, ProtocolVersion, Rgb, RgbPixels, SoftwareVersion, TrayMessage,
+    Artwork, ArtworkId, Backlight, Brightness, Clock, DateText, DeviceMessage, DeviceSettings,
+    DeviceStatus, DimDelay, DimWhenIdle, Handshake, HourCycle, Image, InputAction, MessageReader,
+    MessageWriter, NowPlaying, PROTOCOL_VERSION, Percent, PlaybackRate, PlaybackState, Progress,
+    ProtocolVersion, Rgb, RgbPixels, ScreenOff, ScreenOffDelay, Slot, SoftwareVersion, TrayMessage,
     UtcOffset, Volume,
 };
 use serde::Serialize;
@@ -36,6 +37,22 @@ fn clock() -> Clock {
         ],
     )
     .unwrap()
+}
+
+/// Settings with both rules on and every value away from its default.
+fn settings() -> DeviceSettings {
+    DeviceSettings {
+        brightness: Brightness::new(60).unwrap(),
+        dim_when_idle: DimWhenIdle {
+            enabled: true,
+            after: DimDelay::new(15).unwrap(),
+            brightness: Brightness::new(25).unwrap(),
+        },
+        screen_off: ScreenOff {
+            enabled: true,
+            after: ScreenOffDelay::new(90).unwrap(),
+        },
+    }
 }
 
 fn percent(value: u8) -> Percent {
@@ -120,6 +137,7 @@ fn tray_message_samples() -> Vec<TrayMessage> {
             | TrayMessage::Artwork(_)
             | TrayMessage::ArtworkUnavailable(_)
             | TrayMessage::Clock(_)
+            | TrayMessage::Settings(_)
             | TrayMessage::Heartbeat => {}
         }
     }
@@ -178,6 +196,8 @@ fn tray_message_samples() -> Vec<TrayMessage> {
             )
             .unwrap(),
         ),
+        TrayMessage::Settings(settings()),
+        TrayMessage::Settings(DeviceSettings::default()),
         TrayMessage::Heartbeat,
     ];
     samples.iter().for_each(covered);
@@ -189,6 +209,7 @@ fn device_message_samples() -> Vec<DeviceMessage> {
         match message {
             DeviceMessage::Input(_)
             | DeviceMessage::MissingArtwork(_)
+            | DeviceMessage::Status(_)
             | DeviceMessage::Heartbeat => {}
         }
     }
@@ -197,6 +218,12 @@ fn device_message_samples() -> Vec<DeviceMessage> {
         .map(DeviceMessage::Input)
         .collect();
     samples.push(DeviceMessage::MissingArtwork(ArtworkId(42)));
+    samples.push(DeviceMessage::Status(DeviceStatus::default()));
+    samples.push(DeviceMessage::Status(DeviceStatus {
+        app_version: Some(SoftwareVersion::new(0, 3, 1)),
+        os: Some(SoftwareVersion::new(1, 2, 3)),
+        slot: Some(Slot::B),
+    }));
     samples.push(DeviceMessage::Heartbeat);
     samples.iter().for_each(covered);
     samples
@@ -210,7 +237,8 @@ fn daemon_message_samples() -> Vec<DaemonMessage> {
             | DaemonMessage::Artwork(_)
             | DaemonMessage::ArtworkUnavailable(_)
             | DaemonMessage::Connected(_)
-            | DaemonMessage::Clock(_) => {}
+            | DaemonMessage::Clock(_)
+            | DaemonMessage::Settings(_) => {}
         }
     }
     let samples = vec![
@@ -230,6 +258,7 @@ fn daemon_message_samples() -> Vec<DaemonMessage> {
         DaemonMessage::Connected(true),
         DaemonMessage::Connected(false),
         DaemonMessage::Clock(clock()),
+        DaemonMessage::Settings(settings()),
     ];
     samples.iter().for_each(covered);
     samples
@@ -238,13 +267,18 @@ fn daemon_message_samples() -> Vec<DaemonMessage> {
 fn app_message_samples() -> Vec<AppMessage> {
     fn covered(message: &AppMessage) {
         match message {
-            AppMessage::Input(_) => {}
+            AppMessage::Input(_) | AppMessage::Version(_) | AppMessage::Backlight(_) => {}
         }
     }
-    let samples: Vec<AppMessage> = all_input_actions()
+    let mut samples: Vec<AppMessage> = all_input_actions()
         .into_iter()
         .map(AppMessage::Input)
         .collect();
+    samples.push(AppMessage::Version(SoftwareVersion::new(0, 3, 1)));
+    samples.push(AppMessage::Backlight(Backlight::On(
+        Brightness::new(20).unwrap(),
+    )));
+    samples.push(AppMessage::Backlight(Backlight::Off));
     samples.iter().for_each(covered);
     samples
 }

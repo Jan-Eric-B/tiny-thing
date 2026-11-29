@@ -443,6 +443,14 @@ export component AppWindow inherits Window {
     in property <string> clock-time;
     in property <string> clock-marker;
     in property <string> clock-date;
+    // Whether the screen draws the brightness as a black overlay: the
+    // Simulator does, standing in for the hardware; on the Device the Device
+    // daemon sets the real backlight, so main turns it off.
+    in property <bool> draws-overlay: true;
+    // How bright the screen is, in percent, and whether it is off. While it is
+    // off, a touch only wakes it, with or without the overlay.
+    in property <int> backlight-percent: 100;
+    in property <bool> screen-off;
 
     // A song change: the look shown so far, set as `previous`, stays beneath
     // while the current one fades in over it. Each time `fades` goes up, one
@@ -507,6 +515,9 @@ export component AppWindow inherits Window {
     callback touch-control(TouchControl);
     // The progress bar was tapped at this fraction of the way along.
     callback seek(float);
+    // The screen was touched anywhere that is not a control, or, while the
+    // screen is off, anywhere at all.
+    callback touched();
 
     title: "TinyThing Simulator";
     width: 800px;
@@ -629,6 +640,12 @@ export component AppWindow inherits Window {
             // from you.
             property <length> scroll-pending: 0px;
             property <length> scroll-notch: 60px;
+
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    root.touched();
+                }
+            }
 
             scroll-event(event) => {
                 if (event.delta-y == 0) {
@@ -773,6 +790,30 @@ export component AppWindow inherits Window {
         if !root.connected: NotConnectedHint {
             x: (parent.width - self.width) / 2;
             y: parent.height - self.height - 16px;
+        }
+    }
+
+    // The backlight, as the Simulator shows it: black over everything, as
+    // opaque as the screen is dark, fully black while it is off.
+    if root.draws-overlay: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #000000;
+        opacity: root.screen-off ? 1 : (100 - root.backlight-percent) / 100;
+        accessible-role: text;
+        accessible-label: "Brightness";
+        accessible-value: root.screen-off ? "off" : "\{root.backlight-percent}";
+    }
+
+    // While the screen is off, a touch only wakes it: this takes it before
+    // any control beneath can.
+    if root.screen-off: TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.touched();
+            }
         }
     }
 }

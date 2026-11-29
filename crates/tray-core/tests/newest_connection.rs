@@ -59,11 +59,13 @@ async fn a_silent_old_tray_app_connection_does_not_block_a_new_session() {
 
     device_app.wait_for(&teardrop_shown()).await;
     // The new session replaced the old connection, so the daemon closed it.
-    let old_end = tokio::time::timeout(PATIENCE, old_reader.recv()).await;
-    assert!(
-        matches!(old_end, Ok(Ok(None) | Err(_))),
-        "old connection still open"
-    );
+    // Messages the Device daemon sent before that (the Device status, say)
+    // do not count.
+    let old_end = tokio::time::timeout(PATIENCE, async {
+        while let Ok(Some(_)) = old_reader.recv().await {}
+    })
+    .await;
+    assert!(old_end.is_ok(), "old connection still open");
 }
 
 #[tokio::test]

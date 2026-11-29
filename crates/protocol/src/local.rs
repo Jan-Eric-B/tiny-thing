@@ -2,8 +2,18 @@
 //!
 //! They use the same framing as the connection to the Tray app, but no
 //! Handshake: both programs run on the same Device.
+//!
+//! Known gap: because there is no Handshake, the two programs never learn each
+//! other's protocol version. A Device app that is older than its Device daemon
+//! (an independent rollback of one of them, say) fails to read a new
+//! [`DaemonMessage`] variant, and the local socket drops and reconnects until
+//! it is the same version again. The same gap let v8's Clock do the same. No
+//! fix for now.
 
-use crate::{Artwork, ArtworkId, Clock, InputAction, NowPlaying, Volume};
+use crate::{
+    Artwork, ArtworkId, Backlight, Clock, DeviceSettings, InputAction, NowPlaying, SoftwareVersion,
+    Volume,
+};
 use serde::{Deserialize, Serialize};
 
 /// A message from the Device daemon to the Device app.
@@ -30,6 +40,12 @@ pub enum DaemonMessage {
     /// Device app gets it whenever the Device has been Connected since boot,
     /// and never before.
     Clock(Clock),
+    /// The settings that affect the Device, as the Tray app last sent them.
+    /// Kept by the Device daemon once a Tray app has sent them, also after
+    /// that connection ends, so a Device app gets them whenever the Device
+    /// has been Connected since boot, and never before (it starts from the
+    /// defaults).
+    Settings(DeviceSettings),
 }
 
 /// A message from the Device app to the Device daemon.
@@ -38,4 +54,12 @@ pub enum AppMessage {
     /// The user asked for this on the Device; the Device daemon passes it on
     /// to the Tray app.
     Input(InputAction),
+    /// The version of this Device app, sent first on every connection. The
+    /// Device daemon passes it on to the Tray app as part of the Device
+    /// status.
+    Version(SoftwareVersion),
+    /// How bright the screen is meant to be now: sent on every connection and
+    /// whenever the Device app's choice changes. The Device daemon applies it
+    /// to the hardware.
+    Backlight(Backlight),
 }

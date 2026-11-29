@@ -10,6 +10,7 @@
 mod support;
 
 use protocol::local::DaemonMessage;
+use protocol::{Brightness, DeviceSettings};
 use protocol::{
     DeviceMessage, Handshake, MessageReader, MessageWriter, ProtocolVersion, SoftwareVersion,
     TrayMessage,
@@ -125,7 +126,7 @@ async fn connected_drops_to_link_after_3_s_of_silence() {
     let still = keep_clock_still();
     let device = silent_device().await;
     let mut state = run(
-        Connection::new(device),
+        Connection::new(device, DeviceSettings::default()),
         &FakeLinkWatcher::new(Link::Present),
     );
     reaches(&mut state, ConnectionState::Connected).await;
@@ -143,7 +144,7 @@ async fn the_tray_core_reconnects_when_the_device_daemon_returns() {
     let daemon = start_device_daemon().await;
     let device = daemon.tray_address;
     let mut state = run(
-        Connection::new(device),
+        Connection::new(device, DeviceSettings::default()),
         &FakeLinkWatcher::new(Link::Present),
     );
     reaches(&mut state, ConnectionState::Connected).await;
@@ -163,7 +164,7 @@ async fn the_tray_core_reconnects_when_the_device_daemon_returns() {
 async fn the_tray_core_may_start_before_the_device_daemon() {
     let device = free_address().await;
     let mut state = run(
-        Connection::new(device),
+        Connection::new(device, DeviceSettings::default()),
         &FakeLinkWatcher::new(Link::Present),
     );
     reaches(&mut state, ConnectionState::Link).await;
@@ -182,7 +183,7 @@ async fn the_device_daemon_may_start_before_the_tray_core() {
     let mut device_app = RecordingDeviceApp::connect(daemon.app_address).await;
 
     let mut state = run(
-        Connection::new(daemon.tray_address),
+        Connection::new(daemon.tray_address, DeviceSettings::default()),
         &FakeLinkWatcher::new(Link::Present),
     );
 
@@ -194,7 +195,7 @@ async fn the_device_daemon_may_start_before_the_tray_core() {
 async fn no_link_stops_retrying_until_the_link_appears_again() {
     let device = free_address().await;
     let link = FakeLinkWatcher::new(Link::Present);
-    let mut state = run(Connection::new(device), &link);
+    let mut state = run(Connection::new(device, DeviceSettings::default()), &link);
     reaches(&mut state, ConnectionState::Link).await;
 
     link.set(Link::Absent);
@@ -218,7 +219,7 @@ async fn the_tray_core_starts_in_no_link_without_trying() {
         .unwrap();
 
     let mut state = run(
-        Connection::new(listener.local_addr().unwrap()),
+        Connection::new(listener.local_addr().unwrap(), DeviceSettings::default()),
         &FakeLinkWatcher::new(Link::Absent),
     );
 
@@ -230,7 +231,10 @@ async fn the_tray_core_starts_in_no_link_without_trying() {
 async fn the_link_going_while_connected_ends_the_session_at_once() {
     let daemon = start_device_daemon().await;
     let link = FakeLinkWatcher::new(Link::Present);
-    let mut state = run(Connection::new(daemon.tray_address), &link);
+    let mut state = run(
+        Connection::new(daemon.tray_address, DeviceSettings::default()),
+        &link,
+    );
     reaches(&mut state, ConnectionState::Connected).await;
 
     link.set(Link::Absent);
@@ -253,7 +257,7 @@ async fn a_failed_handshake_is_tried_again() {
         .await
         .unwrap();
     let _state = run(
-        Connection::new(listener.local_addr().unwrap()),
+        Connection::new(listener.local_addr().unwrap(), DeviceSettings::default()),
         &FakeLinkWatcher::new(Link::Present),
     );
 
@@ -282,7 +286,7 @@ async fn heartbeats_keep_a_quiet_session_connected() {
     let daemon = start_device_daemon().await;
     let mut device_app = RecordingDeviceApp::connect(daemon.app_address).await;
     let mut state = run(
-        Connection::new(daemon.tray_address),
+        Connection::new(daemon.tray_address, DeviceSettings::default()),
         &FakeLinkWatcher::new(Link::Present),
     );
     reaches(&mut state, ConnectionState::Connected).await;
@@ -329,7 +333,7 @@ async fn a_session_that_ends_at_once_is_not_started_again_at_once() {
         }
     });
     let _state = run(
-        Connection::new(device),
+        Connection::new(device, DeviceSettings::default()),
         &FakeLinkWatcher::new(Link::Present),
     );
     advance_and_settle(Duration::ZERO).await;
@@ -347,4 +351,30 @@ async fn a_session_that_ends_at_once_is_not_started_again_at_once() {
     // And it does keep trying.
     assert!(*accepts.borrow() >= 2, "never tried again");
     drop(still);
+}
+
+#[tokio::test]
+async fn a_setting_changed_while_disconnected_reaches_the_device_after_the_reconnect() {
+    let daemon = start_device_daemon().await;
+    let mut device_app = RecordingDeviceApp::connect(daemon.app_address).await;
+    let connection = Connection::new(daemon.tray_address, DeviceSettings::default());
+    let settings = connection.device_settings();
+    let link = FakeLinkWatcher::new(Link::Present);
+    let mut state = run(connection, &link);
+    reaches(&mut state, ConnectionState::Connected).await;
+    device_app
+        .wait_for(&DaemonMessage::Settings(DeviceSettings::default()))
+        .await;
+
+    link.set(Link::Absent);
+    reaches(&mut state, ConnectionState::NoLink).await;
+    let changed = DeviceSettings {
+        brightness: Brightness::new(40).unwrap(),
+        ..DeviceSettings::default()
+    };
+    settings.send_replace(changed);
+    link.set(Link::Present);
+
+    reaches(&mut state, ConnectionState::Connected).await;
+    device_app.wait_for(&DaemonMessage::Settings(changed)).await;
 }

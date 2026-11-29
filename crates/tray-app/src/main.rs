@@ -5,6 +5,10 @@
 // A release build starts without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(all(windows, test))]
+mod command_names;
+#[cfg(windows)]
+mod commands;
 #[cfg(windows)]
 mod connection_icon;
 #[cfg(windows)]
@@ -12,7 +16,13 @@ mod forwarding;
 #[cfg(windows)]
 mod retry;
 #[cfg(windows)]
+mod settings_store;
+#[cfg(windows)]
+mod settings_window;
+#[cfg(windows)]
 mod shell;
+#[cfg(windows)]
+mod views;
 #[cfg(windows)]
 mod windows_clock;
 #[cfg(windows)]
@@ -31,8 +41,14 @@ struct Args {
     /// Address of the Device daemon: localhost for the Simulator, whose link
     /// is always present; otherwise the Device's address on its USB network,
     /// which is tried only while the computer has an address in its subnet.
-    #[arg(long, default_value_t = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, protocol::DEVICE_PORT)))]
+    #[arg(long, default_value_t = default_device())]
     device: std::net::SocketAddr,
+}
+
+/// The address of the Device daemon when `--device` is not given.
+#[cfg(windows)]
+fn default_device() -> std::net::SocketAddr {
+    std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, protocol::DEVICE_PORT))
 }
 
 #[cfg(windows)]
@@ -48,7 +64,7 @@ fn main() -> ExitCode {
     let args = Args::parse();
     tracing::info!(version = %tray_core::TRAY_APP_VERSION, device = %args.device, "Tray app starting");
 
-    match shell::run(args.device) {
+    match shell::run(args.device, default_device()) {
         Ok(code) => {
             tracing::info!(code, "Tray app quit");
             u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)

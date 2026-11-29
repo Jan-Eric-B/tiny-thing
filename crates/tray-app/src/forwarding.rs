@@ -92,7 +92,10 @@ mod tests {
     #[tokio::test]
     async fn forwarding_stops_when_now_playing_stops_even_without_a_link() {
         // Never tried: there is no link.
-        let connection = Connection::new(SocketAddr::from(([127, 0, 0, 1], 9)));
+        let connection = Connection::new(
+            SocketAddr::from(([127, 0, 0, 1], 9)),
+            tray_core::settings::DeviceSettings::default(),
+        );
         let link = FakeLinkWatcher::new(Link::Absent);
         let media = FakeMediaSource::new();
         let volume = FakeVolumeControl::default();

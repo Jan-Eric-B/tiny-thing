@@ -9,7 +9,8 @@ publish.workspace = true
 
 [dependencies]
 device-daemon.workspace = true
-tokio = { workspace = true, features = ["net", "rt", "test-util", "time"] }
+protocol.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "test-util", "time"] }
 
 [lints]
 workspace = true

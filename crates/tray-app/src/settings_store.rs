@@ -1,0 +1,168 @@
+//! The Device settings of the running Tray app: the one place that changes
+//! them. A change reaches the Device (through the [`Connection`]'s settings
+//! channel) and is saved to the settings file. Free of Tauri, so it is
+//! tested with a folder in the temporary directory.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Mutex, PoisonError};
+use tokio::sync::watch;
+use tray_core::Connection;
+use tray_core::settings::{DeviceSettings, SettingsFile};
+
+#[derive(Debug)]
+pub struct SettingsStore {
+    file: SettingsFile,
+    live: watch::Sender<DeviceSettings>,
+    /// Held from the change to the end of the save, so changes and saves
+    /// happen in one order and the file never holds an older change than the
+    /// Device has ([`SettingsFile::save`] needs saves not to overlap).
+    applying: Mutex<()>,
+}
+
+impl SettingsStore {
+    /// The store for `file`, and the [`Connection`] to `device` that sends
+    /// the settings the file holds (the defaults for a missing or unreadable
+    /// file) to the Device.
+    pub fn open(file: SettingsFile, device: SocketAddr) -> (Self, Connection) {
+        let connection = Connection::new(device, file.load());
+        let live = connection.device_settings();
+        (
+            Self {
+                file,
+                live,
+                applying: Mutex::new(()),
+            },
+            connection,
+        )
+    }
+
+    /// The settings in force.
+    pub fn current(&self) -> DeviceSettings {
+        *self.live.borrow()
+    }
+
+    /// Applies `settings` to the Device, then saves them. A failure to save
+    /// does not undo the change: the Device keeps the new settings until the
+    /// Tray app quits, and the error says they will not survive that.
+    pub fn apply(&self, settings: DeviceSettings) -> io::Result<()> {
+        // Nothing under the lock can leave it inconsistent, so a poisoned
+        // one is as good as any.
+        let _applying = self.applying.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live.send_replace(settings);
+        self.file.save(&settings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::path::PathBuf;
+    use tray_core::settings::{Brightness, ScreenOff, ScreenOffDelay};
+
+    /// A folder of its own under the temporary folder, removed when dropped.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("tiny-thing-store-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn file(&self) -> SettingsFile {
+            SettingsFile::new(self.0.join("config").join("settings.json"))
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn device() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 9))
+    }
+
+    fn changed() -> DeviceSettings {
+        let defaults = DeviceSettings::default();
+        DeviceSettings {
+            brightness: Brightness::new(40).unwrap(),
+            screen_off: ScreenOff {
+                enabled: true,
+                after: ScreenOffDelay::new(60).unwrap(),
+            },
+            ..defaults
+        }
+    }
+
+    #[test]
+    fn a_new_tray_app_starts_with_the_defaults() {
+        let folder = Folder::new("defaults");
+        let (store, _connection) = SettingsStore::open(folder.file(), device());
+        assert_eq!(store.current(), DeviceSettings::default());
+    }
+
+    #[test]
+    fn a_change_reaches_the_connection_that_sends_it_to_the_device() {
+        let folder = Folder::new("live");
+        let (store, connection) = SettingsStore::open(folder.file(), device());
+        store.apply(changed()).unwrap();
+        assert_eq!(store.current(), changed());
+        assert_eq!(*connection.device_settings().borrow(), changed());
+    }
+
+    #[test]
+    fn settings_survive_a_restart_of_the_tray_app() {
+        let folder = Folder::new("restart");
+        let (store, connection) = SettingsStore::open(folder.file(), device());
+        store.apply(changed()).unwrap();
+        drop((store, connection));
+
+        let (restarted, connection) = SettingsStore::open(folder.file(), device());
+        assert_eq!(restarted.current(), changed());
+        assert_eq!(*connection.device_settings().borrow(), changed());
+    }
+
+    #[test]
+    fn changes_from_several_threads_leave_the_file_as_the_last_one_applied() {
+        let folder = Folder::new("threads");
+        let (store, connection) = SettingsStore::open(folder.file(), device());
+        std::thread::scope(|scope| {
+            for percent in [20, 40, 60, 80, 100] {
+                let store = &store;
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        let settings = DeviceSettings {
+                            brightness: Brightness::new(percent).unwrap(),
+                            ..DeviceSettings::default()
+                        };
+                        store.apply(settings).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(folder.file().load(), store.current());
+        assert_eq!(*connection.device_settings().borrow(), store.current());
+    }
+
+    #[test]
+    fn a_failed_save_still_applies_the_change_and_reports_the_error() {
+        let folder = Folder::new("unsaveable");
+        // A file where the folder for the settings should be: saving cannot
+        // make the folder.
+        let blocked = folder.0.join("blocked");
+        std::fs::write(&blocked, b"not a folder").unwrap();
+        let file = SettingsFile::new(blocked.join("settings.json"));
+        let (store, connection) = SettingsStore::open(file, device());
+
+        assert!(store.apply(changed()).is_err());
+        assert_eq!(store.current(), changed());
+        assert_eq!(*connection.device_settings().borrow(), changed());
+    }
+}

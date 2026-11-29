@@ -9,9 +9,12 @@
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
 
-use device_daemon::{DaemonConfig, DeviceDaemon};
+use device_daemon::{BacklightOutput, DaemonConfig, DeviceDaemon};
+use protocol::Backlight;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// How long a test waits for something that should happen at once.
@@ -65,11 +68,29 @@ pub async fn start_device_daemon() -> RunningDaemon {
 /// A Device daemon that listens for the Tray app at `tray_address`, as one
 /// that starts (again) where the Tray app looks for it.
 pub async fn start_device_daemon_at(tray_address: SocketAddr) -> RunningDaemon {
+    start_device_daemon_with(tray_address, Arc::new(device_daemon::LoggingBacklight)).await
+}
+
+/// A Device daemon on loopback ports of its own that applies the backlight to
+/// `backlight`, for a test to observe.
+pub async fn start_device_daemon_with_backlight(
+    backlight: Arc<dyn BacklightOutput>,
+) -> RunningDaemon {
+    start_device_daemon_with(SocketAddr::from(([127, 0, 0, 1], 0)), backlight).await
+}
+
+async fn start_device_daemon_with(
+    tray_address: SocketAddr,
+    backlight: Arc<dyn BacklightOutput>,
+) -> RunningDaemon {
     let loopback_any_port = SocketAddr::from(([127, 0, 0, 1], 0));
-    let daemon = DeviceDaemon::bind(&DaemonConfig {
-        tray_address,
-        app_address: loopback_any_port,
-    })
+    let daemon = DeviceDaemon::bind_with(
+        &DaemonConfig {
+            tray_address,
+            app_address: loopback_any_port,
+        },
+        backlight,
+    )
     .await
     .unwrap();
     let tray_address = daemon.tray_address().unwrap();
@@ -82,4 +103,48 @@ pub async fn start_device_daemon_at(tray_address: SocketAddr) -> RunningDaemon {
         app_address,
         task,
     }
+}
+
+/// A [`BacklightOutput`] that records every backlight it is given, for the
+/// [`BacklightLog`] that comes with it.
+#[derive(Debug)]
+pub struct RecordingBacklight {
+    set: mpsc::UnboundedSender<Backlight>,
+}
+
+impl BacklightOutput for RecordingBacklight {
+    fn set(&self, backlight: Backlight) {
+        // A test that stopped listening has nothing more to check.
+        let _ = self.set.send(backlight);
+    }
+}
+
+/// What a [`RecordingBacklight`] was given, in order.
+#[derive(Debug)]
+pub struct BacklightLog {
+    set: mpsc::UnboundedReceiver<Backlight>,
+}
+
+impl BacklightLog {
+    /// The next backlight set, failing the test after [`PATIENCE`].
+    pub async fn next(&mut self) -> Backlight {
+        tokio::time::timeout(PATIENCE, self.set.recv())
+            .await
+            .expect("no backlight was set")
+            .expect("the recording backlight is gone")
+    }
+
+    /// Everything set that nobody has taken yet, without waiting.
+    pub fn pending(&mut self) -> Vec<Backlight> {
+        std::iter::from_fn(|| self.set.try_recv().ok()).collect()
+    }
+}
+
+/// A [`RecordingBacklight`] and the log of what it is given.
+pub fn recording_backlight() -> (Arc<RecordingBacklight>, BacklightLog) {
+    let (set, log) = mpsc::unbounded_channel();
+    (
+        Arc::new(RecordingBacklight { set }),
+        BacklightLog { set: log },
+    )
 }

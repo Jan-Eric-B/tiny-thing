@@ -105,11 +105,11 @@ impl<M: Serialize> TrayApp<M> {
         self.writer.send(&message).await.unwrap();
     }
 
-    /// The next message other than a heartbeat.
+    /// The next message other than a heartbeat or the Device status.
     async fn next(&mut self) -> DeviceMessage {
         loop {
             let message = self.reader.recv().await.unwrap().unwrap();
-            if message != DeviceMessage::Heartbeat {
+            if !matches!(message, DeviceMessage::Heartbeat | DeviceMessage::Status(_)) {
                 return message;
             }
         }

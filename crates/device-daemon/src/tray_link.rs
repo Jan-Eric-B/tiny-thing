@@ -2,14 +2,14 @@
 
 use crate::{Arrived, ArtworkNews, DEVICE_DAEMON_VERSION, State, newest_connection};
 use protocol::{
-    ArtworkId, DeviceMessage, FrameError, Handshake, HandshakeError, InputAction, MessageReader,
-    MessageWriter, SILENT_INTERVALS, Silence, TrayMessage,
+    ArtworkId, DeviceMessage, DeviceStatus, FrameError, Handshake, HandshakeError, InputAction,
+    MessageReader, MessageWriter, SILENT_INTERVALS, Silence, TrayMessage,
 };
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 /// How many requests for Artwork may wait to go out to the Tray app. The
 /// Device asks at most once per Now Playing, so this fills up only when the
@@ -25,6 +25,8 @@ enum TrayLinkError {
     Frame(#[from] FrameError),
     #[error("the Tray app has been silent for {SILENT_INTERVALS} heartbeat intervals")]
     Silent,
+    #[error("the Device daemon's state is gone")]
+    StateClosed,
 }
 
 /// Serves the Tray app for as long as it runs; the newest connection wins.
@@ -62,22 +64,33 @@ async fn handle(
     // read.
     let (missing, missing_artwork) = mpsc::channel(ARTWORK_REQUEST_QUEUE);
     tokio::select! {
-        result = send_to_tray(&mut writer, inputs, missing_artwork) => result,
+        result = send_to_tray(&mut writer, inputs, missing_artwork, state.status.subscribe()) => result,
         result = receive_from_tray(&mut reader, &state, missing) => result,
     }
 }
 
-/// Sends the input actions from the Device app and the requests for missing
-/// Artwork to the Tray app, in order, and a heartbeat every second
-/// ([`protocol::heartbeats`]).
+/// Sends the Device status (at once, then on every change), the input actions
+/// from the Device app and the requests for missing Artwork to the Tray app,
+/// in order, and a heartbeat every second ([`protocol::heartbeats`]).
 async fn send_to_tray(
     writer: &mut MessageWriter<OwnedWriteHalf, DeviceMessage>,
     mut inputs: broadcast::Receiver<InputAction>,
     mut missing_artwork: mpsc::Receiver<ArtworkId>,
+    mut status: watch::Receiver<DeviceStatus>,
 ) -> Result<(), TrayLinkError> {
     let mut heartbeats = protocol::heartbeats();
+    // Marked changed, so the current status goes out first.
+    status.mark_changed();
     loop {
         let input = tokio::select! {
+            changed = status.changed() => {
+                // The Device daemon's own state outlives every connection;
+                // were it gone, there is nothing left to report.
+                changed.map_err(|_| TrayLinkError::StateClosed)?;
+                let current = status.borrow_and_update().clone();
+                writer.send(&DeviceMessage::Status(current)).await?;
+                continue;
+            }
             input = inputs.recv() => input,
             // Ends only with `receive_from_tray`, which ends the connection.
             Some(id) = missing_artwork.recv() => {
@@ -173,6 +186,10 @@ async fn receive_from_tray(
             }
             TrayMessage::Clock(clock) => {
                 state.clock.send_replace(Some(Arrived::new(clock)));
+            }
+            TrayMessage::Settings(settings) => {
+                tracing::debug!(?settings, "settings from the Tray app");
+                state.settings.send_replace(Some(settings));
             }
             // Its arrival is all that counts.
             TrayMessage::Heartbeat => {}

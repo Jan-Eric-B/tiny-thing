@@ -1,6 +1,7 @@
 //! One TinyThing session between the Tray app and the Device daemon: from the
 //! Handshake until either side closes the connection.
 
+use crate::DeviceInfo;
 use crate::TRAY_APP_VERSION;
 use crate::artwork;
 use crate::artwork_supply::ArtworkSupply;
@@ -8,8 +9,9 @@ use crate::clock::{ComputerClock, HourCycle, LocalTime};
 use crate::media::{ControlError, MediaSource, NowPlaying, TransportControl};
 use crate::volume::{Step, Volume, VolumeControl, VolumeError};
 use protocol::{
-    ArtworkId, DateText, DeviceMessage, FrameError, Handshake, HandshakeError, InputAction,
-    MAX_DATE_TEXT, MAX_DATES, MessageReader, MessageWriter, SILENT_INTERVALS, Silence, TrayMessage,
+    ArtworkId, DateText, DeviceMessage, DeviceSettings, FrameError, Handshake, HandshakeError,
+    InputAction, MAX_DATE_TEXT, MAX_DATES, MessageReader, MessageWriter, SILENT_INTERVALS, Silence,
+    TrayMessage,
 };
 use std::convert::Infallible;
 use std::io;
@@ -123,6 +125,7 @@ fn is_connection_lost(error: &io::Error) -> bool {
 #[derive(Debug)]
 pub struct Session {
     device_handshake: Handshake,
+    device_info: watch::Sender<Option<DeviceInfo>>,
     reader: MessageReader<OwnedReadHalf, DeviceMessage>,
     writer: MessageWriter<OwnedWriteHalf, TrayMessage>,
 }
@@ -136,6 +139,18 @@ impl Session {
     /// that does not accept the connection within [`CONNECT_TIMEOUT`] as
     /// [`ConnectError::TimedOut`].
     pub async fn connect(device: SocketAddr) -> Result<Self, ConnectError> {
+        Self::connect_publishing(device, watch::Sender::new(None)).await
+    }
+
+    /// Like [`connect`](Self::connect), publishing what is known about the
+    /// Device to `device_info` instead of to a channel of the session's own:
+    /// `Some` from the Handshake on, then as the Device daemon reports more.
+    /// Nothing is published when no session starts; clearing it after the
+    /// session has ended is up to the caller.
+    pub async fn connect_publishing(
+        device: SocketAddr,
+        device_info: watch::Sender<Option<DeviceInfo>>,
+    ) -> Result<Self, ConnectError> {
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(device))
             .await
             .map_err(|_| ConnectError::TimedOut)??;
@@ -150,7 +165,9 @@ impl Session {
             device_version = %device_handshake.software_version,
             "Handshake with the Device daemon complete"
         );
+        device_info.send_replace(Some(DeviceInfo::from_handshake(&device_handshake)));
         Ok(Self {
+            device_info,
             device_handshake,
             reader,
             writer,
@@ -162,10 +179,23 @@ impl Session {
         &self.device_handshake
     }
 
-    /// Forwards Now Playing from `media`, the Volume from `volume` and the
-    /// computer's Clock from `clock` to the Device, and the Device's input
-    /// actions to `media`'s transport controls
-    /// and to `volume`, until the session ends.
+    /// What is known about the Device: `Some` from the Handshake on, then
+    /// what the Device daemon reports once the session runs (the Device
+    /// app's version arrives when the Device app has reported it, which may
+    /// be later). The last value stays when the session ends.
+    pub fn device_info(&self) -> watch::Receiver<Option<DeviceInfo>> {
+        self.device_info.subscribe()
+    }
+
+    /// Forwards Now Playing from `media`, the Volume from `volume`, the
+    /// computer's Clock from `clock` and the Device `settings` to the Device,
+    /// and the Device's input actions to `media`'s transport controls and to
+    /// `volume`, until the session ends.
+    ///
+    /// The `settings` go out right after the Clock, and again on every
+    /// change, so they follow every Handshake; a closed channel keeps its
+    /// last value. [`device_info`](Self::device_info) follows what the
+    /// Device daemon reports.
     ///
     /// Sends a heartbeat every second, and ends with `Ok(())` when `media`
     /// stops, with [`SessionError::DeviceGone`] when the connection to the
@@ -187,10 +217,12 @@ impl Session {
         media: &M,
         volume: &V,
         clock: &C,
+        settings: watch::Receiver<DeviceSettings>,
     ) -> Result<(), SessionError> {
         let Self {
             mut reader,
             mut writer,
+            device_info,
             ..
         } = self;
         let waiting_control = WaitingControl::default();
@@ -200,10 +232,12 @@ impl Session {
             controls: &waiting_control,
             steps,
             missing_artwork,
+            device_info: &device_info,
         };
         let changes = Changes {
             now_playing: media.now_playing(),
             volume: volume.volume(),
+            settings,
             wanted_artwork,
         };
         tokio::select! {
@@ -226,12 +260,14 @@ impl Session {
 struct Changes {
     now_playing: watch::Receiver<Option<NowPlaying>>,
     volume: watch::Receiver<Option<Volume>>,
+    /// The settings that affect the Device.
+    settings: watch::Receiver<DeviceSettings>,
     /// The Artwork the Device asked for.
     wanted_artwork: mpsc::Receiver<ArtworkId>,
 }
 
-/// Sends the computer's Clock first, then the current Now Playing and Volume,
-/// then every change, the
+/// Sends the computer's Clock first, then the settings, then the current Now
+/// Playing and Volume, then every change (the settings too), the
 /// Artwork of Now Playing when the Device asks for it, and a heartbeat every
 /// second ([`protocol::heartbeats`]). Nothing playing after something
 /// playing goes out only once it has lasted [`NOTHING_PLAYING_HOLD`]
@@ -251,6 +287,7 @@ async fn send_to_device<C: ComputerClock>(
     let Changes {
         mut now_playing,
         mut volume,
+        mut settings,
         mut wanted_artwork,
     } = changes;
     now_playing.mark_changed();
@@ -263,6 +300,8 @@ async fn send_to_device<C: ComputerClock>(
         writer.send(&TrayMessage::Clock(current.clone())).await?;
         told_clock = Some(ToldClock::new(current));
     }
+    let current = *settings.borrow_and_update();
+    writer.send(&TrayMessage::Settings(current)).await?;
     let mut clock_checks = tokio::time::interval_at(Instant::now() + CLOCK_CHECK, CLOCK_CHECK);
     clock_checks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -292,6 +331,10 @@ async fn send_to_device<C: ComputerClock>(
             // `VolumeControl` lives, which outlives the session.
             Ok(()) = volume.changed() => {
                 TrayMessage::Volume(volume.borrow_and_update().map(protocol::Volume::from))
+            }
+            // A closed channel keeps its last value: nothing more to send.
+            Ok(()) = settings.changed() => {
+                TrayMessage::Settings(*settings.borrow_and_update())
             }
             // Closes only when `receive_from_device` has ended, which ends
             // the session.
@@ -485,6 +528,8 @@ struct Routes<'a> {
     controls: &'a WaitingControl,
     steps: mpsc::Sender<Step>,
     missing_artwork: mpsc::Sender<ArtworkId>,
+    /// Takes in what the Device daemon reports about the Device.
+    device_info: &'a watch::Sender<Option<DeviceInfo>>,
 }
 
 /// What an input action from the Device acts on.
@@ -539,6 +584,15 @@ async fn receive_from_device(
                 // count as one after the other, not as presses during a
                 // control still running.
                 tokio::task::yield_now().await;
+            }
+            DeviceMessage::Status(status) => {
+                routes.device_info.send_if_modified(|info| match info {
+                    Some(info) if info.status != status => {
+                        info.status = status;
+                        true
+                    }
+                    _ => false,
+                });
             }
             DeviceMessage::MissingArtwork(id) => {
                 tracing::debug!(?id, "the Device asks for Artwork");

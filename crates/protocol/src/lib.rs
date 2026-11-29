@@ -24,6 +24,8 @@ pub mod local;
 mod message;
 mod percent;
 mod progress;
+mod settings;
+mod status;
 mod version;
 
 pub use aged::Aged;
@@ -41,6 +43,11 @@ pub use heartbeat::{HEARTBEAT_INTERVAL, SILENT_INTERVALS, Silence, heartbeats};
 pub use message::{DeviceMessage, InputAction, NowPlaying, PlaybackState, TrayMessage, Volume};
 pub use percent::{AbovePercentRange, Percent};
 pub use progress::{MAX_DURATION, OutOfRateRange, PlaybackRate, Progress, ProgressError};
+pub use settings::{
+    Backlight, Brightness, BrightnessError, DeviceSettings, DimDelay, DimWhenIdle, Minutes,
+    MinutesError, ScreenOff, ScreenOffDelay, Stepped, SteppedError,
+};
+pub use status::{DeviceStatus, Slot};
 pub use version::{PROTOCOL_VERSION, ProtocolVersion, SoftwareVersion};
 
 /// The TCP port the Device daemon listens on for the Tray app.

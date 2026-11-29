@@ -1,19 +1,24 @@
 //! The Tray shell: a Tauri app with an icon in the notification area and no
-//! window (so no taskbar entry either). The icon and its tooltip show the
-//! state of the connection to the Device.
+//! window (so no taskbar entry either) until the settings window is opened
+//! from the icon's menu. The icon and its tooltip show the state of the
+//! connection to the Device.
 
-use crate::connection_icon;
+use crate::commands::{self, StatusWatch};
 use crate::forwarding::{Stopped, forward_to_device};
+use crate::settings_store::SettingsStore;
+use crate::{connection_icon, settings_window};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tauri::async_runtime::{self, JoinHandle};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
-use tauri::{App, AppHandle};
+use tauri::{App, AppHandle, Manager, RunEvent};
 use tokio::sync::{oneshot, watch};
-use tray_core::{Connection, ConnectionState};
+use tray_core::ConnectionState;
+use tray_core::settings::SettingsFile;
 
+const SETTINGS: &str = "settings";
 const QUIT: &str = "quit";
 
 /// How long Quit waits for forwarding to remove its Windows event handlers.
@@ -32,19 +37,37 @@ pub enum ShellError {
 
 /// Runs the Tray app until Quit is chosen from the tray icon's menu, then
 /// stops forwarding to the Device and returns the exit code Tauri reports.
+/// Closing the settings window does not quit the Tray app. `default_device`
+/// is the address `--device` has when it is not given: autostart keeps
+/// `device` only when it differs.
 ///
 /// The tray icon follows the connection to the Device. When forwarding stops
 /// before Quit, the icon shows No link and the tooltip says why: the Tray app
 /// has no window, and a release build no console.
-pub fn run(device: SocketAddr) -> Result<i32, ShellError> {
-    let app = tauri::Builder::default().build(tauri::generate_context!())?;
+pub fn run(device: SocketAddr, default_device: SocketAddr) -> Result<i32, ShellError> {
+    let app = tauri::Builder::default()
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .args(commands::autostart_args(device, default_device))
+                .build(),
+        )
+        .invoke_handler(commands::handler())
+        .build(tauri::generate_context!())?;
+    // The settings file is in the app's config folder, which Tauri knows only
+    // once the app is built.
+    let settings_file = SettingsFile::new(app.path().app_config_dir()?.join("settings.json"));
+    let (store, connection) = SettingsStore::open(settings_file, device);
+    let state = connection.state();
+    app.manage(StatusWatch {
+        state: state.clone(),
+        device: connection.device_info(),
+    });
+    app.manage(store);
     let app_icon = app
         .default_window_icon()
         .cloned()
         .map(Image::to_owned)
         .ok_or(ShellError::NoAppIcon)?;
-    let connection = Connection::new(device);
-    let state = connection.state();
     let first = *state.borrow();
     let tray_icon = add_tray_icon(&app, &app_icon, first)?;
     let showing_state =
@@ -58,7 +81,16 @@ pub fn run(device: SocketAddr) -> Result<i32, ShellError> {
         app_icon,
     ));
 
-    let exit_code = app.run_return(|_, _| {});
+    let exit_code = app.run_return(|_, event| {
+        // Without a window the event loop would end. Closing the settings
+        // window asks to exit without a code; Quit exits with one.
+        if let RunEvent::ExitRequested {
+            api, code: None, ..
+        } = event
+        {
+            api.prevent_exit();
+        }
+    });
 
     drop(quit);
     // The timer must be created inside the runtime, so in the async block.
@@ -75,17 +107,18 @@ fn add_tray_icon(
     app_icon: &Image<'_>,
     state: ConnectionState,
 ) -> tauri::Result<TrayIcon> {
+    let settings = MenuItem::with_id(app, SETTINGS, "Settings...", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, QUIT, "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&quit])?;
+    let menu = Menu::with_items(app, &[&settings, &quit])?;
     TrayIconBuilder::with_id("tiny-thing")
         .icon(state_icon(app_icon, state))
         .tooltip(connection_icon::tooltip(state))
         .menu(&menu)
         .show_menu_on_left_click(true)
-        .on_menu_event(|app: &AppHandle, event| {
-            if event.id().as_ref() == QUIT {
-                app.exit(0);
-            }
+        .on_menu_event(|app: &AppHandle, event| match event.id().as_ref() {
+            SETTINGS => settings_window::open(app),
+            QUIT => app.exit(0),
+            _ => {}
         })
         .build(app)
 }

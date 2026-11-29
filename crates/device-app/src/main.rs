@@ -1,17 +1,23 @@
 use clap::Parser;
 use device_app::screen::Screen;
 use device_app::{AppWindow, daemon_link};
+use protocol::Backlight;
 use protocol::InputAction;
 use protocol::local::DaemonMessage;
 use slint::ComponentHandle;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::ControlFlow;
 use std::process::ExitCode;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// How many input actions may wait for the local socket. Far more than anyone
 /// presses while one goes out; beyond that, presses are dropped.
 const ACTION_QUEUE: usize = 32;
+
+/// Whether the window draws the backlight as a black overlay. The Simulator
+/// has no hardware backlight, so it does; on the Device the Device daemon sets
+/// the real one, and ticket 12 turns this off.
+const DRAWS_BACKLIGHT_OVERLAY: bool = true;
 
 /// Draws the Device's screen; on the computer it runs as the Simulator.
 ///
@@ -47,23 +53,25 @@ fn main() -> ExitCode {
         }
     };
 
+    window.set_draws_overlay(DRAWS_BACKLIGHT_OVERLAY);
+
     // The local socket runs on its own thread; the UI thread only draws.
-    // Messages and input actions cross over through channels.
+    // Messages, input actions and the backlight cross over through channels.
     let (actions, pending_actions) = mpsc::channel::<InputAction>(ACTION_QUEUE);
     let (messages, mut incoming) = mpsc::unbounded_channel::<DaemonMessage>();
-    let link = std::thread::Builder::new()
-        .name("daemon-link".to_owned())
-        .spawn(move || run_link(args.daemon_address, pending_actions, messages));
-    if let Err(error) = link {
-        tracing::error!(%error, "cannot start the local socket thread");
-        return ExitCode::FAILURE;
-    }
-
     let screen = Screen::new(&window, move |action| {
         if let Err(error) = actions.try_send(action) {
             tracing::warn!(?action, %error, "input action dropped");
         }
     });
+    let backlight = screen.backlight();
+    let link = std::thread::Builder::new()
+        .name("daemon-link".to_owned())
+        .spawn(move || run_link(args.daemon_address, pending_actions, backlight, messages));
+    if let Err(error) = link {
+        tracing::error!(%error, "cannot start the local socket thread");
+        return ExitCode::FAILURE;
+    }
     let showing = slint::spawn_local(async move {
         while let Some(message) = incoming.recv().await {
             screen.show(message);
@@ -87,6 +95,7 @@ fn main() -> ExitCode {
 fn run_link(
     address: SocketAddr,
     actions: mpsc::Receiver<InputAction>,
+    backlight: watch::Receiver<Backlight>,
     messages: mpsc::UnboundedSender<DaemonMessage>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -99,11 +108,14 @@ fn run_link(
             return;
         }
     };
-    runtime.block_on(daemon_link::run(address, actions, |message| {
-        match messages.send(message) {
+    runtime.block_on(daemon_link::run(
+        address,
+        actions,
+        backlight,
+        |message| match messages.send(message) {
             Ok(()) => ControlFlow::Continue(()),
             // The UI has shut down.
             Err(_) => ControlFlow::Break(()),
-        }
-    }));
+        },
+    ));
 }

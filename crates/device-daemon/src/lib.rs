@@ -8,7 +8,15 @@
 //! the Tray app only for Artwork it does not have.
 //!
 //! It keeps the computer's Clock too, also after the Tray app is gone, so the
-//! Device shows the time whenever it has been Connected since it started.
+//! Device shows the time whenever it has been Connected since it started, and
+//! the settings that affect the Device (brightness, dimming, screen off), which
+//! live in memory only: they are lost when the Device restarts, until the next
+//! Connected. What the Device app reports about itself (its version) goes to
+//! the Tray app as the Device status. The backlight the Device app decides
+//! (ADR-0006) is applied through a [`BacklightOutput`], and guarded: when the
+//! Device daemon starts and whenever the Device app link ends, the screen is
+//! put back on at the brightness of the settings, so a Device app that fails
+//! cannot leave the Device dark (ADR-0004).
 //!
 //! Both sides send heartbeats; a Tray app connection that has been silent for
 //! 3 seconds is ended, and the Device app is told whether the Device is
@@ -16,11 +24,19 @@
 
 mod app_link;
 mod artwork_cache;
+mod backlight;
 mod newest_connection;
 mod tray_link;
 
+pub use backlight::{BacklightOutput, LoggingBacklight};
+
 use artwork_cache::ArtworkCache;
-use protocol::{Aged, Artwork, ArtworkId, Clock, InputAction, NowPlaying, SoftwareVersion, Volume};
+use backlight::BacklightSafety;
+use protocol::{
+    Aged, Artwork, ArtworkId, Clock, DeviceSettings, DeviceStatus, InputAction, NowPlaying,
+    SoftwareVersion, Volume,
+};
+use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -66,17 +82,38 @@ pub struct DaemonConfig {
 }
 
 /// A Device daemon whose sockets are bound but not yet serving.
-#[derive(Debug)]
 pub struct DeviceDaemon {
     tray_listener: TcpListener,
     app_listener: TcpListener,
+    backlight: Arc<dyn BacklightOutput>,
+}
+
+impl fmt::Debug for DeviceDaemon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceDaemon")
+            .field("tray_listener", &self.tray_listener)
+            .field("app_listener", &self.app_listener)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DeviceDaemon {
+    /// Binds the sockets of `config`, with a backlight that only logs
+    /// ([`LoggingBacklight`]).
     pub async fn bind(config: &DaemonConfig) -> io::Result<Self> {
+        Self::bind_with(config, Arc::new(LoggingBacklight)).await
+    }
+
+    /// Binds the sockets of `config`, with the backlight applied to
+    /// `backlight`.
+    pub async fn bind_with(
+        config: &DaemonConfig,
+        backlight: Arc<dyn BacklightOutput>,
+    ) -> io::Result<Self> {
         Ok(Self {
             tray_listener: TcpListener::bind(config.tray_address).await?,
             app_listener: TcpListener::bind(config.app_address).await?,
+            backlight,
         })
     }
 
@@ -94,15 +131,23 @@ impl DeviceDaemon {
     /// failed connections are logged, and a new connection from either
     /// replaces the one before it.
     ///
-    /// Now Playing, its Artwork, the Volume and the computer's Clock are kept
-    /// and handed to every new Device app connection, Now Playing and the
-    /// Clock moved on to the moment they are handed over. The Clock stays
-    /// when the Tray app goes, so the Device keeps showing the time. The last [`ARTWORK_CACHE_LEN`] Artworks are
-    /// kept across Tray app connections; the Tray app is asked only for
-    /// Artwork not among them.
+    /// Now Playing, its Artwork, the Volume, the computer's Clock and the
+    /// settings are kept and handed to every new Device app connection, Now
+    /// Playing and the Clock moved on to the moment they are handed over. The
+    /// Clock and the settings stay when the Tray app goes, so the Device keeps
+    /// showing the time and keeps its brightness rules. The last
+    /// [`ARTWORK_CACHE_LEN`] Artworks are kept across Tray app connections;
+    /// the Tray app is asked only for Artwork not among them. What the Device
+    /// app reported about itself is kept too and goes to every Tray app
+    /// connection as the Device status.
     /// Input actions are not kept: one that arrives while no Tray app is
     /// connected is dropped, so a later connection does not replay stale
     /// presses.
+    ///
+    /// The backlight the Device app chooses is applied as it comes. The screen
+    /// is turned on at the brightness of the settings when this starts and
+    /// whenever a Device app connection ends (also when a new one replaces it),
+    /// so a Device app that fails cannot leave it dark.
     ///
     /// Every Device app connection is told at once whether the Device is
     /// Connected, then on every change; that it is no longer Connected only
@@ -115,12 +160,16 @@ impl DeviceDaemon {
             artworks: Arc::default(),
             sessions: watch::Sender::new(0),
             clock: watch::Sender::new(None),
+            settings: watch::Sender::new(None),
+            status: watch::Sender::new(DeviceStatus::default()),
         };
-        let app_view = state.subscribe();
         let (inputs, _) = broadcast::channel::<InputAction>(INPUT_QUEUE);
+        // Until a Device app says otherwise the screen is on.
+        let backlight = BacklightSafety::new(self.backlight, state.settings.subscribe());
+        backlight.restore();
         tokio::join!(
-            tray_link::serve(self.tray_listener, state, inputs.clone()),
-            app_link::serve(self.app_listener, app_view, inputs),
+            tray_link::serve(self.tray_listener, state.clone(), inputs.clone()),
+            app_link::serve(self.app_listener, state, inputs, backlight),
         );
     }
 }
@@ -144,6 +193,13 @@ struct State {
     /// The computer's Clock as the Tray app last sent it; `None` until a Tray
     /// app has, and never `None` again after that.
     clock: watch::Sender<Option<Arrived<Clock>>>,
+    /// The settings as the Tray app last sent them; `None` until a Tray app
+    /// has, and never `None` again after that. In memory only.
+    settings: watch::Sender<Option<DeviceSettings>>,
+    /// What the Device daemon knows about the Device beyond its own version:
+    /// the Device app's version once one has reported it. The OS version and
+    /// the Slot stay unknown until the OS exists (tickets 11 to 14).
+    status: watch::Sender<DeviceStatus>,
 }
 
 /// A view of [`State`] that follows its changes.
@@ -154,6 +210,7 @@ struct StateView {
     artwork: watch::Receiver<Option<ArtworkNews>>,
     sessions: watch::Receiver<usize>,
     clock: watch::Receiver<Option<Arrived<Clock>>>,
+    settings: watch::Receiver<Option<DeviceSettings>>,
 }
 
 /// What the Tray app reported (Now Playing or the computer's Clock), and
@@ -223,6 +280,7 @@ impl State {
             artwork: self.artwork.subscribe(),
             sessions: self.sessions.subscribe(),
             clock: self.clock.subscribe(),
+            settings: self.settings.subscribe(),
         }
     }
 

@@ -39,5 +39,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libfontconfig-dev
       - uses: Swatinem/rust-cache@v2
+      # The settings window is built first: the Tray app embeds its files
+      # (Windows only so far).
+      - uses: actions/setup-node@v7
+        if: runner.os == 'Windows'
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/tray-app/ui/package-lock.json
+      - name: Build and check the settings window
+        if: runner.os == 'Windows'
+        working-directory: crates/tray-app/ui
+        run: |
+          npm ci
+          npm run check
+          npm run build
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
