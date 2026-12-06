@@ -65,10 +65,10 @@ backup dir=(env_var('HOME') / "carthing-backup"):
   mkdir -p "{{dir}}"
   py="{{superbird_tool}}/.venv/bin/python"
   sudo "$py" "{{superbird_tool}}/superbird_tool.py" --find_device
-  sudo "$py" "{{superbird_tool}}/superbird_tool.py" --burn_mode
-  # The Car Thing reconnects in burn mode; wait for usb-follow to attach it again.
-  sleep 5
-  for _ in $(seq 60); do lsusb -d 1b8e: >/dev/null 2>&1 && break; sleep 1; done
+  # --dump_device enters burn mode itself (usb-follow re-attaches the Car Thing).
+  # Do not enter it in a separate --burn_mode run first: only the run that
+  # switches modes initialises the eMMC (amlmmc part 1), and without that the
+  # first read fails.
   echo "Dumping all partitions; this takes about two hours."
   sudo "$py" "{{superbird_tool}}/superbird_tool.py" --dump_device "{{dir}}"
   (cd "{{dir}}" && sha256sum * > SHA256SUMS)
