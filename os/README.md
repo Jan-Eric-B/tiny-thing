@@ -96,13 +96,15 @@ The build tree lives in `~/tinything-build`. Disk use before and after each buil
 
 ## 6. Backup before the first Flash
 
-flashthing cannot back up the eMMC, so take a full dump with superbird-tool first. With the Car Thing in USB mode and `just usb-follow` running:
+flashthing cannot back up the eMMC, so keep this Device's `env` partition (its boot settings) with superbird-tool first. With the Car Thing in USB mode and `just usb-follow` running:
 
 ```bash
-just backup             # about two hours; writes ~/carthing-backup with SHA256SUMS
+just backup-env         # about 10 minutes; writes ~/carthing-backup (env.dump, env.txt, SHA256SUMS)
 ```
 
-Copy it off the VM to a drive outside the repository, from Windows: `scp -r <user>@tinything-build.mshome.net:carthing-backup D:\carthing-backup`. `superbird_tool.py --restore_device <folder>` puts it back.
+Copy it off the VM to a drive outside the repository, from Windows: `scp -r <user>@tinything-build.mshome.net:carthing-backup D:\carthing-backup`. `superbird_tool.py --restore_partition env <folder>/env.dump` puts it back.
+
+A full dump (`just backup`) is not worth it through the VM: superbird-tool reads 64 bytes per USB request, which usbip slows to 15 KB/s, about 67 hours for the 3.6 GB eMMC (about two hours on native USB). It is not needed either: a bad Flash is fixed by flashing again from USB mode, which is in mask ROM; the stock firmware stopped working with Spotify's shutdown in December 2024, and stock dumps and `stock_env.txt` exist.
 
 ## 7. Flash
 

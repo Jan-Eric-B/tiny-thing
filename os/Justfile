@@ -74,6 +74,19 @@ backup dir=(env_var('HOME') / "carthing-backup"):
   (cd "{{dir}}" && sha256sum * > SHA256SUMS)
   ls -lh "{{dir}}"
 
+# Back up only the env partition (boot settings), the part worth keeping (see README.md). Device in USB mode, `just usb-follow` running.
+backup-env dir=(env_var('HOME') / "carthing-backup"):
+  #!/usr/bin/env bash
+  set -euo pipefail
+  mkdir -p "{{dir}}"
+  cd "{{superbird_tool}}"
+  sudo .venv/bin/python superbird_tool.py --dump_partition env "{{dir}}/env.dump"
+  # superbird-tool refuses to run without root, even for this offline conversion.
+  sudo .venv/bin/python superbird_tool.py --convert_env_dump "{{dir}}/env.dump" "{{dir}}/env.txt"
+  sudo chown -R "$USER:" "{{dir}}"
+  (cd "{{dir}}" && sha256sum env.dump env.txt > SHA256SUMS)
+  ls -lh "{{dir}}"
+
 # Flash the dev image. Device in USB mode, `just usb-follow` running.
 flash:
   flashthing-cli "{{deploy}}/{{image}}-superbird-flashthing.zip"
