@@ -7,6 +7,8 @@ mod artworks;
 mod backlight;
 mod clock_face;
 pub mod daemon_link;
+pub mod evdev;
+pub mod fonts;
 mod input;
 pub mod log_forwarding;
 mod play_pause;

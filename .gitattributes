@@ -14,6 +14,7 @@
 *.qoi binary
 *.ttf binary
 *.otf binary
+*.ttc binary
 *.woff2 binary
 *.zip binary
 *.swu binary

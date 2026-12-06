@@ -10,6 +10,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -21,8 +22,8 @@ const ACTION_QUEUE: usize = 32;
 
 /// Whether the window draws the backlight as a black overlay. The Simulator
 /// has no hardware backlight, so it does; on the Device the Device daemon sets
-/// the real one, and ticket 12 turns this off.
-const DRAWS_BACKLIGHT_OVERLAY: bool = true;
+/// the real one (ADR-0006).
+const DRAWS_BACKLIGHT_OVERLAY: bool = !cfg!(feature = "device");
 
 /// Draws the Device's screen; on the computer it runs as the Simulator.
 ///
@@ -33,6 +34,11 @@ const DRAWS_BACKLIGHT_OVERLAY: bool = true;
 /// left arrow keys turn the dial clockwise and counter-clockwise (Volume up
 /// and down), and so does the mouse wheel. The on-screen controls work with
 /// the mouse.
+///
+/// Built with the `device` feature it draws straight to the Device's display
+/// and reads the real dial, buttons and touchscreen. `SLINT_KMS_ROTATION`
+/// (0, 90, 180 or 270 degrees clockwise) turns the picture and the touch
+/// alike.
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Args {
@@ -64,6 +70,21 @@ fn main() -> ExitCode {
         );
     }
     tracing::info!(version = %DEVICE_APP_VERSION, "Device app starting");
+    let started = Instant::now();
+
+    if let Err(error) = device_app::fonts::install() {
+        tracing::error!(%error, "cannot install the fonts");
+        return ExitCode::FAILURE;
+    }
+
+    #[cfg(all(feature = "device", target_os = "linux"))]
+    let rotation = match device_app::evdev::Rotation::from_environment() {
+        Ok(rotation) => rotation,
+        Err(error) => {
+            tracing::error!(%error, "cannot read the rotation");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let window = match AppWindow::new() {
         Ok(window) => window,
@@ -74,6 +95,13 @@ fn main() -> ExitCode {
     };
 
     window.set_draws_overlay(DRAWS_BACKLIGHT_OVERLAY);
+    log_first_frame(started);
+
+    #[cfg(all(feature = "device", target_os = "linux"))]
+    {
+        tracing::info!(degrees = rotation.degrees(), "display rotation");
+        device_app::evdev::spawn_readers(window.as_weak(), rotation);
+    }
 
     // The local socket runs on its own thread; the UI thread only draws.
     // Messages, input actions and the backlight cross over through channels.
@@ -117,6 +145,24 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Logs once the first frame has gone to the display, for measuring the time
+/// from boot to the first screen. The event loop draws right after the timers
+/// of its first round, so a callback queued from one of them runs after the
+/// first frame.
+fn log_first_frame(started: Instant) {
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        let queued = slint::invoke_from_event_loop(move || {
+            tracing::info!(
+                after_ms = started.elapsed().as_millis(),
+                "first frame drawn"
+            );
+        });
+        if let Err(error) = queued {
+            tracing::warn!(%error, "cannot log the first frame");
+        }
+    });
 }
 
 /// Runs the local socket until the UI shuts down.

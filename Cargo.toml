@@ -18,16 +18,21 @@ test-support = { path = "crates/test-support" }
 
 clap = { version = "4.6.9", features = ["derive"] }
 fast_image_resize = "6.2.0"
+# Slint's font library, only to choose how it reaches fontconfig (device-app).
+fontique = { version = "0.12.0", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 i-slint-backend-testing = "1.19.0"
 # Decodes the Artwork a Media session supplies; the formats Windows players
 # hand out.
 image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
+# The two evdev ioctls of the Device app (grab, axis ranges).
+libc = "0.2.191"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 qoi = "0.4.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-slint = "1.19.0"
+# Each program picks its backend and renderer (see device-app's features).
+slint = { version = "1.19.0", default-features = false, features = ["std", "compat-1-18"] }
 slint-build = "1.19.0"
 tauri = "2.12.7"
 tauri-build = "2.7.6"

@@ -58,3 +58,23 @@ jobs:
       - run: cargo test --workspace
       # Release builds have no protocol logging at all; this checks it.
       - run: cargo test -p protocol --release --test logging
+
+  device:
+    name: Build for the Device
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # A Python of its own: the runner's system Python refuses pip installs
+      # (externally managed).
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      # The same static build as in os/README.md, "Device binaries".
+      - run: pip install ziglang==0.17.1 cargo-zigbuild==0.24.1
+      - run: cargo clippy --target aarch64-unknown-linux-musl -p device-app --no-default-features --features device --all-targets -- -D warnings
+      - run: cargo zigbuild --release --target aarch64-unknown-linux-musl -p device-daemon -p device-app --no-default-features --features device-app/device
