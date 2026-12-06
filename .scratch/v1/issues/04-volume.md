@@ -6,7 +6,7 @@
 
 **Status:** in-progress
 
-- [ ] `VolumeControl` interface (step, observe) with a fake for tests and a Windows adapter
+- [x] `VolumeControl` interface (step, observe) with a fake for tests and a Windows adapter (`tray-core/src/volume.rs`, `volume/fake.rs`, `tray-app/src/windows_volume.rs`; ticked 2026-12-06)
 - [x] Seam 1 test: dial steps arrive as Volume changes, clamped to 0-100 %
 - [x] Seam 1 test: a Volume change on the computer reaches the Device
 - [x] Seam 3 test: dial turn produces Volume step actions and shows the Volume indicator, which hides again after a short time

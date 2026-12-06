@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** in-progress
+**Status:** done
 
 - [x] Downscaling with Lanczos3 in linear light; upscaling with Mitchell in sRGB, capped at 2x, smaller drawing beyond that
 - [x] Non-square Artwork (16:9 thumbnails) is shown whole and undistorted

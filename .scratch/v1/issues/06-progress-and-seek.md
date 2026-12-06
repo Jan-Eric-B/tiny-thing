@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** in-progress
+**Status:** done
 
 - [x] Now Playing carries duration, position and the time the position was taken
 - [x] Seam 3 test: with a fake clock, the progress advances while playing and stays still while paused
