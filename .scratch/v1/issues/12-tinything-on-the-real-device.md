@@ -8,8 +8,8 @@
 
 - [ ] Device daemon and Device app built for the Device and included in the image (Device app on the app partition), started and supervised by the system (2026-12-06: built into the image, recipe `tinything-device`, units `tinything-daemon` and `tinything-app` with `Restart=always`, Device app at `/opt/tinything` through `opt-overlay@tinything`; contents checked in the squashfs; not flashed yet)
 - [ ] Device daemon listens only on the USB network interface
-- [ ] Dial turn, dial press, buttons 1-4, back button and touch mapped to the existing actions
-- [ ] Brightness control from the Device daemon works on the real backlight
+- [x] Dial turn, dial press, buttons 1-4, back button and touch mapped to the existing actions
+- [x] Brightness control from the Device daemon works on the real backlight
 - [ ] The Tray app finds and connects to the real Device with no configuration
 - [ ] Unplug and replug of the Device recovers by itself (verified by hand)
 - [ ] Boot time to the first drawn screen and Device memory use measured and noted (2026-12-06, started by hand: first frame about 40 ms after the Device app starts; Device app 9 MB resident idle, 15.5 MB playing a CJK title, about 2 % of one core; Device daemon 3.3 MB. Boot to first frame waits for the flashed image)
@@ -29,3 +29,4 @@ With the programs started by hand (now) or after the Flash:
 5. Touch: the three controls and a tap on the progress bar; a touch on a dark screen only wakes it.
 6. Brightness in the Settings window changes the real backlight; screen off and on works.
 7. Unplug and replug the Device: it comes back and the Tray app reconnects by itself.
+- 2026-12-06, hand check by the user (hand-started build): picture upright with SLINT_KMS_ROTATION=90; Japanese, Chinese and Korean titles look good; dial turn raises the Volume (sign right), dial press and buttons work; touch works; brightness changes the real backlight. Replug: the Car Thing reboots (USB power), so the hand-started programs were gone and the Tray app could not connect; restarting them by hand brought it back. The real replug check needs the flashed image with the services. The user saw a short flash of other content on the ThingLabs splash during boot (probably the console or the getty on tty1, masked in the new image): look for it after the Flash. A Tray app built from main (protocol 11) cannot connect to the hand-started protocol 10 programs; use ../tt-handcheck.

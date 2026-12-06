@@ -4,7 +4,7 @@
 
 **Blocked by:** 12
 
-**Status:** open
+**Status:** in-progress
 
 - [ ] Device app package format with a signature over its content
 - [ ] Seam 2 tests (fake file system and fake process supervision): valid package installed and started; package with a bad signature or truncated content refused and the current Device app kept; new Device app crashing on start leads to rollback and a report to the Tray app

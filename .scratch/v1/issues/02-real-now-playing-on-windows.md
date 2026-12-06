@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** in-progress
+**Status:** done
 
 - [x] Windows `MediaSource` adapter behind the existing interface; the Tray core is unchanged apart from wiring
 - [x] Title and artist of the current Media session appear in the Simulator within a second of a song change
@@ -12,7 +12,7 @@
 - [x] A Media session without a title counts as nothing playing
 - [x] Tray icon in the notification area with Quit; no taskbar entry and no window
 - [x] Idle Tray app memory and CPU measured and noted in the ticket (baseline for later)
-- [ ] Verified by hand with Tidal and with a browser
+- [x] Verified by hand with Tidal and with a browser
 
 ## Comments
 
@@ -51,3 +51,4 @@ Re-verified by hand (debug build with console, same Edge test page): the Simulat
 - When Now Playing goes from something to nothing, the session waits `NOTHING_PLAYING_HOLD` (500 ms, `crates/tray-core/src/session.rs`) before telling the Device. A title within that time goes out at once and drops the nothing held back, so the Device never sees the gap. Nothing after nothing changes nothing (no repeated "nothing" messages any more); the first Now Playing of a session goes out at once, nothing included. The logic is one small state (`Told`) and one timer branch in the session's send loop.
 - Artwork: the Tray core's Artwork follows what the Device was told, so while nothing is held back, the Device can still get the Artwork of the song it shows; a title that comes back with the same Artwork keeps the Artwork already prepared. Volume and Artwork answers go out during the hold as before. Optimistic play/pause on the Device is unaffected: only "nothing" is delayed, and any Now Playing with a title (with its playback) goes out at once.
 - Seam 1 tests in `crates/tray-core/tests/now_playing.rs` run on a paused Tokio clock moved by hand: a gap shorter than the hold never reaches the Device app stand-in; nothing that lasts reaches it exactly after the hold; a new title during the hold goes out at once and nothing follows later. Since Tokio moves a paused clock to the next timer whenever the runtime waits, also for loopback I/O, the tests keep the clock still with a running blocking task that lets go after the tests' patience in real time (so a broken test fails instead of hanging).
+- 2026-12-06: verified by hand by the user (Now Playing from Tidal and from a browser). Closed.

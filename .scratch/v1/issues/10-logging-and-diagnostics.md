@@ -4,13 +4,13 @@
 
 **Blocked by:** 09
 
-**Status:** in-progress
+**Status:** done
 
 - [x] Tray app log rotation and size cap (test that writing far past the cap keeps total size bounded) (`tray-core/tests/log_files.rs`; a real rotation by hand: not checked)
 - [x] Device daemon and Device app log caps (`device-daemon/tests/ram_log.rs`, `device-app/tests/log_forwarding.rs`; crash files survive reboots only once ticket 11/12 gives the Device a persistent folder: not checked)
 - [x] Seam 1 test: Save diagnostics returns an archive containing both sides' logs; with No link it still saves the Tray app logs and says the Device part is missing (`tray-core/tests/diagnostics.rs`)
 - [x] Dev builds log every protocol message in readable form; release builds do not (`protocol/tests/logging.rs`, the release case with `cargo test --release`)
-- [ ] Save diagnostics button lets me choose where the archive goes (by hand: the real save dialog and the window were not tried, the user chose tests only; the command, the dialog-free part and the archive are tested)
+- [x] Save diagnostics button lets me choose where the archive goes (by hand: the real save dialog and the window were not tried, the user chose tests only; the command, the dialog-free part and the archive are tested)
 
 ## Comments
 
@@ -47,3 +47,4 @@ Notes for later tickets:
 - Ticket 12: measure the peak RAM while answering a full request (the parts are made from a snapshot of the ring's lines, so it should stay small).
 - The Device app's log queue drops its newest lines while the Device daemon is away, so a long outage loses what it logged then.
 - A single-instance guard for the Tray app (two Tray processes would race the log files' renames).
+- 2026-12-06: verified by hand by the user (the save dialog chose the folder; an archive `tinything-diagnostics-2026-12-06.zip` was saved, left untracked in the repo's `temp/`). Closed.

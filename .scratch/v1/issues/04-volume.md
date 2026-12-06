@@ -4,14 +4,14 @@
 
 **Blocked by:** 01
 
-**Status:** in-progress
+**Status:** done
 
 - [x] `VolumeControl` interface (step, observe) with a fake for tests and a Windows adapter (`tray-core/src/volume.rs`, `volume/fake.rs`, `tray-app/src/windows_volume.rs`; ticked 2026-12-06)
 - [x] Seam 1 test: dial steps arrive as Volume changes, clamped to 0-100 %
 - [x] Seam 1 test: a Volume change on the computer reaches the Device
 - [x] Seam 3 test: dial turn produces Volume step actions and shows the Volume indicator, which hides again after a short time
 - [x] Mute state is shown when the computer is muted
-- [ ] Switching the Windows default output device keeps Volume working (verified by hand)
+- [x] Switching the Windows default output device keeps Volume working (verified by hand)
 
 ## Comments
 
@@ -25,3 +25,4 @@
 - Turning the dial while muted unmutes and changes the level, like the Windows volume keys (decided 2026-11-23): any step, up or down and also at 0 or 100 %, unmutes as part of the same operation. The Windows adapter sets the level and then calls `IAudioEndpointVolume::SetMute(false, null)` when the device was muted, on the Core Audio thread within the one step command (follower unit test); `FakeVolumeControl` unmutes on a step too (seam 1 test).
 
 Verified so far: all tests; with the Device daemon and the Tray app running on this machine, the Windows adapter found the default output device and read its Volume (50 %, not muted) at start, and the session sent it. Not yet verified by hand: the dial changing the real Volume, a change made in Windows reaching the Simulator, mute shown for real, and switching the default output device (needs someone to switch it in Windows). The look of the Volume indicator in the Simulator window has not been checked either; only its presence and level are tested. The Car Thing's dial events are mapped in 12. The first box (interface, fake and Windows adapter) stays open until the adapter's setting and change events are verified by hand; the interface and the fake are done.
+- 2026-12-06: verified by hand by the user. The dial sets the master volume of the Windows default playback device (role Console, `windows_volume/core_audio.rs`), the same value as the taskbar's speaker slider. Windows shows its volume flyout only for hardware volume keys, not when a program sets the volume, so no flyout appears; the taskbar slider moves. Closed.

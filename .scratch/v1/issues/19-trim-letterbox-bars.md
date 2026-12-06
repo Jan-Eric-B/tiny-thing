@@ -4,13 +4,13 @@
 
 **Blocked by:** 05
 
-**Status:** in-progress
+**Status:** done
 
 - [x] Artwork pipeline: before scaling, trim rows and columns at the edges that are one uniform color (near-black and also other solid colors, within a small tolerance for compression noise)
 - [x] Trims only clear bars: a minimum bar width (for example 4 % of the side), the same on both sides within a tolerance, and never more than leaves a sensible picture (for example at least 30 % of the side); otherwise the image is used as it is
 - [x] Tests on images: a Shorts-style 16:9 image with a 9:16 picture in the middle is cropped to the picture; a letterboxed 4:3 image is cropped top and bottom; a cover with a genuinely dark edge (a black cover, a dark photo with a light center) is not cropped; noise in the bars within the tolerance still trims
 - [x] The Artwork id still identifies the content as received (so the cache and "ask only for what the Device lacks" behave as before)
-- [ ] Verified by hand with a YouTube Short in the browser
+- [x] Verified by hand with a YouTube Short in the browser
 
 ## Comments
 
@@ -29,3 +29,4 @@
 - Seen while testing: a non-square cover that is mostly one color with a picture of at least 30 % of each side in the middle is trimmed to that picture; that follows the ticket's rule.
 
 Not verified by hand yet: a YouTube Short in the browser (the last item above). Only tests ran.
+- 2026-12-06: verified by hand by the user: Shorts with black bars show without them. Known limitation, accepted by the user: some Shorts get artwork where the bars are a blurred, zoomed copy of the video itself instead of a flat color; that is not a Bar (not uniform), so it is not trimmed. Telling a blurred fill from picture content would need image analysis that could cut real content; not planned. Closed.
