@@ -15,3 +15,4 @@
 ## Comments
 
 - 2026-12-06 (from the ticket 12 review): the Device app binary is about 33 MB, 20 MB of it the embedded fonts (Inter and Noto Sans CJK), which never change between releases. Every App update would resend them, and with rollback the app partition (bandaid, 192 MB) holds at least two copies plus the staged update. Decide before building the package format: keep the fonts embedded, or move them into the read-only TinyThing OS image and memory-map them at run time (App updates about 13 MB, fonts then follow OS updates).
+- 2026-12-06, decided by the user: the fonts move into the read-only TinyThing OS image, and the Device app memory-maps them at run time; the Simulator loads them from the repo. App updates then carry only the program (about 13 MB), and fonts change only with an OS update.
