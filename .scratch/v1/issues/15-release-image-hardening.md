@@ -11,3 +11,7 @@
 - [ ] Tray app updater key generated and stored the same way
 - [ ] A Device update signed with a different key is refused by the release image (verified on the real Device)
 - [ ] Documented how to switch a Device between dev and release images
+
+## Comments
+
+- 2026-12-06, from ticket 13 (P1): the release image must not trust the dev App update key (`app_package::DEV_PUBLIC_KEY`, `keys/dev/app-update.pub`, whose secret half is committed). Check it in the image build (no `.pub` in `/usr/share/tinything/update-keys/` equal to it) or in the Device daemon of release builds (refuse to start, or drop the key, when it is among the trusted keys).

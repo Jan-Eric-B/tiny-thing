@@ -279,8 +279,7 @@ mod tests {
             daemon_version: SoftwareVersion::new(0, 3, 1),
             status: protocol::DeviceStatus {
                 app_version: app,
-                os: None,
-                slot: None,
+                ..protocol::DeviceStatus::default()
             },
         };
         let (state_sender, state) = watch::channel(ConnectionState::Connected);

@@ -5,11 +5,15 @@
 
 use protocol::local::{AppMessage, DaemonMessage};
 use protocol::{
+    AppIdentity, AppUpdateState, FallbackReason, OsIdentity, OsUpdateState, PackageHead,
+    RefusedReason, RollbackReason, Sha256Hash, UpdateChunk, UpdatePart, UpdateStatus,
+};
+use protocol::{
     Artwork, ArtworkId, Backlight, Brightness, Clock, CrashReport, DateText, DeviceMessage,
-    DeviceSettings, DeviceStatus, DimDelay, DimWhenIdle, Handshake, HourCycle, Image, InputAction,
-    LogsPart, MessageReader, MessageWriter, NowPlaying, PROTOCOL_VERSION, Percent, PlaybackRate,
-    PlaybackState, Progress, ProtocolVersion, Rgb, RgbPixels, ScreenOff, ScreenOffDelay, Slot,
-    SoftwareVersion, TrayMessage, UtcOffset, Volume,
+    DeviceSettings, DeviceStatus, DimDelay, DimWhenIdle, Exchanged, Handshake, HourCycle, Image,
+    InputAction, LogsPart, MessageReader, MessageWriter, NowPlaying, Percent, PlaybackRate,
+    PlaybackState, Progress, Rgb, RgbPixels, ScreenOff, ScreenOffDelay, Slot, SoftwareVersion,
+    TrayMessage, UtcOffset, Volume,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -139,6 +143,7 @@ fn tray_message_samples() -> Vec<TrayMessage> {
             | TrayMessage::Clock(_)
             | TrayMessage::Settings(_)
             | TrayMessage::RequestLogs
+            | TrayMessage::Update(_)
             | TrayMessage::Heartbeat => {}
         }
     }
@@ -200,6 +205,17 @@ fn tray_message_samples() -> Vec<TrayMessage> {
         TrayMessage::Settings(settings()),
         TrayMessage::Settings(DeviceSettings::default()),
         TrayMessage::RequestLogs,
+        TrayMessage::Update(UpdatePart::BeginApp(
+            PackageHead::new(b"TTAPP\0\0\x01 signed head".to_vec()).unwrap(),
+        )),
+        TrayMessage::Update(UpdatePart::BeginOs(
+            PackageHead::new(vec![0xA5; 64 * 1024]).unwrap(),
+        )),
+        TrayMessage::Update(UpdatePart::Chunk(
+            UpdateChunk::new(vec![0x7F; 64 * 1024]).unwrap(),
+        )),
+        TrayMessage::Update(UpdatePart::Chunk(UpdateChunk::new(Vec::new()).unwrap())),
+        TrayMessage::Update(UpdatePart::End),
         TrayMessage::Heartbeat,
     ];
     samples.iter().for_each(covered);
@@ -222,11 +238,67 @@ fn device_message_samples() -> Vec<DeviceMessage> {
         .collect();
     samples.push(DeviceMessage::MissingArtwork(ArtworkId(42)));
     samples.push(DeviceMessage::Status(DeviceStatus::default()));
-    samples.push(DeviceMessage::Status(DeviceStatus {
-        app_version: Some(SoftwareVersion::new(0, 3, 1)),
-        os: Some(SoftwareVersion::new(1, 2, 3)),
+    let known = UpdateStatus {
+        installed_app: Some(AppIdentity {
+            version: SoftwareVersion::new(0, 3, 1),
+            sha256: Sha256Hash([0xC3; 32]),
+        }),
+        os: Some(OsIdentity {
+            version: SoftwareVersion::new(1, 2, 3),
+            sha256: Some(Sha256Hash([0x3C; 32])),
+        }),
         slot: Some(Slot::B),
-    }));
+        ..UpdateStatus::default()
+    };
+    let new = SoftwareVersion::new(0, 4, 0);
+    let app_updates = [
+        AppUpdateState::Idle,
+        AppUpdateState::Receiving,
+        AppUpdateState::Trial { version: new },
+        AppUpdateState::Refused {
+            reason: RefusedReason::BadSignature,
+        },
+        AppUpdateState::Refused {
+            reason: RefusedReason::Unknown(250),
+        },
+        AppUpdateState::RolledBack {
+            version: new,
+            reason: RollbackReason::Crashed,
+        },
+    ];
+    let os_updates = [
+        OsUpdateState::Receiving,
+        OsUpdateState::Installed { version: new },
+        OsUpdateState::Trial { version: new },
+        OsUpdateState::Confirmed { version: new },
+        OsUpdateState::Refused {
+            reason: RefusedReason::Unsupported,
+        },
+        OsUpdateState::FellBack {
+            version: new,
+            reason: FallbackReason::NeverConfirmed,
+        },
+    ];
+    let statuses = app_updates
+        .into_iter()
+        .map(|app_update| UpdateStatus {
+            app_update,
+            ..known
+        })
+        .chain(os_updates.into_iter().map(|os_update| UpdateStatus {
+            os_update,
+            os: Some(OsIdentity {
+                version: SoftwareVersion::new(1, 0, 0),
+                sha256: None,
+            }),
+            ..known
+        }));
+    for update in statuses {
+        samples.push(DeviceMessage::Status(DeviceStatus {
+            app_version: Some(SoftwareVersion::new(0, 3, 1)),
+            update,
+        }));
+    }
     samples.push(DeviceMessage::Logs(LogsPart::Text(String::new())));
     samples.push(DeviceMessage::Logs(LogsPart::Text(
         "2026-11-29T10:00:00Z  INFO device_daemon: listening\n[app] up\n".to_owned(),
@@ -288,7 +360,8 @@ fn app_message_samples() -> Vec<AppMessage> {
             AppMessage::Input(_)
             | AppMessage::Version(_)
             | AppMessage::Backlight(_)
-            | AppMessage::Log(_) => {}
+            | AppMessage::Log(_)
+            | AppMessage::Drawn => {}
         }
     }
     let mut samples: Vec<AppMessage> = all_input_actions()
@@ -304,6 +377,7 @@ fn app_message_samples() -> Vec<AppMessage> {
         "2026-11-29T10:00:00Z  WARN device_app: no Artwork".to_owned(),
     ));
     samples.push(AppMessage::Log(String::new()));
+    samples.push(AppMessage::Drawn);
     samples.iter().for_each(covered);
     samples
 }
@@ -357,14 +431,8 @@ async fn app_messages_round_trip() {
 
 #[tokio::test]
 async fn both_sides_learn_the_other_sides_handshake() {
-    let tray = Handshake {
-        protocol_version: PROTOCOL_VERSION,
-        software_version: SoftwareVersion::new(1, 2, 3),
-    };
-    let device = Handshake {
-        protocol_version: PROTOCOL_VERSION,
-        software_version: SoftwareVersion::new(4, 5, 6),
-    };
+    let tray = Handshake::current(SoftwareVersion::new(1, 2, 3));
+    let device = Handshake::current(SoftwareVersion::new(4, 5, 6));
     let (tray_stream, device_stream) = tokio::io::duplex(1024);
     let (tray_read, tray_write) = tokio::io::split(tray_stream);
     let (device_read, device_write) = tokio::io::split(device_stream);
@@ -378,20 +446,8 @@ async fn both_sides_learn_the_other_sides_handshake() {
         device.exchange(&mut device_reader, &mut device_writer),
     );
 
-    assert_eq!(seen_by_tray.unwrap(), device);
-    assert_eq!(seen_by_device.unwrap(), tray);
-}
-
-#[test]
-fn the_handshake_encoding_keeps_the_protocol_version_first() {
-    // Pinned bytes: a peer of any release reads the protocol version from the
-    // front of the Handshake, so reordering its fields breaks every mismatch
-    // report. Each number is one postcard varint byte.
-    let handshake = Handshake {
-        protocol_version: ProtocolVersion(7),
-        software_version: SoftwareVersion::new(1, 2, 3),
-    };
-    assert_eq!(postcard::to_allocvec(&handshake).unwrap(), [7, 1, 2, 3]);
+    assert_eq!(seen_by_tray.unwrap(), Exchanged::Session(device));
+    assert_eq!(seen_by_device.unwrap(), Exchanged::Session(tray));
 }
 
 #[test]

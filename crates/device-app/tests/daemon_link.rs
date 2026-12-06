@@ -267,3 +267,111 @@ async fn a_device_daemon_that_comes_back_hears_the_backlight_again() {
         AppMessage::Backlight(Backlight::On(Brightness::new(20).unwrap()))
     );
 }
+
+/// Starts the link to a stand-in Device daemon with the UI's first-frame
+/// flag `drawn`, and accepts its first connection.
+async fn linked_with_drawn(
+    drawn: watch::Receiver<bool>,
+    backlight: watch::Receiver<Backlight>,
+) -> (
+    TcpListener,
+    MessageReader<tokio::net::tcp::OwnedReadHalf, AppMessage>,
+    MessageWriter<tokio::net::tcp::OwnedWriteHalf, DaemonMessage>,
+) {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let (actions, pending_actions) = mpsc::channel(8);
+    let (_, no_lines) = mpsc::channel(1);
+    tokio::spawn({
+        let address = listener.local_addr().unwrap();
+        async move {
+            // Keeps the action channel's sender alive for as long as it runs.
+            let _actions = actions;
+            daemon_link::run_with_logs(
+                address,
+                pending_actions,
+                backlight,
+                no_lines,
+                drawn,
+                |_| ControlFlow::Continue(()),
+            )
+            .await;
+        }
+    });
+    let (read, write) = listener.accept().await.unwrap().0.into_split();
+    (
+        listener,
+        MessageReader::new(read),
+        MessageWriter::new(write),
+    )
+}
+
+#[tokio::test]
+async fn drawn_goes_out_once_right_after_the_first_frame() {
+    let (drawn, drawn_receiver) = watch::channel(false);
+    let (backlight, receiver) = watch::channel(Backlight::Off);
+    let (_listener, mut reader, _writer) = linked_with_drawn(drawn_receiver, receiver).await;
+    assert_eq!(
+        next_message(&mut reader).await,
+        AppMessage::Version(device_app::DEVICE_APP_VERSION)
+    );
+    assert_eq!(
+        next_message(&mut reader).await,
+        AppMessage::Backlight(Backlight::Off)
+    );
+
+    drawn.send_replace(true);
+    assert_eq!(next_message(&mut reader).await, AppMessage::Drawn);
+
+    // Told again, it stays quiet: the next message is the backlight's.
+    drawn.send_replace(true);
+    backlight.send_replace(Backlight::On(Brightness::MAX));
+    assert_eq!(
+        next_message(&mut reader).await,
+        AppMessage::Backlight(Backlight::On(Brightness::MAX))
+    );
+}
+
+#[tokio::test]
+async fn a_connection_after_the_first_frame_hears_drawn_at_once() {
+    let (_drawn, drawn_receiver) = watch::channel(true);
+    let (_backlight, receiver) = watch::channel(Backlight::Off);
+    let (_listener, mut reader, _writer) = linked_with_drawn(drawn_receiver, receiver).await;
+
+    assert_eq!(
+        next_message(&mut reader).await,
+        AppMessage::Version(device_app::DEVICE_APP_VERSION)
+    );
+    assert_eq!(next_message(&mut reader).await, AppMessage::Drawn);
+    assert_eq!(
+        next_message(&mut reader).await,
+        AppMessage::Backlight(Backlight::Off)
+    );
+}
+
+#[tokio::test]
+async fn a_device_daemon_that_comes_back_hears_drawn_again() {
+    let (drawn, drawn_receiver) = watch::channel(false);
+    let (_backlight, receiver) = watch::channel(Backlight::Off);
+    let (listener, mut first, first_writer) = linked_with_drawn(drawn_receiver, receiver).await;
+    next_message(&mut first).await;
+    next_message(&mut first).await;
+    drawn.send_replace(true);
+    assert_eq!(next_message(&mut first).await, AppMessage::Drawn);
+    drop((first, first_writer));
+
+    let (read, _write) = tokio::time::timeout(PATIENCE, listener.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+        .into_split();
+    let mut second = MessageReader::<_, AppMessage>::new(read);
+
+    assert_eq!(
+        next_message(&mut second).await,
+        AppMessage::Version(device_app::DEVICE_APP_VERSION)
+    );
+    assert_eq!(next_message(&mut second).await, AppMessage::Drawn);
+}

@@ -13,6 +13,12 @@
 //! second, so that each side notices when the other is gone ([`Silence`]).
 //! The Device daemon and the Device app talk over a local socket with the
 //! messages in [`local`].
+//!
+//! When the two sides of a Handshake speak different protocol versions, no
+//! session starts, but both may go on with the update channel: a small,
+//! frozen protocol of its own ([`TrayUpdateMessage`], [`DeviceUpdateMessage`])
+//! that still carries Device updates, so a newer Tray app can always update an
+//! older Device (ADR-0009).
 
 mod aged;
 mod artwork;
@@ -27,6 +33,7 @@ mod percent;
 mod progress;
 mod settings;
 mod status;
+mod update_channel;
 mod version;
 
 pub use aged::Aged;
@@ -39,7 +46,7 @@ pub use clock::{
     UtcOffset,
 };
 pub use frame::{FrameError, MAX_FRAME_LEN, MessageReader, MessageWriter};
-pub use handshake::{HANDSHAKE_TIMEOUT, Handshake, HandshakeError};
+pub use handshake::{Exchanged, HANDSHAKE_TIMEOUT, Handshake, HandshakeError, MismatchedPeer};
 pub use heartbeat::{HEARTBEAT_INTERVAL, SILENT_INTERVALS, Silence, heartbeats};
 pub use logs::{
     CrashReport, CrashReportError, DeviceLogs, LogsAssembler, LogsError, LogsPart, LogsPartTooLong,
@@ -53,8 +60,14 @@ pub use settings::{
     Backlight, Brightness, BrightnessError, DeviceSettings, DimDelay, DimWhenIdle, Minutes,
     MinutesError, ScreenOff, ScreenOffDelay, Stepped, SteppedError,
 };
-pub use status::{DeviceStatus, Slot};
-pub use version::{PROTOCOL_VERSION, ProtocolVersion, SoftwareVersion};
+pub use status::DeviceStatus;
+pub use update_channel::{
+    AppIdentity, AppUpdateState, DeviceUpdateMessage, FIRST_WITH_UPDATE_CHANNEL, FallbackReason,
+    MAX_PACKAGE_HEAD, MAX_UPDATE_CHUNK, OsIdentity, OsUpdateState, PackageHead, RefusedReason,
+    RollbackReason, Sha256Hash, Slot, TooLong, TrayUpdateMessage, UPDATE_CHANNEL_VERSION,
+    UpdateChannelVersion, UpdateChunk, UpdatePart, UpdateStatus,
+};
+pub use version::{NotASoftwareVersion, PROTOCOL_VERSION, ProtocolVersion, SoftwareVersion};
 
 /// The TCP port the Device daemon listens on for the Tray app.
 pub const DEVICE_PORT: u16 = 47_800;

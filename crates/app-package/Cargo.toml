@@ -1,0 +1,24 @@
+[package]
+name = "app-package"
+description = "The signed Device app package of an App update: its format, its check on the Device, and the packer that builds it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+postcard.workspace = true
+protocol.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

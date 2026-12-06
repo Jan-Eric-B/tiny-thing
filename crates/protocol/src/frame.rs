@@ -44,6 +44,17 @@ impl<R: AsyncRead + Unpin, M> MessageReader<R, M> {
         }
     }
 
+    /// The same stream, read as messages of type `N` from now on. What has
+    /// arrived but not been read yet stays, so nothing the peer sent right
+    /// behind its last message is lost: this is how a connection falls into
+    /// the update channel after a protocol version mismatch (ADR-0009).
+    pub fn retype<N>(self) -> MessageReader<R, N> {
+        MessageReader {
+            frames: self.frames,
+            message: PhantomData,
+        }
+    }
+
     /// The next frame's payload, not yet decoded. Cancel-safe like
     /// [`recv`](Self::recv).
     pub(crate) async fn recv_frame(&mut self) -> Result<Option<BytesMut>, FrameError> {
@@ -84,6 +95,15 @@ impl<W: AsyncWrite + Unpin, M> MessageWriter<W, M> {
     pub fn new(inner: W) -> Self {
         Self {
             frames: FramedWrite::new(inner, FrameCodec),
+            message: PhantomData,
+        }
+    }
+
+    /// The same stream, written as messages of type `N` from now on (see
+    /// [`MessageReader::retype`]).
+    pub fn retype<N>(self) -> MessageWriter<W, N> {
+        MessageWriter {
+            frames: self.frames,
             message: PhantomData,
         }
     }

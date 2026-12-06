@@ -29,6 +29,7 @@ impl Harness {
     /// A window showing "Teardrop" with its Artwork (id 1), the fade it
     /// came with finished.
     fn showing_teardrop() -> Self {
+        device_app::fonts::install_repo_fonts().unwrap();
         i_slint_backend_testing::init_no_event_loop();
         let window = AppWindow::new().unwrap();
         let screen = Screen::new(&window, |_| {});
@@ -572,6 +573,7 @@ fn artwork_that_arrives_before_its_song_leaves_the_song_shown_as_it_is_and_does_
 
 #[test]
 fn the_first_song_waits_for_its_artwork_too() {
+    device_app::fonts::install_repo_fonts().unwrap();
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().unwrap();
     let screen = Screen::new(&window, |_| {});
@@ -590,6 +592,7 @@ fn the_first_song_waits_for_its_artwork_too() {
 
 #[test]
 fn the_first_song_since_start_up_without_artwork_shows_at_once() {
+    device_app::fonts::install_repo_fonts().unwrap();
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().unwrap();
     let screen = Screen::new(&window, |_| {});
@@ -604,6 +607,7 @@ fn the_first_song_since_start_up_without_artwork_shows_at_once() {
 
 #[test]
 fn a_song_without_artwork_after_nothing_playing_waits_for_artwork_of_its_own() {
+    device_app::fonts::install_repo_fonts().unwrap();
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().unwrap();
     let screen = Screen::new(&window, |_| {});

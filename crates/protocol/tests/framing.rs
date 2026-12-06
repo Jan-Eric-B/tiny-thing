@@ -98,16 +98,15 @@ async fn a_payload_that_is_not_a_message_is_an_error() {
 }
 
 fn our_handshake() -> Handshake {
-    Handshake {
-        protocol_version: PROTOCOL_VERSION,
-        software_version: SoftwareVersion::new(0, 1, 0),
-    }
+    Handshake::current(SoftwareVersion::new(0, 1, 0))
 }
 
 #[tokio::test]
 async fn a_handshake_from_another_protocol_version_is_reported_even_if_its_layout_changed() {
-    // A future version may lay out the rest of its Handshake differently; only
-    // the leading protocol version is guaranteed to stay where it is.
+    // Only the leading protocol version is read before the mismatch is known;
+    // even a peer whose Handshake does not hold the frozen prefix after it
+    // (not a TinyThing release) is reported as a mismatch, without an update
+    // channel.
     let future = ProtocolVersion(PROTOCOL_VERSION.0 + 1);
     let mut payload = postcard::to_allocvec(&future).unwrap();
     payload.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);

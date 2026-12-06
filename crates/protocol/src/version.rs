@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::str::FromStr;
 
 /// The version of the wire format. Both sides must speak the same one.
 ///
 /// Bump it on every change to a message's encoding, including added fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ProtocolVersion(pub u16);
 
 /// The protocol version this build speaks.
@@ -23,7 +24,12 @@ pub struct ProtocolVersion(pub u16);
 ///    daemon sends the Device status.
 /// 10: the Tray app asks for the Device's logs and the Device daemon sends
 ///    them in parts; the Device app sends its log lines to the Device daemon.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(10);
+/// 11: the Handshake states the update channel version, and after a protocol
+///    version mismatch both sides go on with the update channel (ADR-0009);
+///    the Tray app sends App and OS updates; the Device status carries the
+///    installed Device app and TinyThing OS, the booted Slot and the state of
+///    both updates; the Device app says when it has drawn its first frame.
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(11);
 
 impl fmt::Display for ProtocolVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -80,5 +86,34 @@ const fn part(text: &str) -> u32 {
 impl fmt::Display for SoftwareVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// Text that is not a [`SoftwareVersion`]: anything but three decimal parts
+/// separated by dots.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0:?} is not a version of the form major.minor.patch")]
+pub struct NotASoftwareVersion(String);
+
+impl FromStr for SoftwareVersion {
+    type Err = NotASoftwareVersion;
+
+    /// Reads `major.minor.patch`, each part decimal digits only (no sign, no
+    /// spaces, no pre-release or build suffix).
+    fn from_str(text: &str) -> Result<Self, NotASoftwareVersion> {
+        let refused = || NotASoftwareVersion(text.to_owned());
+        let decimal = |part: &str| {
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u32>().ok()
+        };
+        let mut parts = text.split('.').map(decimal);
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) => {
+                Ok(Self::new(major, minor, patch))
+            }
+            _ => Err(refused()),
+        }
     }
 }

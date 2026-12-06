@@ -3,8 +3,8 @@
 use crate::logs::{Answering, LogStream};
 use crate::{Arrived, ArtworkNews, DEVICE_DAEMON_VERSION, State, newest_connection};
 use protocol::{
-    ArtworkId, DeviceMessage, DeviceStatus, FrameError, Handshake, HandshakeError, InputAction,
-    LogsPart, MessageReader, MessageWriter, SILENT_INTERVALS, Silence, TrayMessage,
+    ArtworkId, DeviceMessage, DeviceStatus, Exchanged, FrameError, Handshake, HandshakeError,
+    InputAction, LogsPart, MessageReader, MessageWriter, SILENT_INTERVALS, Silence, TrayMessage,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -56,9 +56,18 @@ async fn handle(
     let (read, write) = stream.into_split();
     let mut reader = MessageReader::new(read);
     let mut writer = MessageWriter::new(write);
-    let tray = Handshake::current(DEVICE_DAEMON_VERSION)
+    let tray = match Handshake::current(DEVICE_DAEMON_VERSION)
         .exchange(&mut reader, &mut writer)
-        .await?;
+        .await?
+    {
+        Exchanged::Session(handshake) => handshake,
+        // Placeholder until the Device daemon serves the update channel
+        // (ticket 13, P4; ADR-0009 says it always must): the connection ends.
+        Exchanged::UpdateChannel(peer) => {
+            tracing::info!(?peer, "update channel asked for (not yet handled)");
+            return Ok(());
+        }
+    };
     tracing::info!(tray_version = %tray.software_version, "Handshake with the Tray app complete");
     let _connected = state.connected();
 
@@ -247,6 +256,11 @@ async fn receive_from_tray(
                     // nowhere.
                     let _ = collected.send(stream).await;
                 });
+            }
+            // Placeholder until the Device daemon applies App updates (ticket
+            // 13, P4). Debug level: an App update is a few hundred chunks.
+            TrayMessage::Update(part) => {
+                tracing::debug!(?part, "App update part from the Tray app (not yet handled)");
             }
             // Its arrival is all that counts.
             TrayMessage::Heartbeat => {}

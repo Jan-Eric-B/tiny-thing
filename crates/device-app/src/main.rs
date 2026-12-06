@@ -51,6 +51,14 @@ struct Args {
     /// leaves no report. At most five small files are kept.
     #[arg(long)]
     crash_dir: Option<PathBuf>,
+
+    /// Folder with the font files (Inter and Noto Sans CJK). Without them the
+    /// Device app does not start. With the `device` feature the files are
+    /// memory-mapped and must not change while the Device app runs: the
+    /// default is the read-only OS image; pointing this at a writable folder
+    /// makes keeping it unchanged the operator's job.
+    #[arg(long, default_value = device_app::fonts::DEFAULT_DIR)]
+    fonts: PathBuf,
 }
 
 fn main() -> ExitCode {
@@ -73,7 +81,7 @@ fn main() -> ExitCode {
     tracing::info!(version = %DEVICE_APP_VERSION, "Device app starting");
     let started = Instant::now();
 
-    if let Err(error) = device_app::fonts::install() {
+    if let Err(error) = device_app::fonts::install_from(&args.fonts) {
         tracing::error!(%error, "cannot install the fonts");
         return ExitCode::FAILURE;
     }
@@ -96,7 +104,9 @@ fn main() -> ExitCode {
     };
 
     window.set_draws_overlay(DRAWS_BACKLIGHT_OVERLAY);
-    log_first_frame(started);
+    // Turns true after the first frame, for `Drawn` on every connection.
+    let (drawn, drawn_flag) = watch::channel(false);
+    on_first_frame(started, drawn);
     // READY=1 and the watchdog heartbeat, from this event loop (ticket 20);
     // kept until the window closes.
     let _supervision = supervision::start(&Supervisor::from_environment());
@@ -125,6 +135,7 @@ fn main() -> ExitCode {
                 pending_actions,
                 backlight,
                 log_lines,
+                drawn_flag,
                 messages,
             );
         });
@@ -156,13 +167,17 @@ fn main() -> ExitCode {
 /// after the timers of its first round, so a callback queued from one of them
 /// runs after the first frame. `READY=1` does not wait for this
 /// ([`supervision::start`]).
-fn log_first_frame(started: Instant) {
+///
+/// Then sets `drawn`, so the Device daemon hears
+/// [`AppMessage::Drawn`](protocol::local::AppMessage::Drawn).
+fn on_first_frame(started: Instant, drawn: watch::Sender<bool>) {
     slint::Timer::single_shot(Duration::ZERO, move || {
         let queued = slint::invoke_from_event_loop(move || {
             tracing::info!(
                 after_ms = started.elapsed().as_millis(),
                 "first frame drawn"
             );
+            drawn.send_replace(true);
         });
         if let Err(error) = queued {
             tracing::warn!(%error, "cannot log the first frame");
@@ -176,6 +191,7 @@ fn run_link(
     actions: mpsc::Receiver<InputAction>,
     backlight: watch::Receiver<Backlight>,
     log_lines: mpsc::Receiver<String>,
+    drawn: watch::Receiver<bool>,
     messages: mpsc::UnboundedSender<DaemonMessage>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -193,6 +209,7 @@ fn run_link(
         actions,
         backlight,
         log_lines,
+        drawn,
         |message| match messages.send(message) {
             Ok(()) => ControlFlow::Continue(()),
             // The UI has shut down.

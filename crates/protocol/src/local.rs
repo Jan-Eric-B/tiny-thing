@@ -8,13 +8,38 @@
 //! (an independent rollback of one of them, say) fails to read a new
 //! [`DaemonMessage`] variant, and the local socket drops and reconnects until
 //! it is the same version again. The same gap let v8's Clock do the same. No
-//! fix for now.
+//! fix on the socket itself; a Device app package states the
+//! [`LOCAL_PROTOCOL_VERSION`] it was built with, and the Device daemon refuses
+//! an App update with another one.
 
 use crate::{
     Artwork, ArtworkId, Backlight, Clock, DeviceSettings, InputAction, NowPlaying, SoftwareVersion,
     Volume,
 };
 use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// The version of the messages in this module, apart from the protocol
+/// version between the Tray app and the Device daemon, so that an App update
+/// still fits a Device daemon after a change that touched only that
+/// connection. Bump it on every change to the encoding of [`DaemonMessage`]
+/// or [`AppMessage`], including the types they carry (such as [`NowPlaying`])
+/// and an appended variant, which an older reader fails on.
+///
+/// 1: as of protocol version 11 (the Device app says when it has drawn).
+pub const LOCAL_PROTOCOL_VERSION: LocalProtocolVersion = LocalProtocolVersion(1);
+
+/// A version of the messages between the Device daemon and the Device app
+/// ([`LOCAL_PROTOCOL_VERSION`]). A Device app package states the one it was
+/// built with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LocalProtocolVersion(pub u32);
+
+impl fmt::Display for LocalProtocolVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 /// A message from the Device daemon to the Device app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +93,13 @@ pub enum AppMessage {
     /// logged and lossy: when the socket is slow or away the Device app
     /// drops lines rather than hold anything up.
     Log(String),
+    /// The Device app has drawn its first frame since it started. Sent once on
+    /// every connection: right after that frame, or at once on a connection
+    /// made later (after a Device daemon restart, say). The Device daemon
+    /// counts it towards the health of a new Device app on trial after an App
+    /// update. Appended last, so a Device app from before it simply never
+    /// sends it.
+    Drawn,
 }
 
 /// The most bytes of one [`AppMessage::Log`] line; the Device app cuts longer

@@ -41,7 +41,11 @@ The Tray app and the Device daemon have completed the handshake and are exchangi
 _Avoid_: Online, paired
 
 **Handshake**:
-The first exchange of a connection, in which both sides state their protocol and software versions. A version mismatch triggers an App update.
+The first exchange of a connection, in which both sides state their protocol version, update channel version and software version. Matching protocol versions start a session; after a mismatch both sides go on with the update channel only. The Device app's version and hash follow right after it in the Device status, and a Device app that differs from the one bundled in the Tray app triggers an App update.
+
+**Update channel**:
+The small part of the protocol that carries Device updates and the Device's update status, frozen from the first release on. It still works between a Tray app and a Device daemon of different protocol versions, so a Device can always be updated.
+_Avoid_: Update mode, fallback protocol
 
 ### Getting software onto the Device
 
@@ -55,6 +59,14 @@ _Avoid_: Push, deploy, flash
 
 **App update**:
 A Device update that replaces only the Device app.
+
+**App update package**:
+One file holding a Device app build and an Ed25519 signature over its manifest (version, target, local protocol version, payload length and SHA-256). A Device takes it only when the signing key is one it trusts.
+_Avoid_: Bundle, image (for this file), update file
+
+**App update key**:
+The Ed25519 key pair that signs App update packages. The dev key is in the repo and only dev images trust it; release images must not trust it. The release key is kept outside the repo.
+_Avoid_: Release key (for the dev key), certificate
 
 **OS update**:
 A Device update that writes a new TinyThing OS into the inactive Slot and switches to it on the next boot.

@@ -75,8 +75,8 @@ impl From<&DeviceInfo> for DeviceInfoView {
         Self {
             daemon_version: Some(info.daemon_version.to_string()),
             app_version: info.status.app_version.map(|version| version.to_string()),
-            os_version: info.status.os.map(|version| version.to_string()),
-            slot: info.status.slot.map(|slot| slot.to_string()),
+            os_version: info.status.update.os.map(|os| os.version.to_string()),
+            slot: info.status.update.slot.map(|slot| slot.to_string()),
         }
     }
 }
@@ -397,8 +397,10 @@ mod tests {
             daemon_version: SoftwareVersion::new(0, 3, 1),
             status: DeviceStatus {
                 app_version: Some(SoftwareVersion::new(0, 3, 2)),
-                os: None,
-                slot: Some(Slot::B),
+                update: protocol::UpdateStatus {
+                    slot: Some(Slot::B),
+                    ..protocol::UpdateStatus::default()
+                },
             },
         };
         let status = StatusView::from_connection(ConnectionState::Connected, Some(&info));

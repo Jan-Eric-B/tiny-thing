@@ -52,6 +52,7 @@ impl Notify for Recording {
 }
 
 fn supervised(every: Option<Duration>) -> (Arc<Recording>, supervision::Supervision) {
+    device_app::fonts::install_repo_fonts().unwrap();
     i_slint_backend_testing::init_no_event_loop();
     let recording = Arc::new(Recording::default());
     let supervision = supervision::start(&Supervisor::new(recording.clone(), every));

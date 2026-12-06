@@ -10,9 +10,9 @@ use crate::device_logs::{AwaitingLogs, LogRequests, SessionLogs};
 use crate::media::{ControlError, MediaSource, NowPlaying, TransportControl};
 use crate::volume::{Step, Volume, VolumeControl, VolumeError};
 use protocol::{
-    ArtworkId, DateText, DeviceMessage, DeviceSettings, FrameError, Handshake, HandshakeError,
-    InputAction, MAX_DATE_TEXT, MAX_DATES, MessageReader, MessageWriter, SILENT_INTERVALS, Silence,
-    TrayMessage,
+    ArtworkId, DateText, DeviceMessage, DeviceSettings, Exchanged, FrameError, Handshake,
+    HandshakeError, InputAction, MAX_DATE_TEXT, MAX_DATES, MessageReader, MessageWriter,
+    PROTOCOL_VERSION, SILENT_INTERVALS, Silence, TrayMessage,
 };
 use std::convert::Infallible;
 use std::io;
@@ -159,9 +159,22 @@ impl Session {
         let (read, write) = stream.into_split();
         let mut reader = MessageReader::new(read);
         let mut writer = MessageWriter::new(write);
-        let device_handshake = Handshake::current(TRAY_APP_VERSION)
+        let device_handshake = match Handshake::current(TRAY_APP_VERSION)
             .exchange(&mut reader, &mut writer)
-            .await?;
+            .await?
+        {
+            Exchanged::Session(handshake) => handshake,
+            // Placeholder until the Tray core drives the update channel
+            // (ticket 13, P5): reported as before, as a mismatch.
+            Exchanged::UpdateChannel(peer) => {
+                tracing::info!(?peer, "update channel offered (not yet handled)");
+                return Err(HandshakeError::ProtocolMismatch {
+                    ours: PROTOCOL_VERSION,
+                    theirs: peer.protocol_version,
+                }
+                .into());
+            }
+        };
         tracing::info!(
             %device,
             device_version = %device_handshake.software_version,

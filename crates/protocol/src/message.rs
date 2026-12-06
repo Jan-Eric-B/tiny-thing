@@ -1,4 +1,7 @@
-use crate::{Artwork, ArtworkId, Clock, DeviceSettings, DeviceStatus, LogsPart, Percent, Progress};
+use crate::{
+    Artwork, ArtworkId, Clock, DeviceSettings, DeviceStatus, LogsPart, Percent, Progress,
+    UpdatePart,
+};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -96,6 +99,11 @@ pub enum TrayMessage {
     /// The Tray app asks for the Device's logs, for Save diagnostics. The
     /// Device answers with [`DeviceMessage::Logs`].
     RequestLogs,
+    /// A part of a Device update: the same parts as over the update channel
+    /// after a protocol version mismatch (ADR-0009). Sent last in the Tray
+    /// app's sending loop, so the heartbeats go out between the chunks; the
+    /// outcome shows in the Device status.
+    Update(UpdatePart),
     /// The Tray app is still there ([`heartbeats`](crate::heartbeats)).
     Heartbeat,
 }

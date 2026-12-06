@@ -20,6 +20,7 @@ fn shows_hint(window: &AppWindow) -> bool {
 }
 
 fn screen() -> (AppWindow, Screen) {
+    device_app::fonts::install_repo_fonts().unwrap();
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().unwrap();
     let screen = Screen::new(&window, |_| {});

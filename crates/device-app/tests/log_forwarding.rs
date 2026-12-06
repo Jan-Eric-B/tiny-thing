@@ -99,6 +99,7 @@ async fn lines_logged_before_the_connection_reach_the_device_daemon_once_it_is_t
         pending_actions,
         watch::channel(Backlight::default()).1,
         lines,
+        watch::channel(false).1,
         |_| ControlFlow::Continue(()),
     ));
     let (stream, _) = listener.accept().await.unwrap();

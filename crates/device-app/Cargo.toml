@@ -13,21 +13,24 @@ default = ["simulator"]
 simulator = ["slint/backend-winit", "slint/renderer-femtovg", "slint/renderer-software", "slint/accessibility"]
 # The real Device: straight to the display through DRM/KMS with the software
 # renderer, input read from evdev. Build it without the default features.
-device = ["slint/backend-linuxkms", "slint/renderer-software", "dep:fontique", "dep:libc"]
+device = ["slint/backend-linuxkms", "slint/renderer-software", "dep:fontique", "dep:libc", "dep:memmap2"]
 
 [dependencies]
 clap.workspace = true
 device-crash.workspace = true
 device-watchdog.workspace = true
+# Maps the font files on the Device instead of reading them (src/fonts/map.rs).
+memmap2 = { workspace = true, optional = true }
 protocol.workspace = true
-# Installs the built-in fonts (src/fonts.rs); pinned to fontique 0.12.
+# Installs the fonts (src/fonts.rs); pinned to fontique 0.12.
 slint = { workspace = true, features = ["unstable-fontique-012"] }
+thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # Only so that Slint's font library opens fontconfig at run time instead of
 # linking it: the Device has no fontconfig, and the static musl build cannot
-# link it. The built-in fonts never ask for it.
+# link it. The fonts from the font folder never ask for it.
 fontique = { workspace = true, features = ["fontconfig-dlopen"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -38,6 +41,7 @@ slint-build.workspace = true
 
 [dev-dependencies]
 i-slint-backend-testing.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

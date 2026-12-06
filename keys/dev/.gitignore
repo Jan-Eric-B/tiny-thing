@@ -1,0 +1,3 @@
+# The dev App update key is committed on purpose (ticket 13): only dev
+# images trust it. Release keys never live in the repo.
+!app-update.key

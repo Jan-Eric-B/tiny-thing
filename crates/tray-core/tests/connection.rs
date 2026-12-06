@@ -269,6 +269,8 @@ async fn a_failed_handshake_is_tried_again() {
         let (read, write) = stream.into_split();
         let theirs = Handshake {
             protocol_version: ProtocolVersion(u16::MAX),
+            // No update channel either: the Handshake fails (ADR-0009).
+            update_channel: protocol::UpdateChannelVersion(0),
             software_version: SoftwareVersion::new(9, 0, 0),
         };
         let _mismatch = theirs

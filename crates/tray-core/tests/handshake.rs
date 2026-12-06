@@ -48,6 +48,8 @@ async fn the_tray_core_reports_a_device_speaking_another_protocol_version() {
         let mut writer = MessageWriter::<_, DeviceMessage>::new(write);
         let theirs = Handshake {
             protocol_version: other_protocol_version(),
+            // No update channel either: nothing can go on (ADR-0009).
+            update_channel: protocol::UpdateChannelVersion(0),
             software_version: SoftwareVersion::new(9, 0, 0),
         };
         theirs.exchange(&mut reader, &mut writer).await
@@ -58,7 +60,7 @@ async fn the_tray_core_reports_a_device_speaking_another_protocol_version() {
     assert!(
         matches!(
             &result,
-            Err(ConnectError::Handshake(HandshakeError::ProtocolMismatch { ours, theirs }))
+            Err(ConnectError::Handshake(HandshakeError::ProtocolMismatch { ours, theirs, .. }))
                 if *ours == PROTOCOL_VERSION && *theirs == other_protocol_version()
         ),
         "{:?}",
@@ -106,13 +108,15 @@ async fn the_device_daemon_refuses_a_tray_app_speaking_another_protocol_version(
     let mut writer = MessageWriter::<_, TrayMessage>::new(write);
     let theirs = Handshake {
         protocol_version: other_protocol_version(),
+        // No update channel either: nothing can go on (ADR-0009).
+        update_channel: protocol::UpdateChannelVersion(0),
         software_version: SoftwareVersion::new(9, 0, 0),
     };
     let result = theirs.exchange(&mut reader, &mut writer).await;
     assert!(
         matches!(
             result,
-            Err(HandshakeError::ProtocolMismatch { ours, theirs })
+            Err(HandshakeError::ProtocolMismatch { ours, theirs, .. })
                 if ours == other_protocol_version() && theirs == PROTOCOL_VERSION
         ),
         "the Device daemon must state its own version: {result:?}"

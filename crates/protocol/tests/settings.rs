@@ -8,8 +8,8 @@
 use protocol::local::{AppMessage, DaemonMessage};
 use protocol::{
     Backlight, Brightness, BrightnessError, DeviceMessage, DeviceSettings, DeviceStatus, DimDelay,
-    DimWhenIdle, MessageReader, MessageWriter, MinutesError, Percent, ScreenOff, ScreenOffDelay,
-    Slot, SoftwareVersion, Stepped, SteppedError, TrayMessage,
+    DimWhenIdle, MessageReader, MessageWriter, MinutesError, OsIdentity, Percent, ScreenOff,
+    ScreenOffDelay, Slot, SoftwareVersion, Stepped, SteppedError, TrayMessage, UpdateStatus,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -166,8 +166,14 @@ async fn device_status_survives_the_trip_with_every_field_known_or_not() {
     let unknown = DeviceMessage::Status(DeviceStatus::default());
     let known = DeviceMessage::Status(DeviceStatus {
         app_version: Some(SoftwareVersion::new(0, 3, 1)),
-        os: Some(SoftwareVersion::new(1, 2, 3)),
-        slot: Some(Slot::B),
+        update: UpdateStatus {
+            os: Some(OsIdentity {
+                version: SoftwareVersion::new(1, 2, 3),
+                sha256: None,
+            }),
+            slot: Some(Slot::B),
+            ..UpdateStatus::default()
+        },
     });
 
     assert_eq!(round_trip::<_, DeviceMessage>(&unknown).await, unknown);

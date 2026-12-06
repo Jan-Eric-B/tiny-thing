@@ -42,7 +42,17 @@ pub async fn run(
 ) {
     // A closed queue: no log lines to send.
     let (_, no_lines) = mpsc::channel(1);
-    run_with_logs(address, actions, backlight, no_lines, on_message).await;
+    // A UI that has not drawn and never will: no `Drawn`.
+    let (_, never_drawn) = watch::channel(false);
+    run_with_logs(
+        address,
+        actions,
+        backlight,
+        no_lines,
+        never_drawn,
+        on_message,
+    )
+    .await;
 }
 
 /// Like [`run`], and sends the Device daemon every log line from `log_lines`
@@ -50,11 +60,17 @@ pub async fn run(
 /// order. Lines that wait while there is no connection are sent once there
 /// is one (the queue is bounded, so the newest ones are dropped when it fills
 /// up). A queue that closes just stops sending lines.
+///
+/// `drawn` turns true once the UI has drawn its first frame. On every
+/// connection the Device daemon hears [`AppMessage::Drawn`] once: right
+/// after the version if the first frame is already drawn, else as soon as it
+/// is.
 pub async fn run_with_logs(
     address: SocketAddr,
     mut actions: mpsc::Receiver<InputAction>,
     mut backlight: watch::Receiver<Backlight>,
     mut log_lines: mpsc::Receiver<String>,
+    mut drawn: watch::Receiver<bool>,
     mut on_message: impl FnMut(DaemonMessage) -> ControlFlow<()>,
 ) {
     loop {
@@ -67,6 +83,7 @@ pub async fn run_with_logs(
                     &mut actions,
                     &mut backlight,
                     &mut log_lines,
+                    &mut drawn,
                     &mut on_message,
                 )
                 .await
@@ -107,29 +124,36 @@ async fn handle(
     actions: &mut mpsc::Receiver<InputAction>,
     backlight: &mut watch::Receiver<Backlight>,
     log_lines: &mut mpsc::Receiver<String>,
+    drawn: &mut watch::Receiver<bool>,
     on_message: &mut impl FnMut(DaemonMessage) -> ControlFlow<()>,
 ) -> Result<ControlFlow<()>, FrameError> {
     let (read, write) = stream.into_split();
     let mut reader = MessageReader::new(read);
     let mut writer = MessageWriter::new(write);
     tokio::select! {
-        result = send_to_daemon(&mut writer, actions, backlight, log_lines) => result,
+        result = send_to_daemon(&mut writer, actions, backlight, log_lines, drawn) => result,
         result = receive_from_daemon(&mut reader, on_message) => result,
     }
 }
 
-/// Sends the version and the current backlight, then every input action, in
-/// order, every change of the backlight and every log line, until `actions`
-/// closes (`Break`).
+/// Sends the version, `Drawn` if the first frame is drawn, and the current
+/// backlight, then every input action, in order, every change of the
+/// backlight, every log line and `Drawn` once the first frame is drawn,
+/// until `actions` closes (`Break`).
 async fn send_to_daemon(
     writer: &mut MessageWriter<OwnedWriteHalf, AppMessage>,
     actions: &mut mpsc::Receiver<InputAction>,
     backlight: &mut watch::Receiver<Backlight>,
     log_lines: &mut mpsc::Receiver<String>,
+    drawn: &mut watch::Receiver<bool>,
 ) -> Result<ControlFlow<()>, FrameError> {
     writer
         .send(&AppMessage::Version(DEVICE_APP_VERSION))
         .await?;
+    let mut drawn_sent = *drawn.borrow_and_update();
+    if drawn_sent {
+        writer.send(&AppMessage::Drawn).await?;
+    }
     // Marked changed, so the current backlight goes out first.
     backlight.mark_changed();
     loop {
@@ -148,6 +172,13 @@ async fn send_to_daemon(
             // A closed queue disables this branch: nothing more to send.
             Some(line) = log_lines.recv() => {
                 writer.send(&AppMessage::Log(line)).await?;
+            }
+            // Once per connection; a closed channel disables this branch.
+            Ok(()) = drawn.changed(), if !drawn_sent => {
+                if *drawn.borrow_and_update() {
+                    writer.send(&AppMessage::Drawn).await?;
+                    drawn_sent = true;
+                }
             }
         }
     }

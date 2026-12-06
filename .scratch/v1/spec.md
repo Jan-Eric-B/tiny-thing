@@ -129,7 +129,7 @@ The decisions and their reasons that are expensive to reverse are recorded as AD
 
 - Plain TCP, each message length-prefixed and serialized with postcard. Dev builds log every message in readable form.
 - The Device daemon listens on a fixed address on its USB network interface; the Tray app connects (ADR-0003). No pairing or password.
-- Handshake first: protocol version, Tray app version, Device app version, TinyThing OS version, active Slot. A Device app version different from the one bundled in the Tray app triggers an App update right after the Handshake.
+- Handshake first: protocol version, update channel version and software version of each side. Right after it the Device daemon reports the Device status (Device app version and hash, TinyThing OS version, active Slot); a Device app that differs from the one bundled in the Tray app triggers an App update. After a protocol mismatch both sides go on with the frozen update channel only (ADR-0009).
 - Heartbeat every 1 s in both directions; a connection with 3 s of silence is dead.
 - Tray app to Device: Now Playing (title, artist, duration, position with a timestamp, playing or paused, Artwork id), Artwork and Backdrop images, Accent color, Volume level, time and time zone, settings that affect the Device (brightness, dimming, idle rules), update payloads.
 - Device to Tray app: input actions (play/pause, previous, next, seek to position, Volume step or level), Device status (versions, Slot, health), log bundles on request.

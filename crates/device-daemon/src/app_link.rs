@@ -169,6 +169,10 @@ async fn receive_from_app(
             }
             AppMessage::Backlight(requested) => backlight.apply(requested),
             AppMessage::Log(line) => state.logs.push_app_line(&line),
+            // Placeholder until the App update's trial uses it (ticket 13, P4).
+            AppMessage::Drawn => {
+                tracing::info!("Device app drew its first frame (not yet handled)")
+            }
             AppMessage::Input(action) => {
                 tracing::debug!(?action, "input action from the Device app");
                 if inputs.send(action).is_err() {

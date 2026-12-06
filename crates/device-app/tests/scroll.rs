@@ -20,6 +20,7 @@ const NOTCH: f32 = 60.0;
 /// Scrolls `notches` wheel notches (negative is towards you) in `events`
 /// equal scroll events, and returns the input actions they sent.
 fn scroll(notches: f32, events: u16) -> Vec<InputAction> {
+    device_app::fonts::install_repo_fonts().unwrap();
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().unwrap();
     let sent = Rc::new(RefCell::new(Vec::new()));
