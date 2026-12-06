@@ -30,3 +30,4 @@
 
 Not verified by hand yet: a YouTube Short in the browser (the last item above). Only tests ran.
 - 2026-12-06: verified by hand by the user: Shorts with black bars show without them. Known limitation, accepted by the user: some Shorts get artwork where the bars are a blurred, zoomed copy of the video itself instead of a flat color; that is not a Bar (not uniform), so it is not trimmed. Telling a blurred fill from picture content would need image analysis that could cut real content; not planned. Closed.
+- 2026-12-06, idea from the user (not planned yet): make trimming Bars optional, a switch in the Settings window (default on). Also test later with Instagram Reels and TikTok in the browser, whose artwork may come with bars or a blurred fill like some Shorts.
