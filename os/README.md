@@ -7,6 +7,8 @@ The Yocto build of TinyThing OS: the `meta-superbird` hardware layer from [the T
 | Image recipe | [meta-tinything/recipes-core/images/tinything-dev-image.bb](meta-tinything/recipes-core/images/tinything-dev-image.bb) |
 | Distro (hostname, USB gadget names) | [meta-tinything/conf/distro/tinything.conf](meta-tinything/conf/distro/tinything.conf) |
 | What is on the image | [packagegroup-tinything-runtime.bb](meta-tinything/recipes-core/packagegroups/packagegroup-tinything-runtime.bb) |
+| Device daemon and Device app, their systemd units | [meta-tinything/recipes-tinything/tinything-device/](meta-tinything/recipes-tinything/tinything-device/) |
+| Fixed USB network address (10.42.1.2) | [superbird-usb-gadget_%.bbappend](meta-tinything/recipes-core/superbird-usb-gadget/superbird-usb-gadget_%25.bbappend) |
 | Build, backup and flash commands | [Justfile](Justfile) |
 | Pinned tool versions | [scripts/host-setup.sh](scripts/host-setup.sh) |
 
@@ -69,6 +71,7 @@ Then on the VM, from `~/tiny-thing/os`: `just ssh-key`. That copies the public h
 On the VM, from `~/tiny-thing/os`:
 
 ```bash
+just device-binaries    # Device daemon and Device app, see "Device binaries" below
 just build              # first build: many hours; later builds reuse sstate
 just check-no-chromium  # ADR-0007
 ```
@@ -116,9 +119,61 @@ just flash
 
 ## 8. Check the Device
 
-After the Flash, stop `just usb-follow` (Ctrl+C), detach the Car Thing on the VM (`sudo usbip port`, then `sudo usbip detach -p <port>`), unplug, and plug it in normally (no buttons). It now appears on Windows, not in the VM. The screen keeps the boot logo: the dev image draws nothing.
+After the Flash, stop `just usb-follow` (Ctrl+C), detach the Car Thing on the VM (`sudo usbip port`, then `sudo usbip detach -p <port>`), unplug, and plug it in normally (no buttons). It now appears on Windows, not in the VM. After the boot logo the Device app draws its first screen.
 
-- **USB network:** Windows shows a new network adapter, "UsbNcm Host Device", with Microsoft's own driver and no install. It gets a `10.42.1.x` address by DHCP; `Resolve-DnsName tinything.local` shows the Device's (on the first boot the PC had `.59` and the Device `.58`).
+- **USB network:** Windows shows a new network adapter, "UsbNcm Host Device", with Microsoft's own driver and no install. The Device is always `10.42.1.2`; the PC gets one of `10.42.1.3` to `.6` by DHCP. `Resolve-DnsName tinything.local` shows `10.42.1.2`.
+- **Both programs run under systemd:** `ssh tinything 'systemctl status tinything-daemon tinything-app --no-pager'` shows both `active (running)`; `journalctl -u tinything-daemon -u tinything-app -b --no-pager` has their output. `systemctl kill tinything-app` must bring it back within a second or two (`Restart=always`), the same for the daemon.
+- **Listening only on the USB network:** `journalctl -u tinything-daemon -b --no-pager | grep listening` names `uncm0` and port 47800 (the image has no `ss` or `netstat`); from Windows, `Test-NetConnection 10.42.1.2 -Port 47800` succeeds.
+- **No login prompt on the screen:** `systemctl is-enabled getty@tty1 autovt@tty2` says `masked` twice; `serial-getty@ttyAML0` stays.
 - **SSH by key**, from PowerShell: `ssh -i $env:USERPROFILE\.ssh\tinything_ed25519 root@tinything.local`.
 - **No root login without the key:** `ssh -o PubkeyAuthentication=no root@tinything.local` must be refused (`Permission denied (publickey)`).
 - **Boot time to a shell:** the image has no `systemd-analyze`; systemd logs the same figures: `journalctl -b -o short-monotonic --no-pager | grep -E "Startup finished|sshd|Reached target"`.
+
+## Device binaries
+
+The Device daemon and the Device app are built on Windows, outside Yocto (Yocto's Rust is older than Slint needs), as static `aarch64-unknown-linux-musl` binaries linked by zig. One-time setup:
+
+```powershell
+rustup target add aarch64-unknown-linux-musl
+cargo install cargo-zigbuild --locked   # 0.24.1
+python -m pip install ziglang           # 0.17.1
+```
+
+cargo-zigbuild looks for `python3 -m ziglang`; on Windows the interpreter is `python`, so tell it with `CARGO_ZIGBUILD_PYTHON_PATH`. From the repository root (Git Bash):
+
+```bash
+export CARGO_ZIGBUILD_PYTHON_PATH=python
+cargo zigbuild --release --target aarch64-unknown-linux-musl -p device-daemon
+cargo zigbuild --release --target aarch64-unknown-linux-musl -p device-app --no-default-features --features device
+```
+
+The binaries land in `target/aarch64-unknown-linux-musl/release/`: `device-daemon` (about 2.3 MB) and `device-app` (about 33 MB, 20 MB of it the built-in fonts). The `device` feature draws straight to the display (Slint's LinuxKMS backend with its software renderer, on `/dev/dri/card1`, connector `DSI-1`) and reads the dial, buttons and touchscreen from `/dev/input`.
+
+### Into the image
+
+`just device-binaries` (on the VM, from `os/`) builds both and copies them to `meta-tinything/recipes-tinything/tinything-device/files/bin/` (not in git), where the `tinything-device` recipe takes them; `just build` refuses to start without them, and the recipe stops the build if one is not an aarch64 binary. On the VM this needs the Rust toolchain from `scripts/host-setup.sh` (rustup, cargo-zigbuild and zig at the versions above, and a C compiler). To use binaries built elsewhere, copy them to the VM and give the folder: `just device-binaries ~/incoming`.
+
+In the image:
+
+| What | Where on the Device |
+| --- | --- |
+| Device daemon | `/usr/bin/device-daemon`, in the read-only root, unit `tinything-daemon.service` |
+| Device app, built-in copy | `/usr/lib/tinything/device-app`, in the read-only root |
+| Device app, the one that runs | `/opt/tinything/device-app`: `opt-overlay@tinything` copies the built-in copy once onto the app partition (`/var/lib/bandaid/tinything`) and binds it at `/opt/tinything`; App updates (ticket 13) replace it there. A Flash formats the app partition, so the next boot copies the new built-in one. Unit `tinything-app.service` |
+| Crash reports | `/var/lib/tinything/crashes`, on the data partition (kept across reboots) |
+
+Both units restart their program whenever it ends (`Restart=always`, no start limit). The Device daemon starts after the USB gadget and `systemd-backlight`, so its Backlight wins over the restored one, and conflicts with `superbird-als`, which would also drive the backlight. The rotation is `Environment=SLINT_KMS_ROTATION=90` in `tinything-app.service`; to try another on a running Device without a new image: `mkdir -p /var/lib/tinything && echo SLINT_KMS_ROTATION=270 > /var/lib/tinything/device-app.env && systemctl restart tinything-app` (delete the file to go back).
+
+### By hand
+
+To run other builds by hand, stop the services first (`systemctl stop tinything-app tinything-daemon`; a reboot starts them again). Running them by hand, without a Flash (only under `/var/lib/tinything-dev/` and `/run/`; `tinything` is a `Host` entry in your SSH config for `root@tinything.local` with the key from step 3):
+
+```bash
+scp target/aarch64-unknown-linux-musl/release/device-daemon target/aarch64-unknown-linux-musl/release/device-app tinything:/var/lib/tinything-dev/
+ssh tinything 'chmod +x /var/lib/tinything-dev/device-*'
+ssh tinything 'cd /var/lib/tinything-dev && nohup ./device-daemon --backlight /sys/class/backlight/backlight --tray-interface uncm0 > /run/daemon.log 2>&1 < /dev/null &'
+ssh tinything 'cd /var/lib/tinything-dev && SLINT_KMS_ROTATION=90 nohup ./device-app > /run/app.log 2>&1 < /dev/null &'
+ssh tinything 'killall device-app device-daemon'   # stop them
+```
+
+`SLINT_KMS_ROTATION` turns the picture (degrees clockwise, as Slint takes them) and the Device app turns touch the same way from the same variable. The panel is 480x800 portrait; 90 or 270 shows it landscape. The Device app logs `first frame drawn` once the first screen has gone to the display.

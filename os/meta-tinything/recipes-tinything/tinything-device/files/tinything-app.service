@@ -1,0 +1,23 @@
+[Unit]
+Description=TinyThing Device app
+# /opt/tinything is the app partition's copy of the Device app (opt-overlay).
+Requires=opt-overlay@tinything.service
+After=opt-overlay@tinything.service
+Wants=tinything-daemon.service
+After=tinything-daemon.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# How the picture is turned on the 480x800 portrait panel, in degrees
+# clockwise: 90 or 270 shows it landscape. This is the one place it is set.
+# /var/lib/tinything/device-app.env (for example SLINT_KMS_ROTATION=270)
+# overrides it on a Device without a new image.
+Environment=SLINT_KMS_ROTATION=90
+EnvironmentFile=-/var/lib/tinything/device-app.env
+ExecStart=/opt/tinything/device-app --crash-dir /var/lib/tinything/crashes
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

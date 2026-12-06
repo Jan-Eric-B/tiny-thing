@@ -1,0 +1,21 @@
+[Unit]
+Description=TinyThing Device daemon
+# uncm0 exists once the USB gadget is bound (adbd binds it). Until then the
+# daemon cannot listen, exits and is started again.
+After=superbird-usb-gadget.service android-tools-adbd.service systemd-networkd.service network.target
+# The daemon sets the Backlight on start (ADR-0006), after systemd-backlight
+# has restored the saved value, so the daemon's value wins.
+After=systemd-backlight@backlight:backlight.service
+# superbird-als also writes the backlight; it is disabled, and must never run
+# beside the daemon.
+Conflicts=superbird-als.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/device-daemon --tray-interface uncm0 --backlight /sys/class/backlight/backlight --crash-dir /var/lib/tinything/crashes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

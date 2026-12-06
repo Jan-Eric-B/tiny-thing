@@ -9,6 +9,10 @@ FLASHTHING_VERSION="v0.6.0"
 FLASHTHING_SHA256="9148cf88b2c19e0ef4acf8f0eb94c7a5127400ea08e7b0af2d3539e564a99141"
 SUPERBIRD_TOOL_COMMIT="5975545205c7894ccc53c285726ce5350834f0d4"
 PYAMLBOOT_COMMIT="d2857f4371bcdb7a90d885f24987e03b6d647a8a"
+# Same versions as on Windows (README.md, "Device binaries").
+RUST_VERSION="1.100.0"
+CARGO_ZIGBUILD_VERSION="0.24.1"
+ZIGLANG_VERSION="0.17.1"
 
 TOOLS_DIR="$HOME/tools"
 BIN_DIR="$HOME/.local/bin"
@@ -16,10 +20,10 @@ BIN_DIR="$HOME/.local/bin"
 echo "== Disk space for the build (wants 80-100 GB free)"
 df -h "$HOME"
 
-echo "== Ubuntu packages: podman, just, git, python, libusb, usbutils, usbip"
+echo "== Ubuntu packages: podman, just, git, python, libusb, usbutils, usbip, a C toolchain"
 sudo apt-get update
 sudo apt-get install -y podman just git pipx python3-venv libusb-1.0-0 usbutils unzip \
-  hwdata linux-tools-generic "linux-tools-$(uname -r)" "linux-modules-extra-$(uname -r)"
+  hwdata file build-essential linux-tools-generic "linux-tools-$(uname -r)" "linux-modules-extra-$(uname -r)"
 pipx ensurepath >/dev/null
 
 echo "== usbip client (receives the Car Thing from usbipd-win on Windows)"
@@ -58,6 +62,24 @@ git -C "$st" checkout --quiet "$SUPERBIRD_TOOL_COMMIT"
 python3 -m venv "$st/.venv"
 "$st/.venv/bin/pip" install --quiet "git+https://github.com/superna9999/pyamlboot@$PYAMLBOOT_COMMIT"
 
+echo "== Rust $RUST_VERSION, cargo-zigbuild $CARGO_ZIGBUILD_VERSION and zig $ZIGLANG_VERSION (Device binaries, \`just device-binaries\`)"
+if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
+fi
+"$HOME/.cargo/bin/rustup" toolchain install "$RUST_VERSION" --profile minimal
+"$HOME/.cargo/bin/rustup" default "$RUST_VERSION"
+"$HOME/.cargo/bin/rustup" target add aarch64-unknown-linux-musl
+if ! "$HOME/.cargo/bin/cargo" zigbuild --help >/dev/null 2>&1 \
+  || [ "$("$HOME/.cargo/bin/cargo-zigbuild" --version 2>/dev/null | awk '{print $2}')" != "$CARGO_ZIGBUILD_VERSION" ]; then
+  "$HOME/.cargo/bin/cargo" install cargo-zigbuild --locked --version "$CARGO_ZIGBUILD_VERSION"
+fi
+# zig from PyPI, as on Windows; the Justfile points CARGO_ZIGBUILD_PYTHON_PATH here.
+python3 -m venv "$TOOLS_DIR/ziglang"
+"$TOOLS_DIR/ziglang/bin/pip" install --quiet "ziglang==$ZIGLANG_VERSION"
+# login shells (`bash -lc`) find cargo through ~/.profile
+grep -qs 'cargo/env' "$HOME/.profile" || echo '. "$HOME/.cargo/env"' >> "$HOME/.profile"
+
 echo
-echo "Done. Open a new shell so ~/.local/bin is on PATH, then check:"
-echo "  kas-container --version && podman --version && just --version && flashthing-cli --version"
+echo "Done. Open a new shell so ~/.local/bin and ~/.cargo/bin are on PATH, then check:"
+echo "  kas-container --version && podman --version && just --version && flashthing-cli --version && cargo zigbuild --help >/dev/null"

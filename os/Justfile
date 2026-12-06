@@ -10,7 +10,9 @@ kas_file := "os/kas/tinything-dev.yml"
 image := "tinything-dev-image"
 deploy := KAS_BUILD_DIR / "tmp/deploy/images/superbird"
 key_dir := "meta-tinything/recipes-core/tinything-root-ssh/files"
+bin_dir := "meta-tinything/recipes-tinything/tinything-device/files/bin"
 superbird_tool := env_var('HOME') / "tools/superbird-tool"
+device_target := "aarch64-unknown-linux-musl"
 
 default:
   @just --list
@@ -24,11 +26,35 @@ ssh-key pubkey=(env_var('HOME') / "tinything_ed25519.pub"):
   install -m 0644 "$pub" "{{key_dir}}/authorized_keys"
   echo "authorized_keys ready from $pub"
 
+# Build the Device daemon and Device app for the Device and put them where the image takes them. With `from`, copy already built ones from that folder instead.
+device-binaries from="":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  from="{{from}}"
+  if [ -z "$from" ]; then
+    # Toolchain from scripts/host-setup.sh.
+    export CARGO_ZIGBUILD_PYTHON_PATH="$HOME/tools/ziglang/bin/python"
+    cd ..
+    cargo zigbuild --release --locked --target {{device_target}} -p device-daemon
+    cargo zigbuild --release --locked --target {{device_target}} -p device-app --no-default-features --features device
+    cd os
+    from="../target/{{device_target}}/release"
+  fi
+  for bin in device-daemon device-app; do
+    file -b "$from/$bin" | grep -q 'ELF 64-bit LSB.*ARM aarch64.*statically linked' \
+      || { echo "$from/$bin is not a static aarch64 binary: $(file -b "$from/$bin")" >&2; exit 1; }
+    install -m 0755 "$from/$bin" "{{bin_dir}}/$bin"
+  done
+  ls -l "{{bin_dir}}"
+
 # Build the dev image. Records disk use before and after in build-disk-use.txt.
 build:
   #!/usr/bin/env bash
   set -euo pipefail
   test -s "{{key_dir}}/authorized_keys" || { echo "No SSH key yet: run 'just ssh-key' first" >&2; exit 1; }
+  for bin in device-daemon device-app; do
+    test -s "{{bin_dir}}/$bin" || { echo "No $bin yet: run 'just device-binaries' first" >&2; exit 1; }
+  done
   mkdir -p "$KAS_WORK_DIR"
   log="$KAS_WORK_DIR/build-disk-use.txt"
   { echo "== before $(date -Is)"; df -h "$KAS_WORK_DIR"; du -sh "$KAS_WORK_DIR"; } >> "$log"
