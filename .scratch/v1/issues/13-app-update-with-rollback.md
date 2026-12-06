@@ -11,3 +11,7 @@
 - [ ] Seam 1 test: a version mismatch in the Handshake triggers exactly one App update
 - [ ] Progress of the App update visible in the tray icon tooltip
 - [ ] Verified on the real Device, including a deliberately crashing build
+
+## Comments
+
+- 2026-12-06 (from the ticket 12 review): the Device app binary is about 33 MB, 20 MB of it the embedded fonts (Inter and Noto Sans CJK), which never change between releases. Every App update would resend them, and with rollback the app partition (bandaid, 192 MB) holds at least two copies plus the staged update. Decide before building the package format: keep the fonts embedded, or move them into the read-only TinyThing OS image and memory-map them at run time (App updates about 13 MB, fonts then follow OS updates).
