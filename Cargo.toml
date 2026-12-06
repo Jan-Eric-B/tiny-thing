@@ -16,6 +16,7 @@ device-daemon = { path = "crates/device-daemon" }
 device-watchdog = { path = "crates/device-watchdog" }
 tray-core = { path = "crates/tray-core" }
 test-support = { path = "crates/test-support" }
+app-package = { path = "crates/app-package" }
 
 clap = { version = "4.6.9", features = ["derive"] }
 # Signs and checks App update packages (pure Rust). Its curve25519-dalek is

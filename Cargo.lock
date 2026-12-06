@@ -1545,11 +1545,14 @@ dependencies = [
 name = "device-daemon"
 version = "0.1.0"
 dependencies = [
+ "app-package",
  "clap",
  "device-crash",
  "device-watchdog",
+ "postcard",
  "protocol",
  "serde",
+ "sha2 0.11.1",
  "test-support",
  "thiserror 2.0.21",
  "tokio",
@@ -6954,6 +6957,7 @@ dependencies = [
 name = "test-support"
 version = "0.1.0"
 dependencies = [
+ "app-package",
  "device-crash",
  "device-daemon",
  "protocol",
@@ -7402,6 +7406,7 @@ dependencies = [
 name = "tray-core"
 version = "0.1.0"
 dependencies = [
+ "app-package",
  "clap",
  "device-crash",
  "device-daemon",

@@ -8,10 +8,15 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+app-package.workspace = true
 clap.workspace = true
 device-crash.workspace = true
 device-watchdog.workspace = true
+postcard.workspace = true
 protocol.workspace = true
+serde.workspace = true
+# Hashes the built-in Device app at start.
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
@@ -19,7 +24,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-serde.workspace = true
 test-support.workspace = true
 # A paused clock for the heartbeat tests.
 tokio = { workspace = true, features = ["test-util"] }

@@ -3,11 +3,13 @@
 
 use crate::DeviceInfo;
 use crate::TRAY_APP_VERSION;
+use crate::app_update::{AppUpdates, UpdateRun};
 use crate::artwork;
 use crate::artwork_supply::ArtworkSupply;
 use crate::clock::{ComputerClock, HourCycle, LocalTime};
 use crate::device_logs::{AwaitingLogs, LogRequests, SessionLogs};
 use crate::media::{ControlError, MediaSource, NowPlaying, TransportControl};
+use crate::update_channel::UpdateChannel;
 use crate::volume::{Step, Volume, VolumeControl, VolumeError};
 use protocol::{
     ArtworkId, DateText, DeviceMessage, DeviceSettings, Exchanged, FrameError, Handshake,
@@ -122,12 +124,22 @@ fn is_connection_lost(error: &io::Error) -> bool {
     )
 }
 
+/// What a completed Handshake opened.
+#[derive(Debug)]
+pub(crate) enum Opened {
+    /// The protocol versions match.
+    Session(Session),
+    /// The protocol versions differ, and both sides have the update channel.
+    UpdateChannel(UpdateChannel),
+}
+
 /// A connection to the Device daemon whose Handshake has completed.
 #[derive(Debug)]
 pub struct Session {
     device_handshake: Handshake,
     device_info: watch::Sender<Option<DeviceInfo>>,
     log_requests: LogRequests,
+    app_updates: AppUpdates,
     reader: MessageReader<OwnedReadHalf, DeviceMessage>,
     writer: MessageWriter<OwnedWriteHalf, TrayMessage>,
 }
@@ -149,10 +161,32 @@ impl Session {
     /// `Some` from the Handshake on, then as the Device daemon reports more.
     /// Nothing is published when no session starts; clearing it after the
     /// session has ended is up to the caller.
+    ///
+    /// A Device daemon at another protocol version is reported as
+    /// [`HandshakeError::ProtocolMismatch`] even when it has the update
+    /// channel; only a [`Connection`](crate::Connection) goes on over it.
     pub async fn connect_publishing(
         device: SocketAddr,
         device_info: watch::Sender<Option<DeviceInfo>>,
     ) -> Result<Self, ConnectError> {
+        match Self::open(device, device_info).await? {
+            Opened::Session(session) => Ok(session),
+            Opened::UpdateChannel(channel) => Err(HandshakeError::ProtocolMismatch {
+                ours: PROTOCOL_VERSION,
+                theirs: channel.peer().protocol_version,
+            }
+            .into()),
+        }
+    }
+
+    /// Connects to the Device daemon at `device` and runs the Handshake, which
+    /// opens a session (publishing to `device_info` as
+    /// [`connect_publishing`](Self::connect_publishing)) or, after a protocol
+    /// version mismatch, the update channel.
+    pub(crate) async fn open(
+        device: SocketAddr,
+        device_info: watch::Sender<Option<DeviceInfo>>,
+    ) -> Result<Opened, ConnectError> {
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(device))
             .await
             .map_err(|_| ConnectError::TimedOut)??;
@@ -164,15 +198,18 @@ impl Session {
             .await?
         {
             Exchanged::Session(handshake) => handshake,
-            // Placeholder until the Tray core drives the update channel
-            // (ticket 13, P5): reported as before, as a mismatch.
             Exchanged::UpdateChannel(peer) => {
-                tracing::info!(?peer, "update channel offered (not yet handled)");
-                return Err(HandshakeError::ProtocolMismatch {
-                    ours: PROTOCOL_VERSION,
-                    theirs: peer.protocol_version,
-                }
-                .into());
+                tracing::info!(
+                    %device,
+                    device_protocol = %peer.protocol_version,
+                    device_version = %peer.software_version,
+                    "the Device daemon speaks another protocol version; going on over the update channel"
+                );
+                return Ok(Opened::UpdateChannel(UpdateChannel::new(
+                    peer,
+                    reader.retype(),
+                    writer.retype(),
+                )));
             }
         };
         tracing::info!(
@@ -181,13 +218,21 @@ impl Session {
             "Handshake with the Device daemon complete"
         );
         device_info.send_replace(Some(DeviceInfo::from_handshake(&device_handshake)));
-        Ok(Self {
+        Ok(Opened::Session(Self {
             device_info,
             device_handshake,
             log_requests: LogRequests::new(),
+            app_updates: AppUpdates::default(),
             reader,
             writer,
-        })
+        }))
+    }
+
+    /// The App updates this session takes part in: it sends their bundled
+    /// package when the Device's status calls for it. Without, it sends none.
+    pub(crate) fn with_app_updates(mut self, app_updates: AppUpdates) -> Self {
+        self.app_updates = app_updates;
+        self
     }
 
     /// A handle for asking the Device of this session for its logs, once
@@ -247,6 +292,7 @@ impl Session {
             mut writer,
             device_info,
             log_requests,
+            app_updates,
             ..
         } = self;
         let awaiting_logs = AwaitingLogs::default();
@@ -267,6 +313,8 @@ impl Session {
             wanted_artwork,
             log_requests,
             awaiting_logs: &awaiting_logs,
+            device_info: device_info.subscribe(),
+            app_update: app_updates.run(),
         };
         tokio::select! {
             // In this order on every poll, so `carry_out` and `adjust` take an
@@ -296,6 +344,10 @@ struct Changes<'a> {
     /// Device asked.
     log_requests: LogRequests,
     awaiting_logs: &'a AwaitingLogs,
+    /// What the Device daemon reports, for the App update.
+    device_info: watch::Receiver<Option<DeviceInfo>>,
+    /// The App update over this session.
+    app_update: UpdateRun,
 }
 
 /// Sends the computer's Clock first, then the settings, then the current Now
@@ -310,7 +362,10 @@ struct Changes<'a> {
 /// ([`ToldClock`]).
 ///
 /// Artwork is prepared off this loop ([`ArtworkSupply`]), so Now Playing and
-/// the Volume never wait for it.
+/// the Volume never wait for it. The bundled Device app goes out when the
+/// Device's status calls for it ([`UpdateRun`]), one chunk at a time after
+/// everything else, so the heartbeats and all other messages go out between
+/// the chunks.
 async fn send_to_device<C: ComputerClock>(
     writer: &mut MessageWriter<OwnedWriteHalf, TrayMessage>,
     changes: Changes<'_>,
@@ -323,8 +378,11 @@ async fn send_to_device<C: ComputerClock>(
         mut wanted_artwork,
         mut log_requests,
         awaiting_logs,
+        mut device_info,
+        mut app_update,
     } = changes;
     now_playing.mark_changed();
+    device_info.mark_changed();
     volume.mark_changed();
     let mut artwork = ArtworkSupply::new(artwork::prepare);
     let mut told = Told::default();
@@ -340,6 +398,10 @@ async fn send_to_device<C: ComputerClock>(
     clock_checks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let message = tokio::select! {
+            // In this order on every poll: the parts of an App update come
+            // last, so whatever else falls due never waits for more than the
+            // one chunk being written.
+            biased;
             changed = now_playing.changed() => {
                 if changed.is_err() {
                     return Ok(());
@@ -395,6 +457,21 @@ async fn send_to_device<C: ComputerClock>(
                 }
                 told_clock = Some(ToldClock::new(current.clone()));
                 TrayMessage::Clock(current)
+            }
+            // The sender lives as long as the session.
+            Ok(()) = device_info.changed() => {
+                if let Some(info) = device_info.borrow_and_update().as_ref() {
+                    app_update.status(&info.status.update);
+                }
+                continue;
+            }
+            () = std::future::ready(()), if app_update.sending() => {
+                let Some(part) = app_update.next_part() else { continue };
+                writer.send(&TrayMessage::Update(part)).await?;
+                // Lets the reading of the Device run between the chunks, also
+                // when writing never has to wait.
+                tokio::task::yield_now().await;
+                continue;
             }
         };
         writer.send(&message).await?;

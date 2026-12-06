@@ -1,10 +1,12 @@
 //! The connection to the Tray app.
 
+use crate::app_update::UpdateReceiver;
 use crate::logs::{Answering, LogStream};
 use crate::{Arrived, ArtworkNews, DEVICE_DAEMON_VERSION, State, newest_connection};
 use protocol::{
-    ArtworkId, DeviceMessage, DeviceStatus, Exchanged, FrameError, Handshake, HandshakeError,
-    InputAction, LogsPart, MessageReader, MessageWriter, SILENT_INTERVALS, Silence, TrayMessage,
+    ArtworkId, DeviceMessage, DeviceStatus, DeviceUpdateMessage, Exchanged, FrameError, Handshake,
+    HandshakeError, InputAction, LogsPart, MessageReader, MessageWriter, SILENT_INTERVALS, Silence,
+    TrayMessage, TrayUpdateMessage, UpdateStatus,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -61,11 +63,15 @@ async fn handle(
         .await?
     {
         Exchanged::Session(handshake) => handshake,
-        // Placeholder until the Device daemon serves the update channel
-        // (ticket 13, P4; ADR-0009 says it always must): the connection ends.
+        // Always served (ADR-0009): the Tray app decides whether to update.
         Exchanged::UpdateChannel(peer) => {
-            tracing::info!(?peer, "update channel asked for (not yet handled)");
-            return Ok(());
+            tracing::info!(
+                tray_protocol = %peer.protocol_version,
+                tray_version = %peer.software_version,
+                update_channel = %peer.update_channel,
+                "protocol version mismatch; serving the update channel"
+            );
+            return serve_update_channel(reader.retype(), writer.retype(), &state).await;
         }
     };
     tracing::info!(tray_version = %tray.software_version, "Handshake with the Tray app complete");
@@ -78,9 +84,74 @@ async fn handle(
     // One answer to a request for the logs at a time ([`Answering`]).
     let (collected, logs_ready) = mpsc::channel(1);
     let answering = Arc::new(AtomicBool::new(false));
+    // Dropped with the connection, which abandons a transfer under way.
+    let mut updates = UpdateReceiver::new(state.app_updates.clone(), state.status.clone());
     tokio::select! {
         result = send_to_tray(&mut writer, inputs, missing_artwork, logs_ready, state.status.subscribe()) => result,
-        result = receive_from_tray(&mut reader, &state, missing, collected, answering) => result,
+        result = receive_from_tray(&mut reader, &state, missing, collected, answering, &mut updates) => result,
+    }
+}
+
+/// Serves the update channel after a protocol version mismatch (ADR-0009):
+/// the update status at once and on every change, a heartbeat every second,
+/// and the parts of Device updates, until the Tray app closes the connection
+/// or falls silent. The Device is not Connected meanwhile.
+async fn serve_update_channel(
+    mut reader: MessageReader<OwnedReadHalf, TrayUpdateMessage>,
+    mut writer: MessageWriter<OwnedWriteHalf, DeviceUpdateMessage>,
+    state: &State,
+) -> Result<(), TrayLinkError> {
+    // Dropped with the connection, which abandons a transfer under way.
+    let mut updates = UpdateReceiver::new(state.app_updates.clone(), state.status.clone());
+    tokio::select! {
+        result = send_update_status(&mut writer, state.status.subscribe()) => result,
+        result = receive_updates(&mut reader, &mut updates) => result,
+    }
+}
+
+async fn send_update_status(
+    writer: &mut MessageWriter<OwnedWriteHalf, DeviceUpdateMessage>,
+    mut status: watch::Receiver<DeviceStatus>,
+) -> Result<(), TrayLinkError> {
+    let mut heartbeats = protocol::heartbeats();
+    let mut sent: Option<UpdateStatus> = None;
+    status.mark_changed();
+    loop {
+        tokio::select! {
+            biased;
+            _ = heartbeats.tick() => writer.send(&DeviceUpdateMessage::Heartbeat).await?,
+            changed = status.changed() => {
+                changed.map_err(|_| TrayLinkError::StateClosed)?;
+                let update = status.borrow_and_update().update.clone();
+                // Only the update fields travel here, not the rest of the
+                // Device status.
+                if sent.as_ref() != Some(&update) {
+                    writer.send(&DeviceUpdateMessage::Status(update.clone())).await?;
+                    sent = Some(update);
+                }
+            }
+        }
+    }
+}
+
+async fn receive_updates(
+    reader: &mut MessageReader<OwnedReadHalf, TrayUpdateMessage>,
+    updates: &mut UpdateReceiver,
+) -> Result<(), TrayLinkError> {
+    let mut silence = Silence::new();
+    loop {
+        let message = tokio::select! {
+            // Both are cancel-safe.
+            message = reader.recv() => message?,
+            () = silence.dead() => return Err(TrayLinkError::Silent),
+        };
+        silence.heard();
+        match message {
+            None => return Ok(()),
+            Some(TrayUpdateMessage::Update(part)) => updates.on_part(part).await,
+            // Its arrival is all that counts.
+            Some(TrayUpdateMessage::Heartbeat) => {}
+        }
     }
 }
 
@@ -181,6 +252,7 @@ async fn receive_from_tray(
     missing: mpsc::Sender<ArtworkId>,
     collected: mpsc::Sender<LogStream>,
     answering: Arc<AtomicBool>,
+    updates: &mut UpdateReceiver,
 ) -> Result<(), TrayLinkError> {
     let mut asked_for: Option<ArtworkId> = None;
     // The Artwork the Tray app said it cannot make.
@@ -257,11 +329,8 @@ async fn receive_from_tray(
                     let _ = collected.send(stream).await;
                 });
             }
-            // Placeholder until the Device daemon applies App updates (ticket
-            // 13, P4). Debug level: an App update is a few hundred chunks.
-            TrayMessage::Update(part) => {
-                tracing::debug!(?part, "App update part from the Tray app (not yet handled)");
-            }
+            // As over the update channel; the outcome shows in the status.
+            TrayMessage::Update(part) => updates.on_part(part).await,
             // Its arrival is all that counts.
             TrayMessage::Heartbeat => {}
         }

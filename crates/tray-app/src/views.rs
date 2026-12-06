@@ -45,7 +45,7 @@ impl From<ConnectionState> for ConnectionView {
     fn from(state: ConnectionState) -> Self {
         match state {
             ConnectionState::NoLink => Self::NoLink,
-            ConnectionState::Link => Self::Link,
+            ConnectionState::Link(_) => Self::Link,
             ConnectionState::Connected => Self::Connected,
         }
     }
@@ -220,6 +220,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use tray_core::LinkReason;
 
     fn with_brightness(percent: u8) -> SettingsView {
         SettingsView {
@@ -235,7 +236,7 @@ mod tests {
             ConnectionView::NoLink
         );
         assert_eq!(
-            ConnectionView::from(ConnectionState::Link),
+            ConnectionView::from(ConnectionState::Link(LinkReason::Attempting)),
             ConnectionView::Link
         );
         assert_eq!(

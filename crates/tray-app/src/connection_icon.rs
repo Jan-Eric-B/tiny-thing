@@ -13,7 +13,7 @@ const APP_NAME: &str = "TinyThing";
 pub fn tooltip(state: ConnectionState) -> String {
     let state = match state {
         ConnectionState::NoLink => "No link to Device",
-        ConnectionState::Link => "Link, connecting to Device",
+        ConnectionState::Link(_) => "Link, connecting to Device",
         ConnectionState::Connected => "Connected to Device",
     };
     format!("{APP_NAME}: {state}")
@@ -33,7 +33,7 @@ pub fn stopped_tooltip(reason: &str) -> String {
 pub fn icon_pixels(rgba: &[u8], state: ConnectionState) -> Vec<u8> {
     let opacity = match state {
         ConnectionState::Connected => return rgba.to_vec(),
-        ConnectionState::Link => 256,
+        ConnectionState::Link(_) => 256,
         ConnectionState::NoLink => NO_LINK_OPACITY,
     };
     let (pixels, _partial) = rgba.as_chunks::<4>();
@@ -57,6 +57,7 @@ fn luma(r: u8, g: u8, b: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tray_core::LinkReason;
 
     /// A teal pixel, a dark gray one and a transparent red one.
     const PIXELS: [u8; 12] = [0, 160, 150, 255, 40, 40, 40, 255, 255, 0, 0, 0];
@@ -76,7 +77,10 @@ mod tests {
 
     #[test]
     fn link_shows_the_app_icon_in_gray() {
-        let shown = pixels(&icon_pixels(&PIXELS, ConnectionState::Link));
+        let shown = pixels(&icon_pixels(
+            &PIXELS,
+            ConnectionState::Link(LinkReason::Attempting),
+        ));
 
         assert!(shown.iter().copied().all(is_gray), "{shown:?}");
         let alphas: Vec<u8> = shown.iter().map(|pixel| pixel[3]).collect();
@@ -87,7 +91,10 @@ mod tests {
 
     #[test]
     fn no_link_shows_the_app_icon_in_gray_and_faint() {
-        let link = pixels(&icon_pixels(&PIXELS, ConnectionState::Link));
+        let link = pixels(&icon_pixels(
+            &PIXELS,
+            ConnectionState::Link(LinkReason::Attempting),
+        ));
         let no_link = pixels(&icon_pixels(&PIXELS, ConnectionState::NoLink));
 
         assert!(no_link.iter().copied().all(is_gray), "{no_link:?}");
@@ -105,7 +112,7 @@ mod tests {
             "TinyThing: No link to Device"
         );
         assert_eq!(
-            tooltip(ConnectionState::Link),
+            tooltip(ConnectionState::Link(LinkReason::Attempting)),
             "TinyThing: Link, connecting to Device"
         );
         assert_eq!(

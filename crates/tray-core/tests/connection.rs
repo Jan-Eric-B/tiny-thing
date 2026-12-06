@@ -28,7 +28,7 @@ use tray_core::clock::FakeClock;
 use tray_core::link::{FakeLinkWatcher, Link};
 use tray_core::media::{FakeMediaSource, NowPlaying, PlaybackState};
 use tray_core::volume::FakeVolumeControl;
-use tray_core::{Connection, ConnectionState, RETRY_DELAY};
+use tray_core::{Connection, ConnectionState, LinkReason, RETRY_DELAY};
 
 /// Longer than a whole retry: an attempt that fails at once, the delay
 /// after it, and the start of the next one.
@@ -134,7 +134,7 @@ async fn connected_drops_to_link_after_3_s_of_silence() {
     // From here the clock runs on by itself whenever nothing else can run.
     let connected_at = Instant::now();
     drop(still);
-    reaches(&mut state, ConnectionState::Link).await;
+    reaches(&mut state, ConnectionState::Link(LinkReason::Attempting)).await;
 
     assert_eq!(connected_at.elapsed(), Duration::from_secs(3));
 }
@@ -151,7 +151,7 @@ async fn the_tray_core_reconnects_when_the_device_daemon_returns() {
 
     // The Device daemon stops (a crash, a reboot of the Device) ...
     drop(daemon);
-    reaches(&mut state, ConnectionState::Link).await;
+    reaches(&mut state, ConnectionState::Link(LinkReason::Attempting)).await;
 
     // ... and starts again where it was.
     let daemon = start_device_daemon_at(device).await;
@@ -167,7 +167,7 @@ async fn the_tray_core_may_start_before_the_device_daemon() {
         Connection::new(device, DeviceSettings::default()),
         &FakeLinkWatcher::new(Link::Present),
     );
-    reaches(&mut state, ConnectionState::Link).await;
+    reaches(&mut state, ConnectionState::Link(LinkReason::Attempting)).await;
     tokio::time::sleep(LONGER_THAN_A_RETRY).await;
 
     let daemon = start_device_daemon_at(device).await;
@@ -196,7 +196,7 @@ async fn no_link_stops_retrying_until_the_link_appears_again() {
     let device = free_address().await;
     let link = FakeLinkWatcher::new(Link::Present);
     let mut state = run(Connection::new(device, DeviceSettings::default()), &link);
-    reaches(&mut state, ConnectionState::Link).await;
+    reaches(&mut state, ConnectionState::Link(LinkReason::Attempting)).await;
 
     link.set(Link::Absent);
     reaches(&mut state, ConnectionState::NoLink).await;
@@ -209,7 +209,7 @@ async fn no_link_stops_retrying_until_the_link_appears_again() {
     link.set(Link::Present);
     let attempt = tokio::time::timeout(RETRY_DELAY / 2, listener.accept()).await;
     assert!(attempt.is_ok(), "no attempt when the link appeared");
-    reaches(&mut state, ConnectionState::Link).await;
+    reaches(&mut state, ConnectionState::Link(LinkReason::Attempting)).await;
 }
 
 #[tokio::test]

@@ -1,13 +1,15 @@
 //! The connection to the Device: No link, Link or Connected, and back again
 //! by itself after every drop.
 
+use crate::app_update::{AppUpdateProgress, AppUpdates, BundledApp};
 use crate::clock::ComputerClock;
 use crate::device_logs::{LogRequester, LogSlot};
 use crate::link::{Link, LinkWatcher};
 use crate::media::MediaSource;
+use crate::session::Opened;
 use crate::volume::VolumeControl;
 use crate::{DeviceInfo, Session};
-use protocol::DeviceSettings;
+use protocol::{DeviceSettings, ProtocolVersion, SoftwareVersion};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -31,12 +33,26 @@ pub enum ConnectionState {
     /// The computer sees no USB network to the Device; nothing is tried
     /// until it appears.
     NoLink,
-    /// The USB network to the Device is up, but no session runs over it;
-    /// the Tray core tries to start one every 1 to 2 seconds.
-    Link,
+    /// The USB network to the Device is up, but no session runs over it,
+    /// for the reason given.
+    Link(LinkReason),
     /// A session with the Device daemon runs: the Handshake has completed and
     /// heartbeats flow.
     Connected,
+}
+
+/// Why no session runs while the USB network to the Device is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinkReason {
+    /// The Tray core tries to start one every 1 to 2 seconds.
+    Attempting,
+    /// The Device daemon speaks another protocol version, so the connection
+    /// carries only the update channel (ADR-0009): it can take an App update,
+    /// but shows nothing. It stays open as long as the Device daemon answers.
+    UpdateChannel {
+        device_protocol: ProtocolVersion,
+        device_version: SoftwareVersion,
+    },
 }
 
 /// Keeps a session with the Device daemon at one address whenever the
@@ -49,6 +65,7 @@ pub struct Connection {
     device_info: watch::Sender<Option<DeviceInfo>>,
     /// Where the running session takes requests for the Device's logs.
     logs: LogSlot,
+    app_updates: AppUpdates,
 }
 
 impl Connection {
@@ -63,7 +80,24 @@ impl Connection {
             settings: watch::Sender::new(settings),
             device_info: watch::Sender::new(None),
             logs: LogSlot::default(),
+            app_updates: AppUpdates::default(),
         }
+    }
+
+    /// This connection, sending `bundled` to the Device whenever the Device
+    /// app it runs differs (an App update). Without it, no App update is
+    /// sent.
+    #[must_use]
+    pub fn with_device_app(mut self, bundled: BundledApp) -> Self {
+        self.app_updates = AppUpdates::new(Some(bundled));
+        self
+    }
+
+    /// How far the App update has got, as it changes: from what this
+    /// connection sends and from what the Device reports. Idle while there is
+    /// nothing to show.
+    pub fn app_update(&self) -> watch::Receiver<AppUpdateProgress> {
+        self.app_updates.progress()
     }
 
     /// The address of the Device daemon.
@@ -114,6 +148,14 @@ impl Connection {
     /// ends an attempt, a session or the delay at once. No state waits for
     /// the user.
     ///
+    /// A Device daemon at another protocol version that has the update
+    /// channel keeps the connection in Link ([`LinkReason::UpdateChannel`])
+    /// for as long as it answers, instead of being tried again and again. In
+    /// a session and over the update channel alike, the
+    /// [bundled Device app](Self::with_device_app) goes out once per
+    /// connection when the Device's status calls for it, right after
+    /// connecting, even while music plays ([`app_update`](Self::app_update)).
+    ///
     /// A `media` source that stops ends each session it is part of, so the
     /// caller watches for that itself; this keeps going regardless.
     pub async fn run<L, M, V, C>(&self, link: &L, media: &M, volume: &V, clock: &C) -> Infallible
@@ -123,6 +165,13 @@ impl Connection {
         V: VolumeControl,
         C: ComputerClock,
     {
+        match self.app_updates.bundled() {
+            Some(bundled) => {
+                let identity = bundled.identity();
+                tracing::info!(version = %identity.version, sha256 = %identity.sha256, "Device app package bundled");
+            }
+            None => tracing::info!("no Device app package bundled: no App updates"),
+        }
         let mut link = link.link();
         let mut failures = 0_u32;
         loop {
@@ -130,7 +179,7 @@ impl Connection {
                 self.enter(ConnectionState::NoLink);
                 becomes(&mut link, Link::Present).await;
             }
-            self.enter(ConnectionState::Link);
+            self.enter(ConnectionState::Link(LinkReason::Attempting));
             tokio::select! {
                 () = self.attempt(media, volume, clock, &mut failures) => {}
                 () = becomes(&mut link, Link::Absent) => {
@@ -148,15 +197,29 @@ impl Connection {
         V: VolumeControl,
         C: ComputerClock,
     {
-        match Session::connect_publishing(self.device, self.device_info.clone()).await {
-            Ok(session) => {
+        match Session::open(self.device, self.device_info.clone()).await {
+            Ok(Opened::UpdateChannel(channel)) => {
+                *failures = 0;
+                let peer = channel.peer();
+                self.enter(ConnectionState::Link(LinkReason::UpdateChannel {
+                    device_protocol: peer.protocol_version,
+                    device_version: peer.software_version,
+                }));
+                let error = channel.run(&self.app_updates).await;
+                tracing::info!(%error, "the update channel with the Device daemon ended");
+                self.enter(ConnectionState::Link(LinkReason::Attempting));
+            }
+            Ok(Opened::Session(session)) => {
                 *failures = 0;
                 self.enter(ConnectionState::Connected);
                 let settings = self.settings.subscribe();
                 // Requests for the Device's logs go to this session until it
                 // ends.
                 let _asking = self.logs.offer(session.logs());
-                let ended = session.run(media, volume, clock, settings).await;
+                let ended = session
+                    .with_app_updates(self.app_updates.clone())
+                    .run(media, volume, clock, settings)
+                    .await;
                 match ended {
                     Ok(()) => tracing::info!("Now Playing stopped; session ended"),
                     Err(error) => {
@@ -164,7 +227,7 @@ impl Connection {
                     }
                 }
                 self.device_info.send_replace(None);
-                self.enter(ConnectionState::Link);
+                self.enter(ConnectionState::Link(LinkReason::Attempting));
             }
             Err(error) => {
                 *failures = failures.saturating_add(1);

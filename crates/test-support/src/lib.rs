@@ -1,6 +1,8 @@
 //! Test helpers shared by the workspace's integration tests: the real Device
-//! daemon on loopback ports, a paused clock kept still while messages
-//! travel over them, a capture of what is logged and a temporary folder.
+//! daemon on loopback ports (also one that applies App updates, with a fake
+//! systemd and scripted stand-in Device apps: [`start_device_daemon_with_app_updates`]),
+//! a paused clock kept still while messages travel over them, a capture of
+//! what is logged and a temporary folder.
 //!
 //! A dev-dependency only. It depends on `device-daemon`, which also uses it in
 //! its own integration tests; Cargo allows that cycle for dev-dependencies,
@@ -9,9 +11,14 @@
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
 
+mod app_updates;
 mod log_capture;
 mod temp_folder;
 
+pub use app_updates::{
+    AppUpdateDaemon, BUILTIN_APP, FakeSupervisor, StandIn, TRUSTED_KEY_SEED,
+    start_device_daemon_with_app_updates,
+};
 pub use log_capture::{LogCapture, capture_logs};
 pub use temp_folder::TempFolder;
 
@@ -59,6 +66,29 @@ pub struct RunningDaemon {
     pub tray_address: SocketAddr,
     pub app_address: SocketAddr,
     task: JoinHandle<()>,
+}
+
+impl RunningDaemon {
+    /// Runs `daemon` in a task of its own.
+    pub fn spawn(daemon: DeviceDaemon) -> Self {
+        let tray_address = daemon.tray_address().unwrap();
+        let app_address = daemon.app_address().unwrap();
+        let task = tokio::spawn(async move {
+            daemon.run().await;
+        });
+        Self {
+            tray_address,
+            app_address,
+            task,
+        }
+    }
+
+    /// Stops the Device daemon and waits until it has let go of its
+    /// sockets and connections.
+    pub async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl Drop for RunningDaemon {
@@ -125,16 +155,7 @@ async fn start_device_daemon_with(
         Some((ram, crashes)) => daemon.with_logs(ram, crashes),
         None => daemon,
     };
-    let tray_address = daemon.tray_address().unwrap();
-    let app_address = daemon.app_address().unwrap();
-    let task = tokio::spawn(async move {
-        daemon.run().await;
-    });
-    RunningDaemon {
-        tray_address,
-        app_address,
-        task,
-    }
+    RunningDaemon::spawn(daemon)
 }
 
 /// A [`BacklightOutput`] that records every backlight it is given, for the

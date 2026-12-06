@@ -1,8 +1,11 @@
+use app_package::TrustedKeys;
 use clap::Parser;
+use clap::ValueEnum;
 use device_crash::{CrashDir, install_panic_hook};
 use device_daemon::{
-    BacklightOutput, DEVICE_DAEMON_VERSION, DaemonConfig, DeviceDaemon, LoggingBacklight, RamLog,
-    SysfsBacklight,
+    AppDir, AppSupervisor, AppUpdateConfig, AppUpdates, BacklightOutput, DEVICE_DAEMON_VERSION,
+    DaemonConfig, DeviceDaemon, LoggingBacklight, NoSupervisor, RamLog, SysfsBacklight,
+    SystemdSupervisor,
 };
 use device_watchdog::Supervisor;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -44,9 +47,62 @@ struct Args {
     /// small files are kept.
     #[arg(long)]
     crash_dir: Option<PathBuf>,
+
+    /// The Device app's folder on the app partition (`/opt/tinything` on the
+    /// Device), where App updates are installed beside the current Device
+    /// app. Without it every App update is refused as unsupported (the
+    /// Simulator).
+    #[arg(long)]
+    app_dir: Option<PathBuf>,
+
+    /// The Device app built into TinyThing OS, which runs while no App update
+    /// is installed and is the last step of a rollback.
+    #[arg(long, default_value = "/usr/lib/tinything/device-app")]
+    builtin_app: PathBuf,
+
+    /// Folder of the App update keys to trust: every `*.pub` file in it.
+    /// Without it, or with no key in it, every App update is refused.
+    #[arg(long)]
+    update_keys: Option<PathBuf>,
+
+    /// Who starts the Device app again after an App update switched it:
+    /// `systemd` (its unit `tinything-app`, on the Device) or `none` (started
+    /// by hand, the Simulator).
+    #[arg(long, value_enum, default_value_t = AppSupervisorKind::None)]
+    app_supervisor: AppSupervisorKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum AppSupervisorKind {
+    Systemd,
+    None,
 }
 
 impl Args {
+    /// How App updates are applied, if at all (`--app-dir`). Trusts no key
+    /// when the key folder cannot be read (logged).
+    fn app_updates(&self, crashes: Option<&CrashDir>) -> Option<AppUpdateConfig> {
+        let app_dir = self.app_dir.as_ref()?;
+        let trusted_keys = match &self.update_keys {
+            Some(folder) => TrustedKeys::load(folder).unwrap_or_else(|error| {
+                tracing::error!(%error, "cannot read the App update keys; trusting none");
+                TrustedKeys::none()
+            }),
+            None => TrustedKeys::none(),
+        };
+        let supervisor: Arc<dyn AppSupervisor> = match self.app_supervisor {
+            AppSupervisorKind::Systemd => Arc::new(SystemdSupervisor::default()),
+            AppSupervisorKind::None => Arc::new(NoSupervisor),
+        };
+        let mut config = AppUpdateConfig::new(
+            AppDir::new(app_dir, &self.builtin_app),
+            trusted_keys,
+            supervisor,
+        );
+        config.crashes = crashes.cloned();
+        Some(config)
+    }
+
     /// Where the Tray app connects: what was asked for, else every address
     /// of the interface on the Device port, else loopback.
     fn tray_address(&self) -> SocketAddr {
@@ -96,10 +152,29 @@ async fn serve(args: Args) -> ExitCode {
         Some(dir) => Arc::new(SysfsBacklight::new(dir)),
         None => Arc::new(LoggingBacklight),
     };
+    // Before binding: a rollback left unfinished is finished first. A
+    // folder that cannot be used leaves the Device daemon without App
+    // updates, but serving (ADR-0004).
+    let app_updates = match args.app_updates(crashes.as_ref()) {
+        Some(app_config) => match AppUpdates::open(app_config).await {
+            Ok(updates) => Some(updates),
+            Err(error) => {
+                tracing::error!(%error, app_dir = ?args.app_dir, "cannot prepare App updates; refusing them");
+                None
+            }
+        },
+        None => None,
+    };
     let daemon = match DeviceDaemon::bind_with(&config, backlight).await {
-        Ok(daemon) => daemon
-            .with_logs(ram_log, crashes)
-            .with_supervisor(Supervisor::from_environment()),
+        Ok(daemon) => {
+            let daemon = daemon
+                .with_logs(ram_log, crashes)
+                .with_supervisor(Supervisor::from_environment());
+            match app_updates {
+                Some(updates) => daemon.with_app_updates(updates),
+                None => daemon,
+            }
+        }
         Err(error) => {
             tracing::error!(%error, ?config, "cannot listen");
             return ExitCode::FAILURE;
@@ -122,6 +197,7 @@ async fn serve(args: Args) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn args(arguments: &[&str]) -> Args {
         Args::try_parse_from(std::iter::once("device-daemon").chain(arguments.iter().copied()))
@@ -156,6 +232,46 @@ mod tests {
         ]);
 
         assert_eq!(args.tray_address(), address("10.42.1.2:5000"));
+    }
+
+    #[test]
+    fn by_default_app_updates_are_off() {
+        let args = args(&[]);
+
+        assert!(args.app_updates(None).is_none());
+        assert_eq!(args.app_supervisor, AppSupervisorKind::None);
+    }
+
+    #[test]
+    fn an_app_dir_turns_app_updates_on_with_the_built_in_copy_of_the_os() {
+        let config = args(&["--app-dir", "/opt/tinything"])
+            .app_updates(None)
+            .expect("App updates");
+
+        assert_eq!(config.app_dir.root(), Path::new("/opt/tinything"));
+        assert_eq!(
+            config.app_dir.current_program(),
+            Path::new("/usr/lib/tinything/device-app")
+        );
+        assert!(config.trusted_keys.is_empty());
+    }
+
+    #[test]
+    fn the_device_names_its_keys_and_systemd() {
+        let args = args(&[
+            "--app-dir",
+            "/opt/tinything",
+            "--update-keys",
+            "/usr/share/tinything/update-keys",
+            "--app-supervisor",
+            "systemd",
+        ]);
+
+        assert_eq!(args.app_supervisor, AppSupervisorKind::Systemd);
+        assert_eq!(
+            args.update_keys.as_deref(),
+            Some(Path::new("/usr/share/tinything/update-keys"))
+        );
     }
 
     #[test]

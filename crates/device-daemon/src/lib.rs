@@ -29,8 +29,15 @@
 //! Under systemd it tells its `Supervisor` when it serves (`READY=1`) and,
 //! from its own loop, that it is alive (`WATCHDOG=1`), so that a Device
 //! daemon that hangs is killed and started again (ticket 20).
+//!
+//! With [`AppUpdates`] it applies App updates: over the update channel, which
+//! it always serves after a protocol version mismatch (ADR-0009), or in a
+//! session. It installs a signed Device app package beside the current one,
+//! switches to it, has systemd start it (ADR-0010) and rolls it back when it
+//! fails its trial. Without them every App update is refused as unsupported.
 
 mod app_link;
+pub mod app_update;
 mod artwork_cache;
 mod backlight;
 mod logs;
@@ -38,6 +45,9 @@ mod newest_connection;
 mod ram_log;
 mod tray_link;
 
+pub use app_update::{
+    AppDir, AppHealth, AppSupervisor, AppUpdateConfig, AppUpdates, NoSupervisor, SystemdSupervisor,
+};
 pub use backlight::{BacklightOutput, LoggingBacklight, SysfsBacklight};
 pub use ram_log::{Chunks, RamLog};
 
@@ -154,6 +164,8 @@ pub struct DeviceDaemon {
     backlight: Arc<dyn BacklightOutput>,
     logs: Logs,
     supervisor: Supervisor,
+    status: watch::Sender<DeviceStatus>,
+    app_updates: Option<AppUpdates>,
 }
 
 impl fmt::Debug for DeviceDaemon {
@@ -184,7 +196,19 @@ impl DeviceDaemon {
             backlight,
             logs: Logs::default(),
             supervisor: Supervisor::none(),
+            status: watch::Sender::new(DeviceStatus::default()),
+            app_updates: None,
         })
+    }
+
+    /// Applies App updates with `updates` ([`AppUpdates::open`]). Without
+    /// this every App update is refused as unsupported, and the Device status
+    /// names no installed Device app.
+    #[must_use]
+    pub fn with_app_updates(mut self, updates: AppUpdates) -> Self {
+        self.status = updates.status();
+        self.app_updates = Some(updates);
+        self
     }
 
     /// Answers a Tray app's request for the Device's logs with what is in
@@ -254,8 +278,19 @@ impl DeviceDaemon {
             sessions: watch::Sender::new(0),
             clock: watch::Sender::new(None),
             settings: watch::Sender::new(None),
-            status: watch::Sender::new(DeviceStatus::default()),
+            status: self.status,
             logs: self.logs,
+            health: AppHealth::default(),
+            app_updates: self.app_updates.clone(),
+        };
+        let app_updates = {
+            let events = state.health.subscribe();
+            let updates = self.app_updates;
+            async move {
+                if let Some(updates) = updates {
+                    updates.run(events).await;
+                }
+            }
         };
         let (inputs, _) = broadcast::channel::<InputAction>(INPUT_QUEUE);
         // Until a Device app says otherwise the screen is on.
@@ -267,6 +302,7 @@ impl DeviceDaemon {
             tray_link::serve(self.tray_listener, state.clone(), inputs.clone()),
             app_link::serve(self.app_listener, state, inputs, backlight),
             heartbeats(&self.supervisor),
+            app_updates,
         );
     }
 }
@@ -311,11 +347,16 @@ struct State {
     /// has, and never `None` again after that. In memory only.
     settings: watch::Sender<Option<DeviceSettings>>,
     /// What the Device daemon knows about the Device beyond its own version:
-    /// the Device app's version once one has reported it. The OS version and
-    /// the Slot stay unknown until the OS exists (tickets 11 to 14).
+    /// the Device app's version once one has reported it, and the App update
+    /// fields [`AppUpdates`] keeps. The OS version and the Slot stay unknown
+    /// until ticket 14.
     status: watch::Sender<DeviceStatus>,
     /// The Device's logs, for the Tray app to ask for.
     logs: Logs,
+    /// The Device app's links on the local socket, for App update trials.
+    health: AppHealth,
+    /// App updates, if this Device daemon applies them.
+    app_updates: Option<AppUpdates>,
 }
 
 /// A view of [`State`] that follows its changes.

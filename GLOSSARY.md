@@ -33,7 +33,7 @@ The computer sees no USB network connection to the Device.
 _Avoid_: Disconnected, offline
 
 **Link**:
-The USB network connection to the Device is up, but no TinyThing session is running over it.
+The USB network connection to the Device is up, but no TinyThing session is running over it, or the connection carries only the update channel (the Device speaks another protocol version).
 _Avoid_: Connecting, half-connected
 
 **Connected**:
@@ -67,6 +67,12 @@ _Avoid_: Bundle, image (for this file), update file
 **App update key**:
 The Ed25519 key pair that signs App update packages. The dev key is in the repo and only dev images trust it; release images must not trust it. The release key is kept outside the repo.
 _Avoid_: Release key (for the dev key), certificate
+
+**Trial**:
+The first minute after an App update, in which the new Device app must connect to the Device daemon, report the version its package states, draw its first frame and then stay connected for 30 seconds; otherwise it is rolled back.
+
+**Built-in Device app**:
+The copy of the Device app inside TinyThing OS (`/usr/lib/tinything/device-app`); it runs while no App update is installed and is the last step of a rollback.
 
 **OS update**:
 A Device update that writes a new TinyThing OS into the inactive Slot and switches to it on the next boot.

@@ -216,6 +216,7 @@ mod tests {
     use crate::views::ConnectionView;
     use std::cell::RefCell;
     use tokio::sync::oneshot;
+    use tray_core::LinkReason;
 
     fn addr(text: &str) -> SocketAddr {
         text.parse().expect("a socket address")
@@ -254,7 +255,10 @@ mod tests {
         );
         // A yield between the changes lets the stream see each of them.
         let changing = async {
-            for state in [ConnectionState::Link, ConnectionState::Connected] {
+            for state in [
+                ConnectionState::Link(LinkReason::Attempting),
+                ConnectionState::Connected,
+            ] {
                 tokio::task::yield_now().await;
                 sender.send_replace(state);
             }
@@ -303,7 +307,7 @@ mod tests {
             device_sender.send_replace(Some(info(Some(SoftwareVersion::new(0, 3, 2)))));
             tokio::task::yield_now().await;
             device_sender.send_replace(None);
-            state_sender.send_replace(ConnectionState::Link);
+            state_sender.send_replace(ConnectionState::Link(LinkReason::Attempting));
             tokio::task::yield_now().await;
             drop(state_sender);
         };

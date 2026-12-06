@@ -1,5 +1,6 @@
 //! The local socket to the Device app.
 
+use crate::app_update::{LinkEvent, health::LinkGuard};
 use crate::{
     Arrived, ArtworkNews, NOT_CONNECTED_HOLD, State, StateView, backlight::BacklightSafety,
     newest_connection,
@@ -43,12 +44,14 @@ async fn handle(
     // Dropped however this ends, also when a new connection aborts it.
     let _link = backlight.on_link();
     let _lifetime = LinkLifetime(Instant::now());
+    // Published as ended however this ends, for an App update's trial.
+    let link = state.health.opened();
     let (read, write) = stream.into_split();
     let mut reader = MessageReader::new(read);
     let mut writer = MessageWriter::new(write);
     tokio::select! {
         result = send_to_app(&mut writer, state.subscribe()) => result,
-        result = receive_from_app(&mut reader, &inputs, &state, &backlight) => result,
+        result = receive_from_app(&mut reader, &inputs, &state, &backlight, &link) => result,
     }
 }
 
@@ -150,17 +153,20 @@ async fn send_to_app(
 
 /// Passes the Device app's input actions on to the Tray app link, its version
 /// on to the Device status, its log lines into the Device's logs, and applies
-/// the backlight it chooses.
+/// the backlight it chooses. Its version and that it has drawn go to the
+/// health feed as well, under `link`.
 async fn receive_from_app(
     reader: &mut MessageReader<OwnedReadHalf, AppMessage>,
     inputs: &broadcast::Sender<InputAction>,
     state: &State,
     backlight: &BacklightSafety,
+    link: &LinkGuard,
 ) -> Result<(), AppLinkError> {
     while let Some(message) = reader.recv().await? {
         match message {
             AppMessage::Version(version) => {
                 tracing::info!(%version, "Device app version");
+                link.publish(LinkEvent::Version(link.id(), version));
                 state.status.send_if_modified(|status| {
                     let changed = status.app_version != Some(version);
                     status.app_version = Some(version);
@@ -169,9 +175,9 @@ async fn receive_from_app(
             }
             AppMessage::Backlight(requested) => backlight.apply(requested),
             AppMessage::Log(line) => state.logs.push_app_line(&line),
-            // Placeholder until the App update's trial uses it (ticket 13, P4).
             AppMessage::Drawn => {
-                tracing::info!("Device app drew its first frame (not yet handled)")
+                tracing::info!("Device app drew its first frame");
+                link.publish(LinkEvent::Drawn(link.id()));
             }
             AppMessage::Input(action) => {
                 tracing::debug!(?action, "input action from the Device app");
