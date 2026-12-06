@@ -115,6 +115,10 @@ _Avoid_: Night dimming, sleep, screensaver
 The setting that turns the Backlight fully off once the Device has not been Connected for a delay (No link counts as not Connected). Input or a new Connected turns it on again; the first input while it is off only wakes the screen. Off by default.
 _Avoid_: Sleep, standby, display off
 
+**Off by hand**:
+The screen turned off with button 4, as opposed to by the Screen off setting. It stays off until input wakes it (the first input only wakes the screen); a song change, a new Connected, new settings or any delay do not turn it on.
+_Avoid_: Manual screen off, screen lock
+
 ### Media
 
 **Media session**:

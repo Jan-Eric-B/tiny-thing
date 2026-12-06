@@ -10,6 +10,7 @@ pub mod daemon_link;
 pub mod evdev;
 pub mod fonts;
 mod input;
+mod line_scroll;
 pub mod log_forwarding;
 mod play_pause;
 mod progress;

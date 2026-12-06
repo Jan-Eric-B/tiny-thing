@@ -4,8 +4,8 @@
 // are drawn at, so each is placed at its own size and never rescaled.
 //
 // Physical input arrives as key events. In the Simulator the keyboard
-// stands in for the Device: Enter is the dial press, 1, 2 and 3 are buttons
-// 1 to 3, Escape is the back button, and the right and left arrow keys (or
+// stands in for the Device: Enter is the dial press, 1, 2, 3 and 4 are buttons
+// 1 to 4, Escape is the back button, and the right and left arrow keys (or
 // the mouse wheel) turn the dial clockwise and counter-clockwise. Which action an input stands for is
 // decided in Rust (input.rs).
 
@@ -15,6 +15,8 @@ export enum DeviceInput {
     button-1,
     button-2,
     button-3,
+    // Turns the screen off and on.
+    button-4,
     // One click of the dial.
     dial-clockwise,
     dial-counter-clockwise,
@@ -36,6 +38,10 @@ export global Theme {
     // stay CONTROL_CIRCLE_WHITE_ALPHA in the protocol, and the circle never
     // gets lighter (a pressed control shrinks instead).
     out property <color> control-circle-tint: #ffffff1a;
+    // The title and the artist; also drawn by the previous look.
+    out property <length> title-size: 44px;
+    out property <int> title-weight: 700;
+    out property <length> artist-size: 30px;
 }
 
 // How the screen moves.
@@ -44,6 +50,15 @@ export global Motion {
     // The Device renders in software and redraws the whole screen on every
     // frame of a fade, so this stays short.
     out property <duration> song-fade: 250ms;
+    // How fast a title or artist too wide for its line scrolls, in pixels a
+    // second: a pace to read at as it goes. The Device redraws the line on
+    // every frame while it scrolls, and at rest not at all.
+    out property <length> scroll-speed: 100px;
+
+    // How long a scroll of `distance` takes.
+    pure public function scroll-time(distance: length) -> duration {
+        return distance / Motion.scroll-speed * 1s;
+    }
 }
 
 // Where a line of text or the Artwork box sits on the screen.
@@ -303,20 +318,70 @@ component ProgressBar {
     }
 }
 
-// A song's title. The current and the previous song (beneath it during a
-// song change) share it, so the previous title is drawn exactly as it was.
-component TitleText inherits Text {
-    color: #ffffff;
-    font-size: 44px;
-    font-weight: 700;
-    overflow: elide;
-}
+// A line of text on one line. Too wide for its place, it rests cut with an
+// ellipsis; while `scrolling` it shows the whole text and moves it to its end
+// at Motion.scroll-speed, and back at its start (cut again) once `scrolling`
+// ends. Rust decides when (src/line_scroll.rs); this only draws. A tap on the
+// line is reported, and nothing moves while it rests, so nothing redraws.
+// The current and the previous song (beneath it during a song change) both
+// use it, so the previous title is drawn exactly as it was.
+component ScrollingLine inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size;
+    in property <int> font-weight: 400;
+    in property <bool> scrolling;
+    // False for the previous song's line: it has no accessible label and
+    // is not tapped.
+    in property <bool> live: true;
+    // How far the text reaches beyond the line; 0 when it fits.
+    out property <length> reach: max(measure.preferred-width - root.width, 0px);
+    // How long the scroll takes; 0 when there is nothing to scroll.
+    out property <duration> scroll-time: Motion.scroll-time(root.reach);
+    // How far the text is moved from its start.
+    out property <length> offset: -text-line.x;
+    // Whether the line is cut with an ellipsis: it is too wide and rests.
+    out property <bool> elided: root.reach > 0 && !root.scrolling;
+    callback tapped();
 
-// A song's artist; shared like TitleText.
-component ArtistText inherits Text {
-    color: #ffffff;
-    font-size: 30px;
-    overflow: elide;
+    clip: true;
+    height: measure.preferred-height;
+    // The line takes the width it is given; the text beyond it is clipped.
+    min-width: 0px;
+    preferred-width: 0px;
+
+    // Measures the whole text on one line, which the text drawn cannot,
+    // as how it is cut depends on how wide it is.
+    measure := Text {
+        visible: false;
+        text: root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        overflow: clip;
+        accessible-role: none;
+    }
+
+    text-line := Text {
+        x: root.scrolling ? -root.reach : 0px;
+        width: root.elided || root.reach == 0 ? root.width : self.preferred-width;
+        text: root.text;
+        color: #ffffff;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        overflow: root.elided ? TextOverflow.elide : TextOverflow.clip;
+        accessible-label: root.live ? root.text : "";
+
+        animate x {
+            enabled: root.scrolling;
+            duration: root.scroll-time;
+            easing: linear;
+        }
+    }
+
+    if root.live: TouchArea {
+        clicked => {
+            root.tapped();
+        }
+    }
 }
 
 // The Artwork at its own pixel size.
@@ -326,7 +391,8 @@ component ArtworkImage inherits Image {
 }
 
 // The box the Artwork sits in the middle of, with a placeholder while the
-// Artwork is on its way; shared like TitleText. The user of it sizes it.
+// Artwork is on its way. The current and the previous song both use it, so
+// the previous Artwork is drawn exactly as it was. The user of it sizes it.
 component ArtworkBox inherits Rectangle {
     // Whether the Artwork is here and shown.
     in property <bool> shown;
@@ -467,6 +533,19 @@ export component AppWindow inherits Window {
     in property <bool> title-fades;
     in property <bool> artist-fades;
     in property <bool> artwork-fades;
+    // Whether the title or the artist scrolls to its end now; and, out, how
+    // long that takes (0 when it fits) and whether it rests cut with an
+    // ellipsis.
+    in property <bool> title-scrolling;
+    in property <bool> artist-scrolling;
+    out property <duration> title-scroll-time: title-text.scroll-time;
+    out property <duration> artist-scroll-time: artist-text.scroll-time;
+    // How far the title and the artist are moved from their start; only for
+    // tests (a seam to watch the scroll by), nothing on the screen reads them.
+    out property <length> title-offset: title-text.offset;
+    out property <length> artist-offset: artist-text.offset;
+    out property <bool> title-elided: title-text.elided;
+    out property <bool> artist-elided: artist-text.elided;
     // The look shown now, for the next fade to start from.
     out property <Look> look: {
         title: root.now-playing-title,
@@ -515,6 +594,9 @@ export component AppWindow inherits Window {
     callback touch-control(TouchControl);
     // The progress bar was tapped at this fraction of the way along.
     callback seek(float);
+    // The title or the artist was tapped.
+    callback title-tapped();
+    callback artist-tapped();
     // The screen was touched anywhere that is not a control, or, while the
     // screen is off, anywhere at all.
     callback touched();
@@ -552,22 +634,25 @@ export component AppWindow inherits Window {
             read-out: false;
         }
 
-        previous-title := TitleText {
+        previous-title := ScrollingLine {
             x: root.previous.title-place.x;
             y: root.previous.title-place.y;
             width: root.previous.title-place.width;
             text: root.previous.title;
-            accessible-role: none;
-            accessible-label: "";
+            font-size: Theme.title-size;
+            font-weight: Theme.title-weight;
+            scrolling: false;
+            live: false;
         }
 
-        previous-artist := ArtistText {
+        previous-artist := ScrollingLine {
             x: root.previous.artist-place.x;
             y: root.previous.artist-place.y;
             width: root.previous.artist-place.width;
             text: root.previous.artist;
-            accessible-role: none;
-            accessible-label: "";
+            font-size: Theme.artist-size;
+            scrolling: false;
+            live: false;
         }
     }
 
@@ -621,6 +706,10 @@ export component AppWindow inherits Window {
             }
             if (event.text == "3") {
                 root.device-input(DeviceInput.button-3);
+                return accept;
+            }
+            if (event.text == "4") {
+                root.device-input(DeviceInput.button-4);
                 return accept;
             }
             if (event.text == Key.Escape) {
@@ -699,14 +788,25 @@ export component AppWindow inherits Window {
                         spacing: 12px;
                         alignment: center;
 
-                        title-text := TitleText {
+                        title-text := ScrollingLine {
                             text: root.now-playing-title;
+                            font-size: Theme.title-size;
+                            font-weight: Theme.title-weight;
+                            scrolling: root.title-scrolling;
                             opacity: root.title-fades ? root.fade-in : 1;
+                            tapped => {
+                                root.title-tapped();
+                            }
                         }
 
-                        artist-text := ArtistText {
+                        artist-text := ScrollingLine {
                             text: root.now-playing-artist;
+                            font-size: Theme.artist-size;
+                            scrolling: root.artist-scrolling;
                             opacity: root.artist-fades ? root.fade-in : 1;
+                            tapped => {
+                                root.artist-tapped();
+                            }
                         }
 
                         if root.has-now-playing && root.has-progress: ProgressBar {

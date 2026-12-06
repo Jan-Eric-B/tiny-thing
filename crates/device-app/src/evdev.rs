@@ -23,7 +23,7 @@ pub const KEY_ESC: u16 = 1;
 pub const KEY_1: u16 = 2;
 pub const KEY_2: u16 = 3;
 pub const KEY_3: u16 = 4;
-/// Button 4, unassigned.
+/// Button 4, which turns the screen off and on.
 pub const KEY_4: u16 = 5;
 pub const KEY_ENTER: u16 = 28;
 /// The button on top beside the dial, unassigned.
@@ -90,8 +90,7 @@ impl InputEvent {
 }
 
 /// The input a button event stands for: a press of the dial or of buttons
-/// 1 to 3 or back. A release, a repeat, button 4 and the top button stand
-/// for nothing.
+/// 1 to 4 or back. A release, a repeat and the top button stand for nothing.
 pub fn button(event: InputEvent) -> Option<DeviceInput> {
     // 1 is a press; 0 a release and 2 a repeat (the Device sends none, but
     // a held key acts once either way).
@@ -103,6 +102,7 @@ pub fn button(event: InputEvent) -> Option<DeviceInput> {
         KEY_1 => Some(DeviceInput::Button1),
         KEY_2 => Some(DeviceInput::Button2),
         KEY_3 => Some(DeviceInput::Button3),
+        KEY_4 => Some(DeviceInput::Button4),
         KEY_ESC => Some(DeviceInput::Back),
         _ => None,
     }

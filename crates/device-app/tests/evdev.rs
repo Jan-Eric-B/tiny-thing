@@ -21,6 +21,7 @@ fn a_button_press_is_its_input() {
     assert_eq!(button(press(KEY_1)), Some(DeviceInput::Button1));
     assert_eq!(button(press(KEY_2)), Some(DeviceInput::Button2));
     assert_eq!(button(press(KEY_3)), Some(DeviceInput::Button3));
+    assert_eq!(button(press(KEY_4)), Some(DeviceInput::Button4));
     assert_eq!(button(press(KEY_ESC)), Some(DeviceInput::Back));
 }
 
@@ -32,8 +33,7 @@ fn releases_and_repeats_are_nothing() {
 }
 
 #[test]
-fn button_4_and_the_top_button_are_nothing() {
-    assert_eq!(button(press(KEY_4)), None);
+fn the_top_button_is_nothing() {
     assert_eq!(button(press(KEY_M)), None);
 }
 

@@ -565,3 +565,174 @@ fn the_simulators_overlay_is_a_choice_and_without_it_the_backlight_still_decides
     assert_eq!(harness.sent.take(), []);
     assert_eq!(harness.backlight(), on(100));
 }
+
+// Button 4 turns the screen off by hand and on again. While it is off by hand,
+// any input wakes it and only wakes it, and nothing else turns it on.
+
+impl Harness {
+    /// Connected with a song playing, so there are controls, and the screen
+    /// turned off by button 4.
+    fn screen_off_by_hand(&self) {
+        self.connect_with(DeviceSettings::default());
+        self.report(Some(PlaybackState::Playing));
+        self.press_key("4");
+        assert_eq!(
+            self.backlight(),
+            Backlight::Off,
+            "button 4 did not turn it off"
+        );
+    }
+}
+
+#[test]
+fn button_4_turns_the_screen_off_and_pressed_again_on_at_the_brightness() {
+    let harness = Harness::new();
+    harness.connect_with(DeviceSettings {
+        brightness: brightness(70),
+        ..DeviceSettings::default()
+    });
+    harness.report(Some(PlaybackState::Playing));
+
+    harness.press_key("4");
+    assert_eq!(harness.backlight(), Backlight::Off);
+    assert_eq!(harness.overlay(), "off");
+
+    harness.press_key("4");
+    assert_eq!(harness.backlight(), on(70));
+    assert_eq!(harness.overlay(), "70");
+    // Button 4 sends nothing to the Tray app, either way.
+    assert_eq!(harness.sent.take(), []);
+}
+
+#[test]
+fn the_screen_stays_off_by_hand_across_a_song_change_and_a_new_connected() {
+    let harness = Harness::new();
+    harness.screen_off_by_hand();
+
+    harness.report(Some(PlaybackState::Paused));
+    harness.report(None);
+    harness.screen.show(DaemonMessage::Connected(false));
+    harness.screen.show(DaemonMessage::Connected(true));
+    harness.report(Some(PlaybackState::Playing));
+    harness.screen.show(DaemonMessage::Settings(going_off(5)));
+
+    assert_eq!(harness.backlight(), Backlight::Off);
+}
+
+#[test]
+fn the_screen_stays_off_by_hand_however_long_it_is_left() {
+    let harness = Harness::new();
+    harness.connect_with(dimming(100, 5, 20));
+    harness.report(None);
+    harness.press_key("4");
+
+    // Dim when idle does not light it, and nothing else does with time.
+    harness.advance(1000 * MINUTE);
+
+    assert_eq!(harness.backlight(), Backlight::Off);
+}
+
+/// A screen turned off by hand that `input` wakes: it lights at the
+/// brightness, `input` did nothing else, and the next input acts as usual.
+fn input_only_wakes_a_screen_off_by_hand(input: impl Fn(&Harness)) {
+    let harness = Harness::new();
+    harness.screen_off_by_hand();
+
+    input(&harness);
+
+    assert_eq!(harness.backlight(), on(100));
+    assert_eq!(harness.sent.take(), []);
+    harness.press_key("3");
+    assert_eq!(harness.sent.take(), [InputAction::Next]);
+}
+
+#[test]
+fn a_button_only_wakes_a_screen_off_by_hand() {
+    input_only_wakes_a_screen_off_by_hand(|harness| harness.press_key("1"));
+}
+
+#[test]
+fn button_2_only_wakes_a_screen_off_by_hand() {
+    input_only_wakes_a_screen_off_by_hand(|harness| harness.press_key("2"));
+}
+
+#[test]
+fn the_dial_only_wakes_a_screen_off_by_hand() {
+    input_only_wakes_a_screen_off_by_hand(|harness| harness.press_key(Key::RightArrow));
+}
+
+#[test]
+fn the_dial_press_only_wakes_a_screen_off_by_hand() {
+    input_only_wakes_a_screen_off_by_hand(|harness| harness.press_key(Key::Return));
+}
+
+#[test]
+fn the_back_button_only_wakes_a_screen_off_by_hand() {
+    input_only_wakes_a_screen_off_by_hand(|harness| harness.press_key(Key::Escape));
+}
+
+#[test]
+fn a_touch_on_nothing_only_wakes_a_screen_off_by_hand() {
+    input_only_wakes_a_screen_off_by_hand(Harness::tap_the_corner);
+}
+
+#[test]
+fn a_touch_on_a_control_only_wakes_a_screen_off_by_hand() {
+    input_only_wakes_a_screen_off_by_hand(|harness| harness.tap("Next"));
+}
+
+#[test]
+fn button_4_on_a_screen_off_by_screen_off_wakes_it_and_does_nothing_else() {
+    let harness = Harness::new();
+    harness.screen_off();
+
+    harness.press_key("4");
+
+    assert_eq!(harness.backlight(), on(100));
+    // It was lit by the wake, not turned off again by the press.
+    harness.advance(SECOND);
+    assert_eq!(harness.backlight(), on(100));
+    assert_eq!(harness.sent.take(), []);
+}
+
+#[test]
+fn button_4_on_a_dimmed_screen_lights_it_rather_than_turning_it_off() {
+    let harness = Harness::new();
+    harness.connect_with(dimming(80, 5, 20));
+    harness.report(None);
+    harness.advance(5 * MINUTE);
+    assert_eq!(harness.backlight(), on(20));
+
+    harness.press_key("4");
+
+    assert_eq!(harness.backlight(), on(80));
+    // Pressed again, on a lit screen, it turns it off.
+    harness.press_key("4");
+    assert_eq!(harness.backlight(), Backlight::Off);
+}
+
+#[test]
+fn after_a_wake_from_off_by_hand_dim_when_idle_and_screen_off_work_as_before() {
+    let harness = Harness::new();
+    harness.connect_with(dimming(100, 5, 20));
+    harness.report(None);
+    harness.press_key("4");
+    harness.press_key("1");
+    assert_eq!(harness.backlight(), on(100));
+
+    harness.advance(5 * MINUTE - SECOND);
+    assert_eq!(harness.backlight(), on(100));
+    harness.advance(SECOND);
+    assert_eq!(harness.backlight(), on(20));
+}
+
+#[test]
+fn without_button_4_screen_off_and_dim_when_idle_behave_as_before() {
+    let harness = Harness::new();
+    harness.screen_off();
+
+    harness.press_key("1");
+    assert_eq!(harness.backlight(), on(100));
+    harness.advance(5 * MINUTE);
+    assert_eq!(harness.backlight(), Backlight::Off);
+}

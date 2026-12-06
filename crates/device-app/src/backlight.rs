@@ -29,6 +29,10 @@ struct Facts {
     /// Since when the Device has not been Connected (No link counts as not
     /// Connected); `None` while it is.
     not_connected_since: Option<Instant>,
+    /// Whether the user turned the screen off with button 4 and no input has
+    /// woken it since. Only input ends it: not a song, a new Connected, new
+    /// settings, nor any delay, so the Device stays dark at night.
+    off_by_hand: bool,
 }
 
 /// What the screen should do, and when that changes by itself.
@@ -42,6 +46,7 @@ struct Decision {
 
 /// How bright the screen is at `now`.
 ///
+/// - Off by hand: off, until input wakes it. Nothing else changes it.
 /// - Screen off when not Connected, if on: off once the Device has not been
 ///   Connected for its delay, counted from the later of the moment it stopped
 ///   being Connected and the last activity, so input while off brings the
@@ -52,6 +57,12 @@ struct Decision {
 ///
 /// Off wins over dimmed, dimmed over normal.
 fn decide(settings: &DeviceSettings, facts: &Facts, now: Instant) -> Decision {
+    if facts.off_by_hand {
+        return Decision {
+            backlight: Backlight::Off,
+            next_change: None,
+        };
+    }
     let off_at = facts
         .not_connected_since
         .filter(|_| settings.screen_off.enabled)
@@ -96,6 +107,7 @@ impl BacklightControl {
                 last_activity: now,
                 playing: false,
                 not_connected_since: Some(now),
+                off_by_hand: false,
             },
         }
     }
@@ -107,9 +119,23 @@ impl BacklightControl {
         self.facts.last_activity = now;
     }
 
-    /// Touch, dial or button input at `now`.
+    /// Touch, dial or button input at `now`: it also wakes a screen turned off
+    /// by hand.
     fn input(&mut self, now: Instant) {
         self.facts.last_activity = now;
+        self.facts.off_by_hand = false;
+    }
+
+    /// Button 4 at `now`: turns a screen that is lit at the normal brightness
+    /// off by hand. Pressed on a dimmed or dark screen it is any other input:
+    /// it wakes the screen and nothing more.
+    fn button_4(&mut self, now: Instant) {
+        if self.decide(now).backlight == Backlight::On(self.settings.brightness) {
+            self.facts.last_activity = now;
+            self.facts.off_by_hand = true;
+        } else {
+            self.input(now);
+        }
     }
 
     /// Whether something plays from `now` on. Starting or stopping counts as
@@ -166,6 +192,9 @@ pub(crate) struct ScreenBacklight {
     timer: Timer,
     /// The monotonic time, by which everything on the screen moves on.
     now: Rc<dyn Fn() -> Instant>,
+    /// Told whenever the screen goes dark or is lit again
+    /// ([`on_dark_changed`](Self::on_dark_changed)).
+    dark_changed: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl ScreenBacklight {
@@ -178,7 +207,15 @@ impl ScreenBacklight {
             chosen: watch::Sender::new(Backlight::default()),
             timer: Timer::default(),
             now,
+            dark_changed: RefCell::new(None),
         })
+    }
+
+    /// Calls `changed` whenever the screen goes dark or is lit again, by
+    /// input, button 4 or the rule's own timer; whether it is dark is the
+    /// window's `screen-off` by then.
+    pub(crate) fn on_dark_changed(&self, changed: impl Fn() + 'static) {
+        *self.dark_changed.borrow_mut() = Some(Box::new(changed));
     }
 
     /// How bright the screen is meant to be, as it changes.
@@ -221,6 +258,13 @@ impl ScreenBacklight {
         }
     }
 
+    /// Button 4 on the Device: turns the screen off by hand, or wakes it.
+    pub(crate) fn button_4(self: &Rc<Self>) {
+        let now = (self.now)();
+        self.control.borrow_mut().button_4(now);
+        self.show();
+    }
+
     /// Shows the backlight the settings, the input, what plays and the
     /// connection add up to, tells the Device daemon, and keeps it so until
     /// [`Decision::next_change`]: the screen dims or goes off on time.
@@ -230,6 +274,7 @@ impl ScreenBacklight {
             backlight,
             next_change,
         } = self.control.borrow().decide(now);
+        let was_dark = self.window.get_screen_off();
         match backlight {
             Backlight::On(brightness) => {
                 self.window
@@ -237,6 +282,11 @@ impl ScreenBacklight {
                 self.window.set_screen_off(false);
             }
             Backlight::Off => self.window.set_screen_off(true),
+        }
+        if self.window.get_screen_off() != was_dark
+            && let Some(changed) = &*self.dark_changed.borrow()
+        {
+            changed();
         }
         self.chosen.send_if_modified(|chosen| {
             let changed = *chosen != backlight;
@@ -313,6 +363,7 @@ mod tests {
             last_activity: at,
             playing: false,
             not_connected_since: None,
+            off_by_hand: false,
         }
     }
 
@@ -540,5 +591,53 @@ mod tests {
             on(100)
         );
         assert_eq!(control.decide(stopped + 5 * MINUTE).backlight, on(20));
+    }
+
+    #[test]
+    fn off_by_hand_is_off_whatever_the_settings_and_the_time() {
+        let start = Instant::now();
+        let settings = settings(100, Some((5, 20)), Some(5));
+        let facts = Facts {
+            off_by_hand: true,
+            ..idle(start)
+        };
+
+        let decision = decide(&settings, &facts, start + 1000 * MINUTE);
+
+        assert_eq!(decision.backlight, Backlight::Off);
+        assert_eq!(decision.next_change, None);
+    }
+
+    #[test]
+    fn button_4_turns_a_lit_screen_off_and_input_wakes_it() {
+        let start = Instant::now();
+        let mut control = BacklightControl::new(start);
+        control.connected(true, start);
+        control.set_settings(settings(70, Some((5, 20)), None), start);
+
+        control.button_4(start + SECOND);
+        assert_eq!(control.decide(start + SECOND).backlight, Backlight::Off);
+        // A song, a new Connected and new settings leave it off.
+        control.playing(true, start + 2 * SECOND);
+        control.connected(false, start + 3 * SECOND);
+        control.connected(true, start + 4 * SECOND);
+        control.set_settings(settings(70, Some((5, 20)), None), start + 5 * SECOND);
+        assert_eq!(control.decide(start + 6 * SECOND).backlight, Backlight::Off);
+
+        control.input(start + 7 * SECOND);
+        assert_eq!(control.decide(start + 7 * SECOND).backlight, on(70));
+    }
+
+    #[test]
+    fn button_4_on_a_dimmed_screen_only_lights_it() {
+        let start = Instant::now();
+        let mut control = BacklightControl::new(start);
+        control.connected(true, start);
+        control.set_settings(settings(70, Some((5, 20)), None), start);
+        assert_eq!(control.decide(start + 5 * MINUTE).backlight, on(20));
+
+        control.button_4(start + 5 * MINUTE);
+
+        assert_eq!(control.decide(start + 5 * MINUTE).backlight, on(70));
     }
 }

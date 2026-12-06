@@ -5,6 +5,7 @@ use crate::artworks::{Artworks, Shown, TakenIn};
 use crate::backlight::{ScreenBacklight, Woke};
 use crate::clock_face::ClockScreen;
 use crate::input::DeviceAction;
+use crate::line_scroll::{Line, LineScroll};
 use crate::play_pause::PlayPause;
 use crate::progress::Progress;
 use crate::{AppWindow, Look, Motion, input};
@@ -18,6 +19,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+pub use crate::line_scroll::{SCROLL_END_HOLD, SCROLL_START_DELAY};
 
 /// How often the progress bar moves on while playing. Often enough that the
 /// bar moves smoothly (a pixel or less a step for a song of a few minutes)
@@ -100,6 +103,10 @@ struct State {
     volume: Cell<Option<Volume>>,
     /// Hides the Volume indicator once the Volume rests.
     volume_hold: Timer,
+    /// When the title scrolls ([`LineScroll`]).
+    title_scroll: Rc<LineScroll>,
+    /// When the artist scrolls.
+    artist_scroll: Rc<LineScroll>,
     /// The Artworks held, ready to draw. During a song change the window's
     /// `previous` look holds the previous song's images too, until the fade
     /// ends.
@@ -232,6 +239,8 @@ impl Screen {
             hold: Timer::default(),
             volume: Cell::new(None),
             volume_hold: Timer::default(),
+            title_scroll: LineScroll::new(window, Line::Title),
+            artist_scroll: LineScroll::new(window, Line::Artist),
             artworks: RefCell::new(Artworks::default()),
             on_screen: RefCell::new(OnScreen::NotYet),
             awaited: RefCell::new(None),
@@ -250,15 +259,34 @@ impl Screen {
         // The window holds only weak references, so dropping the `Screen`
         // frees it even though the window outlives it.
         let weak = Rc::downgrade(&state);
+        state.backlight.on_dark_changed(move || {
+            if let Some(state) = weak.upgrade() {
+                state.show_lines_seen();
+            }
+        });
+        let weak = Rc::downgrade(&state);
         window.on_device_input(move |device_input| {
             match input::device_input_action(device_input) {
                 DeviceAction::Input(action) => act(&weak, action),
                 DeviceAction::Back => back(&weak),
+                DeviceAction::ToggleScreen => toggle_screen(&weak),
             }
         });
         let weak = Rc::downgrade(&state);
         window.on_touch_control(move |control| {
             act(&weak, input::touch_control_action(control));
+        });
+        let weak = Rc::downgrade(&state);
+        window.on_title_tapped(move || {
+            if let Some(state) = acting(&weak) {
+                state.title_scroll.tapped();
+            }
+        });
+        let weak = Rc::downgrade(&state);
+        window.on_artist_tapped(move || {
+            if let Some(state) = acting(&weak) {
+                state.artist_scroll.tapped();
+            }
         });
         let weak = Rc::downgrade(&state);
         window.on_seek(move |fraction| seek(&weak, fraction));
@@ -382,6 +410,15 @@ fn acting(state: &Weak<State>) -> Option<Rc<State>> {
     match state.backlight.wake() {
         Woke::AlreadyOn => Some(state),
         Woke::JustWoke => None,
+    }
+}
+
+/// Button 4: turns the screen off by hand, or, on a dimmed or dark screen,
+/// wakes it and does nothing more. It acts on the backlight only, so it does
+/// not go through [`acting`].
+fn toggle_screen(state: &Weak<State>) {
+    if let Some(state) = state.upgrade() {
+        state.backlight.button_4();
     }
 }
 
@@ -590,10 +627,17 @@ impl State {
                     )
                 })
                 .unwrap_or((String::new(), String::new(), PlaybackState::Paused, None));
-            let same_song = window.get_now_playing_title() == title.as_str()
-                && window.get_now_playing_artist() == artist.as_str();
+            let same_title = window.get_now_playing_title() == title.as_str();
+            let same_artist = window.get_now_playing_artist() == artist.as_str();
+            let same_song = same_title && same_artist;
             window.set_now_playing_title(title.into());
             window.set_now_playing_artist(artist.into());
+            if !same_title {
+                self.title_scroll.text_changed();
+            }
+            if !same_artist {
+                self.artist_scroll.text_changed();
+            }
             // The holds keep running: should this report end an
             // optimistic state, the expiry later changes nothing.
             self.play_pause.borrow_mut().report(playback);
@@ -729,6 +773,15 @@ impl State {
         self.show_screen();
     }
 
+    /// Tells the title and the artist whether they can be seen: the screen is
+    /// lit and shows Now Playing. The one place that decides it, for starting
+    /// a scroll and for stopping one.
+    fn show_lines_seen(&self) {
+        let seen = !self.window.get_screen_off() && !self.window.get_clock_shown();
+        self.title_scroll.seen(seen);
+        self.artist_scroll.seen(seen);
+    }
+
     /// Shows the Clock screen or Now Playing ([`ClockScreen`]), the Clock as
     /// it is now, and keeps it so until [`ClockScreen::next_change`]: the
     /// minute turns on time while the Clock shows, and the Clock shows once
@@ -740,6 +793,7 @@ impl State {
         drop(clock_screen);
         let window = &self.window;
         window.set_clock_shown(face.is_some());
+        self.show_lines_seen();
         if let Some(face) = face {
             window.set_clock_time(face.time.into());
             window.set_clock_marker(face.marker.into());
