@@ -1,0 +1,5 @@
+# The Chromium layer is checked out but never built
+
+meta-superbird's `layer.conf` declares `LAYERDEPENDS_superbird = "core meson chromium-browser-layer"`, so bitbake refuses to parse it unless meta-browser's meta-chromium layer is in the build. Being in the build costs only parse time, though: bitbake builds what the image depends on, and the TinyThing OS image (no browser, no compositor, ADR-0002) depends on nothing from that layer. So the TinyThing fork of yocto-superbird carries no patch for it; the build checks out meta-browser at the commit yocto-superbird's `kas/base.yml` pins, and `just check-no-chromium` in `os/` proves from the image's dependency graph that Chromium stays out.
+
+Patching the dependency away in the fork was rejected for now: meta-superbird also carries a `chromium-ozone-wayland` bbappend, so dropping the layer means two patches to keep in step with every pin move, against a parse cost of seconds. If a pin move ever makes the Chromium layer pull a build into the image, or fail to parse, the fork gets the patch then.

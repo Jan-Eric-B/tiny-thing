@@ -1,0 +1,81 @@
+# TinyThing OS: build, back up and flash. Run on the Ubuntu build VM
+# (ADR-0008), from a clone of this repository (see README.md).
+
+export KAS_CONTAINER_ENGINE := env_var_or_default('KAS_CONTAINER_ENGINE', 'podman')
+# Sources, downloads, sstate and the bitbake build tree live here.
+export KAS_WORK_DIR := env_var_or_default('KAS_WORK_DIR', env_var('HOME') / "tinything-build")
+export KAS_BUILD_DIR := KAS_WORK_DIR / "build"
+
+kas_file := "os/kas/tinything-dev.yml"
+image := "tinything-dev-image"
+deploy := KAS_BUILD_DIR / "tmp/deploy/images/superbird"
+key_dir := "meta-tinything/recipes-core/tinything-root-ssh/files"
+superbird_tool := env_var('HOME') / "tools/superbird-tool"
+
+default:
+  @just --list
+
+# Copy the Device key's public half (copied over from Windows, see README.md) into the layer. Not tracked by git.
+ssh-key pubkey=(env_var('HOME') / "tinything_ed25519.pub"):
+  #!/usr/bin/env bash
+  set -euo pipefail
+  pub="{{pubkey}}"
+  case "$pub" in *.pub) ;; *) echo "Give the .pub file, never the private key" >&2; exit 1;; esac
+  install -m 0644 "$pub" "{{key_dir}}/authorized_keys"
+  echo "authorized_keys ready from $pub"
+
+# Build the dev image. Records disk use before and after in build-disk-use.txt.
+build:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  test -s "{{key_dir}}/authorized_keys" || { echo "No SSH key yet: run 'just ssh-key' first" >&2; exit 1; }
+  mkdir -p "$KAS_WORK_DIR"
+  log="$KAS_WORK_DIR/build-disk-use.txt"
+  { echo "== before $(date -Is)"; df -h "$KAS_WORK_DIR"; du -sh "$KAS_WORK_DIR"; } >> "$log"
+  cd .. && kas-container build "{{kas_file}}"
+  { echo "== after $(date -Is)"; df -h "$KAS_WORK_DIR"; du -sh "$KAS_WORK_DIR"/*; } >> "$log"
+  echo "Disk use logged to $log"
+  ls -lh "{{deploy}}"/{{image}}-superbird-flashthing.zip
+
+# Bitbake shell inside the kas container.
+shell:
+  cd .. && kas-container shell "{{kas_file}}"
+
+# ADR-0007: prove the image's dependency graph holds no Chromium.
+check-no-chromium:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  cd ..
+  kas-container shell "{{kas_file}}" -c "bitbake -g {{image}} && ! grep -qi chromium pn-buildlist && echo 'no chromium in the build list'"
+
+# Keep the Car Thing attached from Windows (usbipd-win) across every reconnect. Leave running in its own terminal.
+usb-follow busid host="":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  host="{{host}}"
+  [ -n "$host" ] || host=$(ip route | awk '/^default/ {print $3; exit}')
+  usbip=$(command -v usbip || ls /usr/lib/linux-tools/*/usbip | tail -n 1)
+  echo "Attaching busid {{busid}} from $host whenever it is not attached. Ctrl+C to stop."
+  sudo sh -c "while true; do lsusb -d 1b8e: >/dev/null 2>&1 || '$usbip' attach -r '$host' -b '{{busid}}' >/dev/null 2>&1; sleep 1; done"
+
+# Full eMMC backup with superbird-tool. Device in USB mode (buttons 1+4 held while plugging in), `just usb-follow` running.
+backup dir=(env_var('HOME') / "carthing-backup"):
+  #!/usr/bin/env bash
+  set -euo pipefail
+  mkdir -p "{{dir}}"
+  py="{{superbird_tool}}/.venv/bin/python"
+  sudo "$py" "{{superbird_tool}}/superbird_tool.py" --find_device
+  sudo "$py" "{{superbird_tool}}/superbird_tool.py" --burn_mode
+  # The Car Thing reconnects in burn mode; wait for usb-follow to attach it again.
+  sleep 5
+  for _ in $(seq 60); do lsusb -d 1b8e: >/dev/null 2>&1 && break; sleep 1; done
+  echo "Dumping all partitions; this takes about two hours."
+  sudo "$py" "{{superbird_tool}}/superbird_tool.py" --dump_device "{{dir}}"
+  (cd "{{dir}}" && sha256sum * > SHA256SUMS)
+  ls -lh "{{dir}}"
+
+# Flash the dev image. Device in USB mode, `just usb-follow` running.
+flash:
+  flashthing-cli "{{deploy}}/{{image}}-superbird-flashthing.zip"
+
+# SSH to the Device runs from Windows, where its USB network appears (see README.md).

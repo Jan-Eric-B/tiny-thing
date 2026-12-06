@@ -1,0 +1,48 @@
+# TinyThing OS dev image: the meta-superbird hardware layer from the
+# TinyThing fork of yocto-superbird (pinned by commit, ADR-0001) plus
+# meta-tinything from this repository.
+#
+# Build on the Ubuntu build VM with `just build` from os/ (see os/README.md).
+header:
+  version: 18
+  includes:
+    # Pinned bitbake, oe-core, meta-oe, meta-meson, meta-swupdate and
+    # meta-browser, the meta-meson patches, rm_work, ccache and the shared
+    # sstate mirror and hash server.
+    - repo: yocto-superbird
+      file: kas/base.yml
+
+distro: tinything
+
+machine: superbird
+
+target:
+  - tinything-dev-image
+
+repos:
+  # This repository (the one holding this file).
+  tiny-thing:
+    layers:
+      os/meta-tinything:
+
+  yocto-superbird:
+    url: https://github.com/Jan-Eric-B/yocto-superbird
+    branch: main
+    commit: 6c72b0afe0c461f5e14b6256d949737f32d74055
+    path: sources/yocto-superbird
+    layers:
+      meta-superbird:
+
+local_conf_header:
+  # Replaces the `base` entry from yocto-superbird's kas/base.yml. Same
+  # rm_work and ccache setup, but without the image features that allow
+  # root login with an empty password: the dev image takes SSH by key only.
+  base: |
+    INHERIT += "rm_work"
+    RM_WORK_EXCLUDE += "linux-superbird"
+    INHERIT += "ccache"
+    CCACHE_TOP_DIR = "${TOPDIR}/../ccache"
+    EXTRA_IMAGE_FEATURES = ""
+    DISTRO_FEATURES:append = " pam"
+    INHERIT:remove = "create-spdx"
+    CONF_VERSION = "2"

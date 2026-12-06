@@ -1,0 +1,2 @@
+# Copied in by `just ssh-key`; each builder bakes in their own Device key.
+authorized_keys
