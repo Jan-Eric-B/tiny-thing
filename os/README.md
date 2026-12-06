@@ -116,9 +116,9 @@ just flash
 
 ## 8. Check the Device
 
-After the Flash, stop `just usb-follow`, unplug, and plug the Car Thing in normally (no buttons). It now appears on Windows, not in the VM.
+After the Flash, stop `just usb-follow` (Ctrl+C), detach the Car Thing on the VM (`sudo usbip port`, then `sudo usbip detach -p <port>`), unplug, and plug it in normally (no buttons). It now appears on Windows, not in the VM. The screen keeps the boot logo: the dev image draws nothing.
 
-- **USB network:** Windows shows a new network adapter (UsbNcm) without a driver install. `ipconfig` shows it with an address `10.42.1.N`; the Device is `N+1`.
-- **SSH by key**, from PowerShell: `ssh -i $env:USERPROFILE\.ssh\tinything_ed25519 root@tinything.local` (or the `10.42.1.x` address).
-- **No root login without the key:** `ssh -o PubkeyAuthentication=no root@tinything.local` must be refused.
-- **Boot time to a shell:** on the Device, `systemd-analyze` and `systemd-analyze critical-chain sshd.service`.
+- **USB network:** Windows shows a new network adapter, "UsbNcm Host Device", with Microsoft's own driver and no install. It gets a `10.42.1.x` address by DHCP; `Resolve-DnsName tinything.local` shows the Device's (on the first boot the PC had `.59` and the Device `.58`).
+- **SSH by key**, from PowerShell: `ssh -i $env:USERPROFILE\.ssh\tinything_ed25519 root@tinything.local`.
+- **No root login without the key:** `ssh -o PubkeyAuthentication=no root@tinything.local` must be refused (`Permission denied (publickey)`).
+- **Boot time to a shell:** the image has no `systemd-analyze`; systemd logs the same figures: `journalctl -b -o short-monotonic --no-pager | grep -E "Startup finished|sshd|Reached target"`.

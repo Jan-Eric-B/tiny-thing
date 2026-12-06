@@ -1,5 +1,12 @@
 # Handoff: ticket 11, TinyThing OS dev image on the build VM
 
+> **Closed 2026-12-06: ticket 11 is done** (built, flashed, boots, SSH by key; results in the ticket). The Next steps below are finished. Still useful for later tickets: the VM facts, the rules that bite, and these lessons:
+>
+> - superbird-tool reads at 15 KB/s through usbip, so only the `env` partition is backed up (`just backup-env`). flashthing writes fast through usbip (44 s for the first Flash).
+> - In tmux commands started over SSH, `${PIPESTATUS[0]}` expands too early and always gives 0. Use `~/run-logged.sh <log> <TAG> <cmd...>` on the VM, which runs the command in `~/tiny-thing/os` and ends the log with `<TAG>-EXIT <real code>`.
+> - Never `pkill -f <pattern>` over SSH with the pattern in the command line: it matches its own shell and ends the session. Use a bracketed pattern such as `pgrep -af "[w]hile true"`.
+> - After a Flash, detach the Car Thing from the VM (`sudo usbip port`, `sudo usbip detach -p <port>`) once `usb-follow` is stopped, or it stays attached there.
+
 For the next agent picking up [ticket 11](issues/11-tinything-os-dev-image-boots.md). Read the ticket, [os/README.md](../../os/README.md) (the full procedure) and ADR-0001, 0005, 0007 and 0008 first.
 
 ## Where things stand (2026-12-06)
