@@ -34,7 +34,7 @@ mod newest_connection;
 mod ram_log;
 mod tray_link;
 
-pub use backlight::{BacklightOutput, LoggingBacklight};
+pub use backlight::{BacklightOutput, LoggingBacklight, SysfsBacklight};
 pub use ram_log::{Chunks, RamLog};
 
 use artwork_cache::ArtworkCache;
@@ -50,7 +50,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 
@@ -86,8 +86,49 @@ pub struct DaemonConfig {
     /// For the Tray app: the Device's USB network interface, or loopback
     /// when the Device app runs as the Simulator.
     pub tray_address: SocketAddr,
+    /// When set, the Tray app listener accepts only what arrives over this
+    /// network interface (`SO_BINDTODEVICE`), so that nothing on another
+    /// interface can reach the Device daemon (ADR-0003). Linux only: binding
+    /// fails with [`io::ErrorKind::Unsupported`] elsewhere. `None` listens on
+    /// `tray_address` whatever it arrives on.
+    pub tray_interface: Option<String>,
     /// For the Device app: always a loopback address.
     pub app_address: SocketAddr,
+}
+
+/// Binds the listener for the Tray app, to the network interface of `config`
+/// when it names one.
+fn bind_tray_listener(config: &DaemonConfig) -> io::Result<TcpListener> {
+    let address = config.tray_address;
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    if let Some(interface) = &config.tray_interface {
+        bind_to_interface(&socket, interface)?;
+    }
+    // What `TcpListener::bind` does: a restart does not wait for the old
+    // connections to time out. Not on Windows, where it lets others share
+    // the port.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    // The backlog `TcpListener::bind` uses.
+    socket.listen(1024)
+}
+
+#[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+fn bind_to_interface(socket: &TcpSocket, interface: &str) -> io::Result<()> {
+    socket.bind_device(Some(interface.as_bytes()))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+fn bind_to_interface(_socket: &TcpSocket, _interface: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "listening on one network interface needs Linux",
+    ))
 }
 
 /// A Device daemon whose sockets are bound but not yet serving.
@@ -121,7 +162,7 @@ impl DeviceDaemon {
         backlight: Arc<dyn BacklightOutput>,
     ) -> io::Result<Self> {
         Ok(Self {
-            tray_listener: TcpListener::bind(config.tray_address).await?,
+            tray_listener: bind_tray_listener(config)?,
             app_listener: TcpListener::bind(config.app_address).await?,
             backlight,
             logs: Logs::default(),

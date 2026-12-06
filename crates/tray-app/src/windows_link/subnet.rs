@@ -89,6 +89,38 @@ mod tests {
     }
 
     #[test]
+    fn the_pinned_device_is_linked_with_any_computer_address_in_its_slash_29() {
+        // TinyThing OS pins the Device to 10.42.1.2/29; the computer gets .3
+        // to .6 from the Device's DHCP.
+        let device = IpAddr::V4(Ipv4Addr::new(10, 42, 1, 2));
+
+        for host in 3..=6 {
+            assert_eq!(
+                link_to(device, &[v4(10, 42, 1, host, 29)]),
+                Link::Present,
+                "10.42.1.{host}/29"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pinned_devices_slash_29_is_no_link_for_the_next_one() {
+        let device = IpAddr::V4(Ipv4Addr::new(10, 42, 1, 2));
+
+        assert_eq!(link_to(device, &[v4(10, 42, 1, 10, 29)]), Link::Absent);
+    }
+
+    #[test]
+    fn a_device_with_an_address_from_its_serial_is_linked_in_its_own_slash_29() {
+        // A Device flashed before the address was pinned: 10.42.1.58/29,
+        // the computer's address in the same /29 (10.42.1.56 to .63).
+        let device = IpAddr::V4(Ipv4Addr::new(10, 42, 1, 58));
+
+        assert_eq!(link_to(device, &[v4(10, 42, 1, 59, 29)]), Link::Present);
+        assert_eq!(link_to(device, &[v4(10, 42, 1, 3, 29)]), Link::Absent);
+    }
+
+    #[test]
     fn a_prefix_of_zero_is_no_subnet() {
         // It would hold every address; no link announces itself that way.
         assert_eq!(link_to(DEVICE, &[v4(10, 0, 0, 1, 0)]), Link::Absent);

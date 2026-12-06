@@ -42,16 +42,45 @@ use std::process::ExitCode;
 #[derive(Debug, clap::Parser)]
 #[command(version)]
 struct Args {
-    /// Address of the Device daemon: localhost for the Simulator, whose link
-    /// is always present; otherwise the Device's address on its USB network,
-    /// which is tried only while the computer has an address in its subnet.
-    #[arg(long, default_value_t = default_device())]
-    device: std::net::SocketAddr,
+    /// Address of the Device daemon, instead of the real Device's
+    /// (10.42.1.2). Tried only while the computer has an address in the
+    /// subnet of it, unless it is a loopback address.
+    #[arg(long)]
+    device: Option<std::net::SocketAddr>,
+
+    /// Connect to the Simulator on this computer (127.0.0.1), whose link is
+    /// always present, instead of the real Device. `--device` wins.
+    #[arg(long)]
+    simulator: bool,
 }
 
-/// The address of the Device daemon when `--device` is not given.
+#[cfg(windows)]
+impl Args {
+    /// The Device daemon to connect to: `--device`, else the Simulator when
+    /// asked for, else the real Device.
+    fn device(&self) -> std::net::SocketAddr {
+        self.device.unwrap_or_else(|| {
+            if self.simulator {
+                simulator_device()
+            } else {
+                default_device()
+            }
+        })
+    }
+}
+
+/// The address of the real Device's daemon, which TinyThing OS gives a fixed
+/// address on its USB network (the computer gets another one in the same
+/// /29 by DHCP). The address of the Device daemon when neither `--device`
+/// nor `--simulator` is given.
 #[cfg(windows)]
 fn default_device() -> std::net::SocketAddr {
+    std::net::SocketAddr::from((std::net::Ipv4Addr::new(10, 42, 1, 2), protocol::DEVICE_PORT))
+}
+
+/// The address of the Device daemon of the Simulator, on this computer.
+#[cfg(windows)]
+fn simulator_device() -> std::net::SocketAddr {
     std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, protocol::DEVICE_PORT))
 }
 
@@ -62,7 +91,7 @@ fn main() -> ExitCode {
     // Logging starts inside `shell::run`, once the app's log folder is known.
     let args = Args::parse();
 
-    match shell::run(args.device, default_device()) {
+    match shell::run(args.device(), default_device()) {
         Ok(code) => {
             tracing::info!(code, "Tray app quit");
             u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
@@ -73,6 +102,57 @@ fn main() -> ExitCode {
             eprintln!("the Tray app failed: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn device(arguments: &[&str]) -> std::net::SocketAddr {
+        Args::try_parse_from(std::iter::once("tray-app").chain(arguments.iter().copied()))
+            .expect("arguments that parse")
+            .device()
+    }
+
+    fn address(text: &str) -> std::net::SocketAddr {
+        text.parse().expect("a socket address")
+    }
+
+    #[test]
+    fn by_default_the_tray_app_connects_to_the_real_device() {
+        assert_eq!(device(&[]), address("10.42.1.2:47800"));
+    }
+
+    #[test]
+    fn the_simulator_flag_connects_to_this_computer() {
+        assert_eq!(device(&["--simulator"]), address("127.0.0.1:47800"));
+    }
+
+    #[test]
+    fn a_device_address_overrides_the_default() {
+        assert_eq!(
+            device(&["--device", "10.42.1.58:47800"]),
+            address("10.42.1.58:47800")
+        );
+    }
+
+    #[test]
+    fn a_device_address_overrides_the_simulator_flag() {
+        assert_eq!(
+            device(&["--simulator", "--device", "10.42.1.58:47800"]),
+            address("10.42.1.58:47800")
+        );
+    }
+
+    #[test]
+    fn the_simulator_is_kept_in_the_autostart_arguments() {
+        // The default is the real Device, so the Simulator has to be spelled out.
+        assert_eq!(
+            commands::autostart_args(device(&["--simulator"]), default_device()),
+            ["--device", "127.0.0.1:47800"]
+        );
     }
 }
 

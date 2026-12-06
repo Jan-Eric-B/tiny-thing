@@ -114,6 +114,7 @@ async fn start_device_daemon_with(
     let daemon = DeviceDaemon::bind_with(
         &DaemonConfig {
             tray_address,
+            tray_interface: None,
             app_address: loopback_any_port,
         },
         backlight,
