@@ -153,7 +153,7 @@ The decisions and their reasons that are expensive to reverse are recorded as AD
 ### Device screens and input
 
 - Screens: Now Playing; Clock (after 2 minutes with nothing playing, or chosen with the back button); Not connected hint layered over the Clock. No clock before the first time since boot that the Device is Connected.
-- Input: dial turn = Volume ±2 %; dial press = play/pause; buttons 1/2/3 = previous / play-pause / next; button 4 unassigned; back button = toggle Now Playing / Clock; touch = on-screen controls and seek on the progress bar. Input is applied optimistically on the Device and corrected by the next state from the Tray app.
+- Input: dial turn = Volume ±2 %; dial press = play/pause; buttons 1/2/3 = previous / play-pause / next; button 4 = screen off/on; back button = toggle Now Playing / Clock; touch = on-screen controls and seek on the progress bar. Input is applied optimistically on the Device and corrected by the next state from the Tray app.
 
 ### Updates
 
@@ -202,7 +202,7 @@ There is no prior art in the repo yet; these suites set the pattern.
 
 ## Out of Scope
 
-- Weather, app shortcuts on button 4 and remapping of buttons and dial (v1.1, sharing one action model).
+- Weather, app shortcuts and remapping of buttons and dial (v1.1, sharing one action model).
 - Flashing from inside the Tray app, and installing the Windows recovery-mode USB driver from it.
 - Linux and macOS platform adapters.
 - More than one Device per computer, and pairing.
