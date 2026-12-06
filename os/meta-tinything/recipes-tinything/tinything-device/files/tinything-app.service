@@ -3,12 +3,22 @@ Description=TinyThing Device app
 # /opt/tinything is the app partition's copy of the Device app (opt-overlay).
 Requires=opt-overlay@tinything.service
 After=opt-overlay@tinything.service
-Wants=tinything-daemon.service
-After=tinything-daemon.service
+# Nothing else (ticket 22): the first screen needs no network, adbd or Device
+# daemon. The Device app shows "not connected" and connects to the Device
+# daemon's local socket by itself once that is up. If the display is not
+# there yet, it fails and is started again a second later.
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# READY=1 at the first turn of the Slint event loop (the first frame follows
+# within milliseconds), then WATCHDOG=1 from that loop every 5 s (half of
+# WatchdogSec); this covers the UI thread only. A Device app that hangs is
+# killed (SIGABRT, so no Crash report) and started again by Restart=always
+# (ticket 20); one that hangs before that fails its start after
+# TimeoutStartSec.
+Type=notify
+WatchdogSec=10s
+TimeoutStartSec=15s
 # How the picture is turned on the 480x800 portrait panel, in degrees
 # clockwise: 90 or 270 shows it landscape. This is the one place it is set.
 # /var/lib/tinything/device-app.env (for example SLINT_KMS_ROTATION=270)

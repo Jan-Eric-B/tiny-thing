@@ -1,7 +1,8 @@
 use clap::Parser;
 use device_app::screen::Screen;
-use device_app::{AppWindow, DEVICE_APP_VERSION, daemon_link, log_forwarding};
+use device_app::{AppWindow, DEVICE_APP_VERSION, daemon_link, log_forwarding, supervision};
 use device_crash::{CrashDir, install_panic_hook};
+use device_watchdog::Supervisor;
 use protocol::Backlight;
 use protocol::InputAction;
 use protocol::local::DaemonMessage;
@@ -96,6 +97,9 @@ fn main() -> ExitCode {
 
     window.set_draws_overlay(DRAWS_BACKLIGHT_OVERLAY);
     log_first_frame(started);
+    // READY=1 and the watchdog heartbeat, from this event loop (ticket 20);
+    // kept until the window closes.
+    let _supervision = supervision::start(&Supervisor::from_environment());
 
     #[cfg(all(feature = "device", target_os = "linux"))]
     {
@@ -148,9 +152,10 @@ fn main() -> ExitCode {
 }
 
 /// Logs once the first frame has gone to the display, for measuring the time
-/// from boot to the first screen. The event loop draws right after the timers
-/// of its first round, so a callback queued from one of them runs after the
-/// first frame.
+/// from boot to the first screen. Best effort: the event loop draws right
+/// after the timers of its first round, so a callback queued from one of them
+/// runs after the first frame. `READY=1` does not wait for this
+/// ([`supervision::start`]).
 fn log_first_frame(started: Instant) {
     slint::Timer::single_shot(Duration::ZERO, move || {
         let queued = slint::invoke_from_event_loop(move || {

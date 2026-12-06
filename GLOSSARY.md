@@ -83,6 +83,10 @@ _Avoid_: Syslog, console output
 A small file a Device program writes when it panics, kept on the Device across reboots (at most five). It is the only part of the Device's logging that survives a reboot, and Diagnostics carries it.
 _Avoid_: Core dump, stack trace file
 
+**Watchdog**:
+systemd's check that the Device keeps running. The Device daemon and the Device app each tell systemd every 5 seconds, from the loop that does their work, that they are alive (`WATCHDOG=1`); one that stays silent for 10 seconds is stopped and started again. For the Device app this covers its UI thread only (the Slint event loop), not its local socket and input threads. systemd in turn feeds the hardware watchdog, which resets the Device when the whole system hangs. Not the heartbeats between the Tray app and the Device daemon, which tell whether the connection is alive.
+_Avoid_: Heartbeat (for this check), keep-alive
+
 ### Screens
 
 **Clock**:

@@ -1,7 +1,8 @@
 [Unit]
 Description=TinyThing Device daemon
 # uncm0 exists once the USB gadget is bound (adbd binds it). Until then the
-# daemon cannot listen, exits and is started again.
+# daemon cannot listen, exits and is started again. It needs the interface,
+# not a network that is "online" (ticket 22).
 After=superbird-usb-gadget.service android-tools-adbd.service systemd-networkd.service network.target
 # The daemon sets the Backlight on start (ADR-0006), after systemd-backlight
 # has restored the saved value, so the daemon's value wins.
@@ -12,7 +13,13 @@ Conflicts=superbird-als.service
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# READY=1 once both sockets are bound, then WATCHDOG=1 from its event loop
+# every 5 s (half of WatchdogSec). A Device daemon that hangs is killed
+# (SIGABRT) and started again by Restart=always, which puts the screen back
+# on (ADR-0006) (ticket 20).
+Type=notify
+WatchdogSec=10s
+TimeoutStartSec=15s
 ExecStart=/usr/bin/device-daemon --tray-interface uncm0 --backlight /sys/class/backlight/backlight --crash-dir /var/lib/tinything/crashes
 Restart=always
 RestartSec=2

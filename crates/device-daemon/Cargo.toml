@@ -10,9 +10,10 @@ publish.workspace = true
 [dependencies]
 clap.workspace = true
 device-crash.workspace = true
+device-watchdog.workspace = true
 protocol.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

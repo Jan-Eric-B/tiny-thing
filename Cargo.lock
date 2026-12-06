@@ -1475,6 +1475,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "device-crash",
+ "device-watchdog",
  "fontique",
  "i-slint-backend-testing",
  "libc",
@@ -1501,6 +1502,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "device-crash",
+ "device-watchdog",
  "protocol",
  "serde",
  "test-support",
@@ -1509,6 +1511,13 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "device-watchdog"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]

@@ -21,6 +21,7 @@ IMAGE_INSTALL = " \
     packagegroup-core-boot \
     packagegroup-tinything-runtime \
     tinything-root-ssh \
+    tinything-system-config \
     tinything-device-daemon \
     tinything-device-app \
 "

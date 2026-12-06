@@ -4,9 +4,18 @@
 
 **Blocked by:** 12
 
-**Status:** open
+**Status:** in-progress
 
-- [ ] journald drop-in in the image: `Storage=volatile`, `RuntimeMaxUse=8M` (value noted), and any existing `/var/log/journal` removed or ignored on the data partition
+- [x] journald drop-in in the image: `Storage=volatile`, `RuntimeMaxUse=4M` (value noted below; the ticket asked about 8M), and any existing `/var/log/journal` removed or ignored on the data partition
 - [ ] Crash reports still written to `/var/lib/tinything/crashes` and kept across a reboot (at most five)
-- [ ] Save diagnostics still carries the Device log (it comes from the Device daemon's RAM ring, not from journald) and the Crash reports (seam 1 test unchanged and passing)
+- [x] Save diagnostics still carries the Device log (it comes from the Device daemon's RAM ring, not from journald) and the Crash reports (seam 1 test unchanged and passing)
 - [ ] Verified on the Device: after a reboot nothing is under `/var/log/journal`; `journalctl --disk-usage` stays at or below the cap after a long run; a Crash report from before the reboot is still there
+
+## Comments
+
+**2026-12-06, implementation (Lane B).**
+
+- New recipe `os/meta-tinything/recipes-core/tinything-system-config/`, in the dev image's `IMAGE_INSTALL`. `/usr/lib/systemd/journald.conf.d/50-tinything.conf`: `Storage=volatile`, `RuntimeMaxUse=4M`. 4M rather than 8M after review: the Device daemon's and the Device app's lines live twice, in the journal (their output) and in the Device daemon's 8 MiB RAM ring, and the ring is the log of record (Diagnostics carries it); the journal only needs systemd's own lines and a short tail. It sorts after systemd's `00-systemd-conf.conf` (`RuntimeMaxUse=64M`) and meta-superbird's `10-superbird.conf` (`SystemMaxUse=128M`, now unused), so its values win.
+- The old journal: journald with `Storage=volatile` leaves existing files in place (journald.conf(5)), and on the Device `/var` is the data partition, which a new image does not touch, so `/usr/lib/tmpfiles.d/00-tinything-journal.conf` (`R! /var/log/journal`) removes it at every boot, from `systemd-tmpfiles-setup` (`--create --remove --boot`, after `local-fs.target`). The image's root holds no journal (checked in the squashfs: `/var/log` is a link to `volatile/log`, and no package ships `/var/log/journal`), so the image needs no step of its own for it. Today's Device keeps 8.7 MB in `/var/log/journal`.
+- Crash reports: unchanged (`/var/lib/tinything/crashes` on the data partition, outside `/var/log/journal`); the box stays open for the check across a reboot on the Device. Save diagnostics: no code changed, the Device log comes from the Device daemon's RAM ring; `cargo test --workspace` passes, the logs tests included.
+- Waits for the Flash: the last box (nothing under `/var/log/journal` after a reboot, `journalctl --disk-usage` at most 4M, a Crash report kept).

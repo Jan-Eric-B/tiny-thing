@@ -42,12 +42,28 @@ async fn handle(
 ) -> Result<(), AppLinkError> {
     // Dropped however this ends, also when a new connection aborts it.
     let _link = backlight.on_link();
+    let _lifetime = LinkLifetime(Instant::now());
     let (read, write) = stream.into_split();
     let mut reader = MessageReader::new(read);
     let mut writer = MessageWriter::new(write);
     tokio::select! {
         result = send_to_app(&mut writer, state.subscribe()) => result,
         result = receive_from_app(&mut reader, &inputs, &state, &backlight) => result,
+    }
+}
+
+/// Logs, at warn, that the Device app link ended and how long it lived, when
+/// dropped (however the link ends). A Device app the watchdog kills leaves
+/// no Crash report, so this line in the Device log is its trace; a link that
+/// keeps ending after a few seconds is a Device app that keeps failing.
+struct LinkLifetime(Instant);
+
+impl Drop for LinkLifetime {
+    fn drop(&mut self) {
+        tracing::warn!(
+            lived_ms = self.0.elapsed().as_millis(),
+            "Device app link ended"
+        );
     }
 }
 

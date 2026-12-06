@@ -18,6 +18,7 @@ device = ["slint/backend-linuxkms", "slint/renderer-software", "dep:fontique", "
 [dependencies]
 clap.workspace = true
 device-crash.workspace = true
+device-watchdog.workspace = true
 protocol.workspace = true
 # Installs the built-in fonts (src/fonts.rs); pinned to fontique 0.12.
 slint = { workspace = true, features = ["unstable-fontique-012"] }

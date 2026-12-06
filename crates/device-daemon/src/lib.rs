@@ -25,6 +25,10 @@
 //! Both sides send heartbeats; a Tray app connection that has been silent for
 //! 3 seconds is ended, and the Device app is told whether the Device is
 //! Connected.
+//!
+//! Under systemd it tells its `Supervisor` when it serves (`READY=1`) and,
+//! from its own loop, that it is alive (`WATCHDOG=1`), so that a Device
+//! daemon that hangs is killed and started again (ticket 20).
 
 mod app_link;
 mod artwork_cache;
@@ -40,6 +44,7 @@ pub use ram_log::{Chunks, RamLog};
 use artwork_cache::ArtworkCache;
 use backlight::BacklightSafety;
 use device_crash::CrashDir;
+use device_watchdog::Supervisor;
 use logs::Logs;
 use protocol::{
     Aged, Artwork, ArtworkId, Clock, DeviceSettings, DeviceStatus, InputAction, NowPlaying,
@@ -52,7 +57,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{broadcast, watch};
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 
 /// How many input actions may wait for the Tray app link before the oldest
 /// are dropped. Far more than anyone presses while one message goes out.
@@ -79,6 +84,17 @@ pub const DEVICE_DAEMON_VERSION: SoftwareVersion = SoftwareVersion::from_parts(
     env!("CARGO_PKG_VERSION_MINOR"),
     env!("CARGO_PKG_VERSION_PATCH"),
 );
+
+/// The runtime the Device daemon runs on: one thread. A task stuck anywhere
+/// then stops the whole loop, the systemd heartbeat included, so the
+/// watchdog sees every hang (ticket 20). Blocking work must go to
+/// `spawn_blocking`, or the heartbeat stops with it. The work is small
+/// enough for one thread.
+pub fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
 
 /// Where the Device daemon listens.
 #[derive(Debug, Clone)]
@@ -137,6 +153,7 @@ pub struct DeviceDaemon {
     app_listener: TcpListener,
     backlight: Arc<dyn BacklightOutput>,
     logs: Logs,
+    supervisor: Supervisor,
 }
 
 impl fmt::Debug for DeviceDaemon {
@@ -166,6 +183,7 @@ impl DeviceDaemon {
             app_listener: TcpListener::bind(config.app_address).await?,
             backlight,
             logs: Logs::default(),
+            supervisor: Supervisor::none(),
         })
     }
 
@@ -176,6 +194,19 @@ impl DeviceDaemon {
     #[must_use]
     pub fn with_logs(mut self, ram: RamLog, crashes: Option<CrashDir>) -> Self {
         self.logs = Logs::new(ram, crashes);
+        self
+    }
+
+    /// Tells `supervisor` once the Device daemon serves, and sends it a
+    /// heartbeat as often as it asks for one while the Device daemon's loop
+    /// runs. Without this nothing is told (`Supervisor::none`).
+    ///
+    /// The heartbeat is one more future on the loop that does the work, so
+    /// it stops when that loop is stuck; that is the point. On [`runtime`]
+    /// (one thread) that covers every connection's task too.
+    #[must_use]
+    pub fn with_supervisor(mut self, supervisor: Supervisor) -> Self {
+        self.supervisor = supervisor;
         self
     }
 
@@ -230,10 +261,30 @@ impl DeviceDaemon {
         // Until a Device app says otherwise the screen is on.
         let backlight = BacklightSafety::new(self.backlight, state.settings.subscribe());
         backlight.restore();
+        // Both sockets are bound: from here on both apps can connect.
+        self.supervisor.ready();
         tokio::join!(
             tray_link::serve(self.tray_listener, state.clone(), inputs.clone()),
             app_link::serve(self.app_listener, state, inputs, backlight),
+            heartbeats(&self.supervisor),
         );
+    }
+}
+
+/// Sends `supervisor` a heartbeat as often as it asks for one, for as long as
+/// the loop this future runs on gets round to it; returns at once when no
+/// heartbeat is due.
+async fn heartbeats(supervisor: &Supervisor) {
+    let Some(every) = supervisor.heartbeat_every() else {
+        return;
+    };
+    let mut due = tokio::time::interval(every);
+    // After a stall, beat once and go on from there; never a burst that
+    // would make up for the silence.
+    due.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        due.tick().await;
+        supervisor.heartbeat();
     }
 }
 

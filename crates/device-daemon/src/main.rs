@@ -4,6 +4,7 @@ use device_daemon::{
     BacklightOutput, DEVICE_DAEMON_VERSION, DaemonConfig, DeviceDaemon, LoggingBacklight, RamLog,
     SysfsBacklight,
 };
+use device_watchdog::Supervisor;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -60,9 +61,19 @@ impl Args {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let args = Args::parse();
+    // One thread, see `device_daemon::runtime`.
+    match device_daemon::runtime() {
+        Ok(runtime) => runtime.block_on(serve(args)),
+        Err(error) => {
+            eprintln!("cannot start the runtime: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve(args: Args) -> ExitCode {
     // Logs go to the output and into a ring in RAM (at most 8 MiB), which
     // Save diagnostics fetches over the connection.
     let ram_log = RamLog::new();
@@ -86,7 +97,9 @@ async fn main() -> ExitCode {
         None => Arc::new(LoggingBacklight),
     };
     let daemon = match DeviceDaemon::bind_with(&config, backlight).await {
-        Ok(daemon) => daemon.with_logs(ram_log, crashes),
+        Ok(daemon) => daemon
+            .with_logs(ram_log, crashes)
+            .with_supervisor(Supervisor::from_environment()),
         Err(error) => {
             tracing::error!(%error, ?config, "cannot listen");
             return ExitCode::FAILURE;

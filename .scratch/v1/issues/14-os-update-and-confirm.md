@@ -11,3 +11,7 @@
 - [ ] Seam 1 test: an OS update waits while something is playing and proceeds when playback stops
 - [ ] Active Slot reported in the Handshake and shown in the settings window
 - [ ] Verified on the real Device: a good OS update switches Slot; a deliberately broken one falls back to the previous Slot
+
+## Comments
+
+- 2026-12-06 (ticket 20): "a watchdog restart within the 30 seconds counts as unhealthy" needs a signal the Device daemon can read: a watchdog kill leaves no Crash report (SIGABRT bypasses the panic hook); today it shows only as the Device app link ending early (a warn line with `lived_ms`) and in systemd's state (`NRestarts`, result `watchdog`).

@@ -1,0 +1,5 @@
+# A persistent journal from an image before ticket 21 stays on the data
+# partition otherwise: journald with Storage=volatile leaves it there, and
+# journalctl would still show it. Removed at every boot (only at boot: "!"),
+# by systemd-tmpfiles-setup once /var is mounted.
+R! /var/log/journal
