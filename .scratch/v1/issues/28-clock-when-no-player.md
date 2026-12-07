@@ -4,7 +4,7 @@
 
 **Blocked by:** none
 
-**Status:** open (proposed; confirm with the user)
+**Status:** in-progress
 
 - [ ] Find out whether the Tray core can tell "no media session" from "a session that is paused or stopped" today (the `MediaSource` adapter on Windows: no current session vs a session with no playback); if the protocol cannot carry the difference, propose the smallest change (ADR-0009 freezes the update channel only)
 - [ ] Clock rule: no session -> Clock at once; paused or stopped session -> Clock after 2 minutes as now; a session appearing brings Now Playing back as now
@@ -15,3 +15,4 @@
 ## Comments
 
 - 2026-12-07, user: the screen is black when no streaming app is open; asked whether to keep the last song or show the Clock at once. Orchestrator's recommendation: Clock at once (the last song with a dead play button misleads).
+- 2026-12-07, user: build it (Clock at once when no player is open). Ticket 29: user chose a kernel patch in meta-tinything (option 1), shipped by an OS update.
