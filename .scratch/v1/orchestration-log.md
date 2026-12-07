@@ -221,3 +221,5 @@ Run started 2026-12-07 from "Next session (written 2026-12-06, end of day)". Use
 - Fix C done (Opus, high; context ~347k, over the guideline: split P4 into P4a/P4b): cherry-picked cleanly as b5fde26. Answers to its questions and the P4 split in ticket 14. Fix B (ticket 16 review; Sonnet, high) started in ../tt-16fix at b5fde26. Worktree tt-14fix removed.
 - Main checks after b5fde26: green (1231 tests, clippy, fmt).
 - Build limit relaxed to three worktrees (each target about 30 GB without incremental; 224 GB free). Ticket 14 P4a (BeginOs path; Opus, high) started in ../tt-14p4 at 70ea57b, beside Fix D and Fix B.
+- Fix D done (Opus, high; context ~332k, over the guideline): cherry-picked cleanly as d3153e9 (cfgmgr32 device-instance listing, nusb removed, settled Car Thing, words in one file). Orchestrator folded the CHANGELOG wording and noted the answers in ticket 17. Worktree tt-17fix removed. Next lane prompts get a firmer context budget (split before starting).
+- Main checks after d3153e9: green (1257 tests, clippy, fmt, svelte-check).
