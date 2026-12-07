@@ -94,7 +94,7 @@ One of the two places on the Device that each hold a complete TinyThing OS. The 
 _Avoid_: Partition (for the whole slot), A/B side
 
 **Boot environment**:
-U-Boot's variables in `uboot.env` on the Device's env partition. They decide which Slot boots and how many boots it has left, and hold the Device daemon's trial marker for an OS update. A Flash resets them.
+U-Boot's variables in `uboot.env` on the Device's env partition. They decide which Slot boots and how many boots it has left, and hold the Device daemon's trial marker for an OS update. A Flash resets them. A power loss while they are written can reset them to U-Boot's defaults (Slot A, no trial); the Device daemon saves its own record of the update first, so the step under way is finished or taken back at the next start.
 _Avoid_: U-Boot env (in prose), bootloader settings
 
 **Confirm**:
