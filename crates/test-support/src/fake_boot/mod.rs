@@ -1,0 +1,239 @@
+//! A Device's boot for tests ([`FakeBoot`]): the boot environment in memory,
+//! the Slots' partitions as files in a temporary folder, the kernel command
+//! line and the root the Device booted from, and a [`reboot`](FakeBoot::reboot)
+//! that picks the Slot as the Device's U-Boot does (`uboot`, a line-by-line
+//! port of its `do_ab_boot`).
+
+mod uboot;
+
+use crate::TempFolder;
+use device_daemon::os_update::{BootEnv, EnvWrites, MountedRoot, SlotDevices, SlotPart};
+use protocol::Slot;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use uboot::Env;
+
+/// The size of each fake `boot_<x>` partition.
+pub const FAKE_BOOT_PARTITION: usize = 64 * 1024;
+/// The size of each fake `root_<x>` partition.
+pub const FAKE_ROOT_PARTITION: usize = 256 * 1024;
+
+/// A Device's boot for tests ([module docs](self)). Clones share it.
+#[derive(Debug, Clone)]
+pub struct FakeBoot {
+    folder: Arc<TempFolder>,
+    state: Arc<Mutex<State>>,
+}
+
+#[derive(Debug)]
+struct State {
+    /// `uboot.env`; `None`: missing or damaged.
+    env: Option<Env>,
+    booted: Slot,
+}
+
+impl FakeBoot {
+    /// A Device just Flashed (the image's environment, which names no Slot;
+    /// partitions of [`FAKE_BOOT_PARTITION`] and [`FAKE_ROOT_PARTITION`]
+    /// zero bytes) and powered on once: Slot A booted.
+    pub fn flashed() -> Self {
+        let folder = TempFolder::new("fake-boot");
+        std::fs::create_dir(folder.path().join("partitions")).unwrap();
+        let boot = Self {
+            folder: Arc::new(folder),
+            state: Arc::new(Mutex::new(State {
+                env: Some(uboot::default_env()),
+                booted: Slot::A,
+            })),
+        };
+        for slot in [Slot::A, Slot::B] {
+            for (part, size) in [
+                (SlotPart::Boot, FAKE_BOOT_PARTITION),
+                (SlotPart::Root, FAKE_ROOT_PARTITION),
+            ] {
+                std::fs::write(boot.partition(part, slot), vec![0; size]).unwrap();
+            }
+        }
+        boot.reboot();
+        boot
+    }
+
+    /// Powers the Device off and on: U-Boot boots the Slot its `ab_boot`
+    /// picks, which this returns, and the kernel command line and the
+    /// mounted root follow.
+    pub fn reboot(&self) -> Slot {
+        let mut state = self.state();
+        let slot = uboot::power_on(&mut state.env);
+        state.booted = slot;
+        let letter = uboot::letter(slot);
+        std::fs::write(
+            self.cmdline_path(),
+            format!("root=PARTLABEL=root_{letter} ro rootwait superbird.slot={letter}\n"),
+        )
+        .unwrap();
+        let root = self.partition(SlotPart::Root, slot);
+        std::fs::write(self.root_record_path(), root.to_string_lossy().as_bytes()).unwrap();
+        slot
+    }
+
+    /// The Slot the last boot booted.
+    pub fn booted(&self) -> Slot {
+        self.state().booted
+    }
+
+    /// The boot environment; `None` while it is damaged.
+    pub fn env(&self) -> Option<BTreeMap<String, String>> {
+        self.state().env.clone()
+    }
+
+    /// Sets `vars` as `fw_setenv` would (an empty value deletes); a damaged
+    /// boot environment is left as it is.
+    pub fn set(&self, vars: &[(&str, &str)]) {
+        if let Some(env) = self.state().env.as_mut() {
+            for (name, value) in vars {
+                if value.is_empty() {
+                    env.remove(*name);
+                } else {
+                    env.insert((*name).to_owned(), (*value).to_owned());
+                }
+            }
+        }
+    }
+
+    /// Damages `uboot.env` (its CRC no longer matches): Linux can neither
+    /// read nor write it, and U-Boot boots from its default environment.
+    pub fn damage_env(&self) {
+        self.state().env = None;
+    }
+
+    /// The Slot devices of this fake, for a Device daemon.
+    pub fn slot_devices(&self) -> SlotDevices {
+        SlotDevices::new(
+            self.partitions_path(),
+            self.cmdline_path(),
+            MountedRoot::RecordedIn(self.root_record_path()),
+        )
+    }
+
+    /// The folder of the partition files `boot_a` .. `root_b`.
+    pub fn partitions_path(&self) -> PathBuf {
+        self.folder.path().join("partitions")
+    }
+
+    /// The file with the kernel command line.
+    pub fn cmdline_path(&self) -> PathBuf {
+        self.folder.path().join("cmdline")
+    }
+
+    /// The file naming the root partition the last boot mounted
+    /// ([`MountedRoot::RecordedIn`]).
+    pub fn root_record_path(&self) -> PathBuf {
+        self.folder.path().join("mounted-root")
+    }
+
+    /// The file of `slot`'s `part`.
+    pub fn partition(&self, part: SlotPart, slot: Slot) -> PathBuf {
+        let part = match part {
+            SlotPart::Boot => "boot",
+            SlotPart::Root => "root",
+        };
+        self.partitions_path()
+            .join(format!("{part}_{}", uboot::letter(slot)))
+    }
+
+    /// The folder everything is in.
+    pub fn folder(&self) -> &Path {
+        self.folder.path()
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl BootEnv for FakeBoot {
+    fn read(&self) -> io::Result<BTreeMap<String, String>> {
+        self.env()
+            .ok_or_else(|| io::Error::other("Cannot read environment"))
+    }
+
+    fn write(&self, writes: &EnvWrites) -> io::Result<()> {
+        if self.env().is_none() {
+            return Err(io::Error::other("Cannot read environment"));
+        }
+        self.set(&writes.iter().collect::<Vec<_>>());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flashed_device_boots_slot_a_with_a_try_burnt() {
+        let boot = FakeBoot::flashed();
+
+        assert_eq!(boot.booted(), Slot::A);
+        assert_eq!(boot.env().unwrap()["slot_a_tries"], "2");
+        assert_eq!(
+            std::fs::read_to_string(boot.cmdline_path()).unwrap(),
+            "root=PARTLABEL=root_a ro rootwait superbird.slot=a\n"
+        );
+        assert_eq!(
+            std::fs::read(boot.partition(SlotPart::Root, Slot::B))
+                .unwrap()
+                .len(),
+            FAKE_ROOT_PARTITION
+        );
+    }
+
+    #[test]
+    fn the_slot_devices_name_the_fakes_partitions_and_the_root_it_booted() {
+        let boot = FakeBoot::flashed();
+        boot.set(&[("slot_active", "b")]);
+        boot.reboot();
+
+        let devices = boot.slot_devices();
+
+        assert_eq!(
+            devices.partition(SlotPart::Boot, Slot::A),
+            boot.partition(SlotPart::Boot, Slot::A)
+        );
+        assert_eq!(
+            std::fs::read_to_string(boot.root_record_path()).unwrap(),
+            boot.partition(SlotPart::Root, Slot::B).to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn a_damaged_environment_is_neither_read_nor_written_and_boots_slot_a() {
+        let boot = FakeBoot::flashed();
+        boot.set(&[("slot_active", "b")]);
+        assert_eq!(boot.reboot(), Slot::B);
+        boot.damage_env();
+
+        assert!(boot.read().is_err());
+        assert!(
+            boot.write(&EnvWrites::from([("slot_active", "b")]))
+                .is_err()
+        );
+        assert_eq!(boot.reboot(), Slot::A);
+        assert!(boot.read().is_ok());
+    }
+
+    #[test]
+    fn writes_are_set_together_and_an_empty_value_deletes() {
+        let boot = FakeBoot::flashed();
+        boot.set(&[("tt_trial", "b")]);
+
+        boot.write(&EnvWrites::from([("slot_active", "b"), ("tt_trial", "")]))
+            .unwrap();
+
+        let env = boot.env().unwrap();
+        assert_eq!(env["slot_active"], "b");
+        assert!(!env.contains_key("tt_trial"));
+    }
+}

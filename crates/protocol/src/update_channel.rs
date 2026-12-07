@@ -462,6 +462,11 @@ pub enum FallbackReason {
     /// The Device daemon on the new Slot gave it up: the Device app did not
     /// run and draw healthily.
     AppUnhealthy,
+    /// The boot environment lost the trial before the new Slot was
+    /// Confirmed: it was reset (damaged, or rewritten by a Flash), and the
+    /// Device booted the Slot that environment names. The new TinyThing OS
+    /// was not judged, so it is not counted as failed.
+    BootEnvReset,
     /// A code this side does not know, from a newer Device daemon.
     Unknown(u8),
 }
@@ -471,6 +476,7 @@ impl From<u8> for FallbackReason {
         match code {
             0 => Self::NeverConfirmed,
             1 => Self::AppUnhealthy,
+            2 => Self::BootEnvReset,
             other => Self::Unknown(other),
         }
     }
@@ -481,6 +487,7 @@ impl From<FallbackReason> for u8 {
         match reason {
             FallbackReason::NeverConfirmed => 0,
             FallbackReason::AppUnhealthy => 1,
+            FallbackReason::BootEnvReset => 2,
             FallbackReason::Unknown(code) => code,
         }
     }

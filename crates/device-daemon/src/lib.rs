@@ -42,6 +42,7 @@ mod artwork_cache;
 mod backlight;
 mod logs;
 mod newest_connection;
+pub mod os_update;
 mod ram_log;
 mod tray_link;
 

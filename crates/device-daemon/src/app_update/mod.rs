@@ -37,6 +37,7 @@ pub use supervisor::{AppSupervisor, NoSupervisor, SystemdSupervisor};
 pub(crate) use health::{AppHealth, LinkEvent};
 pub(crate) use receive::UpdateReceiver;
 pub(crate) use runner::Runner;
+pub(crate) use trial::{Decision, Trial, TrialEvent};
 
 use app_package::{Manifest, SignedManifest, TrustedKeys, Verifier, VerifyError};
 use device_crash::CrashDir;

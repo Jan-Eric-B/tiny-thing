@@ -1548,6 +1548,7 @@ dependencies = [
  "clap",
  "device-crash",
  "device-watchdog",
+ "libc",
  "postcard",
  "protocol",
  "serde",

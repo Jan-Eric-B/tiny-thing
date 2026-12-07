@@ -1,7 +1,7 @@
 //! What the Device daemon sees of the Device app's health: its links on the
 //! local socket and what each says about itself. The trial of an App update
-//! follows it ([`Trial`](super::trial::Trial)); ticket 14's Confirm can follow it the
-//! same way.
+//! follows it ([`Trial`](super::trial::Trial)), and so does an OS update's
+//! Confirm.
 
 use protocol::SoftwareVersion;
 use std::sync::Arc;

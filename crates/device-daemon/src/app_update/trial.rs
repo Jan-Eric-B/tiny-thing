@@ -19,6 +19,11 @@
 //!
 //! So a Device app that reports the right version and keeps its link fails
 //! only by not sending `Drawn` within [`TRIAL_DEADLINE`].
+//!
+//! The same rule, for a Device app of any version ([`Trial::any_version`]),
+//! is the Device app's half of an OS update's Confirm
+//! ([`os_update`](crate::os_update)): there the Device app that runs after the
+//! reboot is whichever one the new TinyThing OS starts.
 
 use crate::app_update::health::{LinkEvent, LinkId};
 use protocol::{RollbackReason, SoftwareVersion};
@@ -59,7 +64,8 @@ pub enum Decision {
 /// One trial of a new Device app ([module docs](self)).
 #[derive(Debug, Clone)]
 pub struct Trial {
-    expected: SoftwareVersion,
+    /// The version the Device app must report; `None`: any.
+    expected: Option<SoftwareVersion>,
     deadline: Instant,
     watched: Option<Watched>,
     saw_wrong_version: bool,
@@ -80,6 +86,17 @@ impl Trial {
     /// A trial of a Device app that must report `expected`, starting `now`.
     #[must_use]
     pub fn start(expected: SoftwareVersion, now: Instant) -> Self {
+        Self::new(Some(expected), now)
+    }
+
+    /// A trial of a Device app of any version, starting `now`: the first
+    /// link since then that reports a version is the one watched.
+    #[must_use]
+    pub fn any_version(now: Instant) -> Self {
+        Self::new(None, now)
+    }
+
+    fn new(expected: Option<SoftwareVersion>, now: Instant) -> Self {
         Self {
             expected,
             deadline: now + TRIAL_DEADLINE,
@@ -124,7 +141,7 @@ impl Trial {
             LinkEvent::Version(id, version) => {
                 let expected = self.expected;
                 let watched = self.watched_mut(id)?;
-                if version == expected {
+                if expected.is_none_or(|expected| expected == version) {
                     watched.matched = true;
                 } else {
                     // Not the new Device app: forget the link.
@@ -347,6 +364,34 @@ mod tests {
         assert_eq!(
             run.timer(seconds(40)),
             Decision::WaitUntil(run.t0 + seconds(60))
+        );
+    }
+
+    #[test]
+    fn a_trial_of_any_version_takes_the_first_link_that_reports_one() {
+        let t0 = Instant::now();
+        let mut trial = Trial::any_version(t0);
+        let at = |offset| t0 + seconds(offset);
+        trial.on(TrialEvent::Link(LinkEvent::Opened(LinkId(1))), at(1));
+        trial.on(TrialEvent::Link(LinkEvent::Version(LinkId(1), OLD)), at(1));
+        trial.on(TrialEvent::Link(LinkEvent::Drawn(LinkId(1))), at(2));
+
+        assert_eq!(trial.on(TrialEvent::Timer, at(32)), Decision::Healthy);
+    }
+
+    #[test]
+    fn a_trial_of_any_version_still_counts_its_link_ending_as_a_crash() {
+        let t0 = Instant::now();
+        let mut trial = Trial::any_version(t0);
+        trial.on(TrialEvent::Link(LinkEvent::Opened(LinkId(1))), t0);
+        trial.on(TrialEvent::Link(LinkEvent::Version(LinkId(1), NEW)), t0);
+
+        assert_eq!(
+            trial.on(
+                TrialEvent::Link(LinkEvent::Ended(LinkId(1))),
+                t0 + seconds(5)
+            ),
+            Decision::Unhealthy(RollbackReason::Crashed)
         );
     }
 

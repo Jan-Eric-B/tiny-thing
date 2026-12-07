@@ -2,7 +2,9 @@
 //! daemon on loopback ports (also one that applies App updates, with a fake
 //! systemd and scripted stand-in Device apps: [`start_device_daemon_with_app_updates`]),
 //! a paused clock kept still while messages travel over them, a capture of
-//! what is logged and a temporary folder.
+//! what is logged, a temporary folder, and a Device's boot for OS updates
+//! ([`FakeBoot`]: its boot environment, its Slots, and U-Boot's choice of
+//! Slot).
 //!
 //! A dev-dependency only. It depends on `device-daemon`, which also uses it in
 //! its own integration tests; Cargo allows that cycle for dev-dependencies,
@@ -12,6 +14,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod app_updates;
+mod fake_boot;
 mod log_capture;
 mod temp_folder;
 
@@ -19,6 +22,7 @@ pub use app_updates::{
     AppUpdateDaemon, BUILTIN_APP, FakeSupervisor, StandIn, TRUSTED_KEY_SEED,
     start_device_daemon_with_app_updates,
 };
+pub use fake_boot::{FAKE_BOOT_PARTITION, FAKE_ROOT_PARTITION, FakeBoot};
 pub use log_capture::{LogCapture, capture_logs};
 pub use temp_folder::TempFolder;
 

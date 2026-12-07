@@ -1,6 +1,6 @@
 [package]
 name = "test-support"
-description = "Test helpers shared by the workspace's integration tests: a Device daemon on loopback ports (also one that applies App updates, with a fake systemd and stand-in Device apps), a paused clock kept still while messages travel, a capture of what is logged and a temporary folder. Used only as a dev-dependency."
+description = "Test helpers shared by the workspace's integration tests: a Device daemon on loopback ports (also one that applies App updates, with a fake systemd and stand-in Device apps), a paused clock kept still while messages travel, a capture of what is logged, a temporary folder, and a fake Device boot (boot environment, Slots, U-Boot's choice of Slot). Used only as a dev-dependency."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
