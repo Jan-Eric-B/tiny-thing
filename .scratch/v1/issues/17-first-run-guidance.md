@@ -6,9 +6,9 @@
 
 **Status:** open
 
-- [ ] USB identity detection for the three states, behind an interface with a fake for tests
-- [ ] Tests: each state leads to the right guidance; switching states while the guidance is open updates it
-- [ ] Guidance shown in the settings window and announced by a tray notification
+- [x] USB identity detection for the three states, behind an interface with a fake for tests
+- [x] Tests: each state leads to the right guidance; switching states while the guidance is open updates it
+- [x] Guidance shown in the settings window and announced by a tray notification
 - [ ] Flash command and driver steps match what ticket 11 established
 - [ ] Verified by hand with the Car Thing in recovery mode
 
@@ -31,3 +31,5 @@
   6. After the Flash: stop here, unplug, plug in normally (os/README step 8). Windows adds "UsbNcm Host Device"; `Resolve-DnsName tinything.local` should show 10.42.1.2; `Test-NetConnection 10.42.1.2 -Port 47800`; `ssh tinything 'systemctl status tinything-daemon tinything-app --no-pager'`. The SSH config `Host tinything` should now use `HostName 10.42.1.2` (not tinything.local) so name resolution is not needed. The new image has a fresh host key: clear the old one with `ssh-keygen -R tinything.local` and `ssh-keygen -R 10.42.1.2`. The Zadig WinUSB driver only applies to 1B8E:C003 (USB mode), not to the running Device (1D6B:0104).
 
   **Report back for the guidance text:** (a) did Zadig list the device under 1B8E C003, which name, which driver was installed before (shown in Zadig's "Driver" field), did Replace Driver succeed; (b) did flashthing find the device without admin rights; (c) the full console output or at least every line from the start and the last 10 lines, how long the Flash took, whether it needed a second Zadig binding after the reconnect (and the USB ID); (d) whether the "done!" line appeared and the Device booted (step 6 checks); (e) if you fell back to the VM: the error text that made you; whether `usbipd bind` still worked with the WinUSB driver.
+
+- 2026-12-07, P3+P4 done (Sonnet high), on main as fe177be: `windows_usb.rs` (nusb watch, 300 ms debounce, publish on change, retry), words in tray-app (`views.rs` GuidanceView, `tauri_notifier.rs`, tooltip line via `connection_icon::with_guidance`), Settings "First setup" section with the collapsed "Car Thing not seen?" hint (computed in Rust: no link and no guidance), Playwright in light and dark with mocked invoke; live run saw the plugged-in TinyThing as TinyThing (no guidance). The release link is selectable text (no opener plugin). Open: the Flash text follows the H3 checklist but was never run (check it at the native Flash); the image zip is the placeholder `<image zip>` until ticket 16 P5 names the release asset; H1/H2 hand checks (hotplug, a real toast from an unpackaged exe) remain. Whole-ticket thermo-nuclear review next.

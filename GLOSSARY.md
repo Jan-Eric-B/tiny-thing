@@ -50,8 +50,12 @@ _Avoid_: Update mode, fallback protocol
 ### Getting software onto the Device
 
 **Flash**:
-Writing a complete system image to the Device while it is in its USB recovery mode. Needed only for the first setup or to recover a broken Device.
+Writing a complete system image to the Device while it is in Recovery mode. Needed only for the first setup or to recover a broken Device.
 _Avoid_: Install, burn
+
+**Recovery mode**:
+The state in which a Car Thing takes a Flash over USB. It enters it when buttons 1 and 4 are held while the cable is plugged in; the screen stays dark, and the Car Thing reconnects several times during a Flash.
+_Avoid_: USB mode, burn mode, maskrom
 
 **Device update**:
 Replacing software on a running Device over its USB network connection, without recovery mode. Either an App update or an OS update.
