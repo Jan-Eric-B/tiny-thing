@@ -17,7 +17,7 @@ Design (from the discussion on 2026-12-06, to be confirmed in the spec):
 
 - [ ] Spec section for the action model (triggers, actions, local versus computer, defaults), and GLOSSARY terms (Trigger, Action, Mapping)
 - [ ] Protocol: triggers from the Device and the local-action table to the Device, in a new protocol version
-- [ ] Settings window: a page with one row per trigger (trigger, action, its parameter), reset to defaults, saved with the other settings
+- [ ] Settings window: the mapping saved with the other settings, reset to defaults; the page itself is the drawing of the Device with markers, lines and labels of ticket 26
 - [ ] Seam 1 tests: each kind of action arrives as the right call on the computer (fake `MediaSource`, `VolumeControl` and a fake for shortcuts and programs); the default mapping behaves exactly as before
 - [ ] Seam 3 tests: long press and double press are told apart with a fake clock; local actions act on the Device at once; the screen-off rule per trigger
 - [ ] Verified by hand: a keyboard shortcut, a program start and the defaults on the real Device
