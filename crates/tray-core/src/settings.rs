@@ -1,22 +1,42 @@
-//! The settings that affect the Device, and the file that keeps them between
-//! runs of the Tray app.
+//! The settings of the Tray app, and the file that keeps them between runs.
 //!
-//! The settings themselves ([`DeviceSettings`]) are the protocol's: they are
-//! what the Tray app sends to the Device after every Handshake, and every
-//! value in them is range-checked when it is read, from the wire and from the
-//! file alike.
+//! The settings that affect the Device ([`DeviceSettings`]) are the
+//! protocol's: they are what the Tray app sends to the Device after every
+//! Handshake, and every value in them is range-checked when it is read, from
+//! the wire and from the file alike. [`TraySettings`] adds the settings that
+//! only concern the Tray app itself.
 
 pub use protocol::{
     Backlight, Brightness, DeviceSettings, DimDelay, DimWhenIdle, ScreenOff, ScreenOffDelay,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-/// The file the Device settings are kept in, as JSON, at a path the caller
+/// Everything the settings file keeps: the settings that affect the Device and
+/// the Tray app's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraySettings {
+    pub device: DeviceSettings,
+    /// Whether the Tray app asks GitHub Releases for a newer version of
+    /// itself on start and every 24 hours ([`crate::self_update`]). "Check
+    /// now" works with this off too.
+    pub check_updates: bool,
+}
+
+impl Default for TraySettings {
+    fn default() -> Self {
+        Self {
+            device: DeviceSettings::default(),
+            check_updates: true,
+        }
+    }
+}
+
+/// The file the settings are kept in, as JSON, at a path the caller
 /// names (the Tray app's own folder).
 #[derive(Debug, Clone)]
 pub struct SettingsFile {
@@ -42,16 +62,16 @@ impl SettingsFile {
     /// at and is not overwritten by the next save. A file that cannot be
     /// read at all (locked by a virus scanner, say) gives the defaults and
     /// stays where it is: it may be fine.
-    pub fn load(&self) -> DeviceSettings {
+    pub fn load(&self) -> TraySettings {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 tracing::debug!(path = %self.path.display(), "no settings file; using the defaults");
-                return DeviceSettings::default();
+                return TraySettings::default();
             }
             Err(error) => {
                 tracing::warn!(path = %self.path.display(), %error, "cannot read the settings file; using the defaults and leaving the file alone");
-                return DeviceSettings::default();
+                return TraySettings::default();
             }
         };
         match serde_json::from_slice::<Stored>(&bytes) {
@@ -59,7 +79,7 @@ impl SettingsFile {
             Err(error) => {
                 tracing::warn!(path = %self.path.display(), %error, "the settings file is not valid; using the defaults");
                 self.keep_aside();
-                DeviceSettings::default()
+                TraySettings::default()
             }
         }
     }
@@ -72,7 +92,7 @@ impl SettingsFile {
     /// The temporary file has one fixed name, so saves must not overlap: the
     /// caller serializes them (the Tray app's `SettingsStore` does, behind a
     /// lock).
-    pub fn save(&self, settings: &DeviceSettings) -> io::Result<()> {
+    pub fn save(&self, settings: &TraySettings) -> io::Result<()> {
         if let Some(folder) = self
             .path
             .parent()
@@ -113,56 +133,67 @@ impl SettingsFile {
 
 /// Writes `settings` as JSON to a new file at `path` and makes sure they
 /// reach the disk before the caller renames it into place.
-fn write_whole(path: &Path, settings: &DeviceSettings) -> io::Result<()> {
-    let json = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
+fn write_whole(path: &Path, settings: &TraySettings) -> io::Result<()> {
+    let json = serde_json::to_vec_pretty(&Stored::from(*settings)).map_err(io::Error::other)?;
     let mut file = fs::File::create(path)?;
     file.write_all(&json)?;
     file.write_all(b"\n")?;
     file.sync_all()
 }
 
-/// The shape of the file when read: [`DeviceSettings`] with a default for
-/// every field the file lacks.
-#[derive(Deserialize)]
+/// The shape of the file: the settings in one flat JSON object, with a
+/// default for every field the file lacks when it is read (a file from an
+/// older Tray app).
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Stored {
     brightness: Brightness,
     dim_when_idle: DimWhenIdle,
     screen_off: ScreenOff,
+    check_updates: bool,
 }
 
 impl Default for Stored {
     fn default() -> Self {
-        DeviceSettings::default().into()
+        TraySettings::default().into()
     }
 }
 
-impl From<DeviceSettings> for Stored {
-    fn from(settings: DeviceSettings) -> Self {
-        let DeviceSettings {
-            brightness,
-            dim_when_idle,
-            screen_off,
+impl From<TraySettings> for Stored {
+    fn from(settings: TraySettings) -> Self {
+        let TraySettings {
+            device:
+                DeviceSettings {
+                    brightness,
+                    dim_when_idle,
+                    screen_off,
+                },
+            check_updates,
         } = settings;
         Self {
             brightness,
             dim_when_idle,
             screen_off,
+            check_updates,
         }
     }
 }
 
-impl From<Stored> for DeviceSettings {
+impl From<Stored> for TraySettings {
     fn from(stored: Stored) -> Self {
         let Stored {
             brightness,
             dim_when_idle,
             screen_off,
+            check_updates,
         } = stored;
         Self {
-            brightness,
-            dim_when_idle,
-            screen_off,
+            device: DeviceSettings {
+                brightness,
+                dim_when_idle,
+                screen_off,
+            },
+            check_updates,
         }
     }
 }

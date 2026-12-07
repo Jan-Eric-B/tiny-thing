@@ -5,8 +5,10 @@
   "windows": ["settings"],
   "permissions": [
     "allow-autostart",
+    "allow-check-updates",
     "allow-save-diagnostics",
     "allow-set-autostart",
+    "allow-set-check-updates",
     "allow-settings",
     "allow-set-device-settings",
     "allow-preview-device-settings",

@@ -1,23 +1,28 @@
-//! The Device settings of the running Tray app: the one place that changes
-//! them. A change reaches the Device (through the [`Connection`]'s settings
-//! channel) and is saved to the settings file. Free of Tauri, so it is
-//! tested with a folder in the temporary directory.
+//! The settings of the running Tray app: the one place that changes them. A
+//! change of the Device settings reaches the Device (through the
+//! [`Connection`]'s settings channel); every change is saved to the settings
+//! file. Free of Tauri, so it is tested with a folder in the temporary
+//! directory.
 
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Mutex, PoisonError};
 use tokio::sync::watch;
 use tray_core::Connection;
-use tray_core::settings::{DeviceSettings, SettingsFile};
+use tray_core::settings::{DeviceSettings, SettingsFile, TraySettings};
 
 #[derive(Debug)]
 pub struct SettingsStore {
     file: SettingsFile,
     live: watch::Sender<DeviceSettings>,
-    /// Held from the change to the end of the save, so changes and saves
-    /// happen in one order and the file never holds an older change than the
-    /// Device has ([`SettingsFile::save`] needs saves not to overlap).
-    applying: Mutex<()>,
+    /// Whether the Tray app checks for updates of itself.
+    check_updates: watch::Sender<bool>,
+    /// The settings as last saved (or loaded). Held from the change to the end
+    /// of the save, so changes and saves happen in one order and the file
+    /// never holds an older change than the Device or the Tray app has
+    /// ([`SettingsFile::save`] needs saves not to overlap). A preview is not
+    /// in it: it must not be saved by a change of another setting.
+    applying: Mutex<TraySettings>,
 }
 
 impl SettingsStore {
@@ -25,13 +30,15 @@ impl SettingsStore {
     /// the settings the file holds (the defaults for a missing or unreadable
     /// file) to the Device.
     pub fn open(file: SettingsFile, device: SocketAddr) -> (Self, Connection) {
-        let connection = Connection::new(device, file.load());
+        let saved = file.load();
+        let connection = Connection::new(device, saved.device);
         let live = connection.device_settings();
         (
             Self {
                 file,
                 live,
-                applying: Mutex::new(()),
+                check_updates: watch::Sender::new(saved.check_updates),
+                applying: Mutex::new(saved),
             },
             connection,
         )
@@ -40,6 +47,11 @@ impl SettingsStore {
     /// The settings in force.
     pub fn current(&self) -> DeviceSettings {
         *self.live.borrow()
+    }
+
+    /// Whether the Tray app checks for updates of itself.
+    pub fn check_updates(&self) -> bool {
+        *self.check_updates.borrow()
     }
 
     /// Applies `settings` to the Device without saving them: for a slider
@@ -57,9 +69,20 @@ impl SettingsStore {
     pub fn apply(&self, settings: DeviceSettings) -> io::Result<()> {
         // Nothing under the lock can leave it inconsistent, so a poisoned
         // one is as good as any.
-        let _applying = self.applying.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut applying = self.applying.lock().unwrap_or_else(PoisonError::into_inner);
         self.live.send_replace(settings);
-        self.file.save(&settings)
+        applying.device = settings;
+        self.file.save(&applying)
+    }
+
+    /// Turns the Tray app's update checks on or off, then saves the setting.
+    /// A failure to save does not undo the change, as with
+    /// [`apply`](Self::apply).
+    pub fn set_check_updates(&self, check_updates: bool) -> io::Result<()> {
+        let mut applying = self.applying.lock().unwrap_or_else(PoisonError::into_inner);
+        self.check_updates.send_replace(check_updates);
+        applying.check_updates = check_updates;
+        self.file.save(&applying)
     }
 }
 
@@ -141,7 +164,7 @@ mod tests {
         assert!(!folder.0.join("config").exists());
 
         store.apply(changed()).unwrap();
-        assert_eq!(folder.file().load(), changed());
+        assert_eq!(folder.file().load().device, changed());
     }
 
     #[test]
@@ -174,7 +197,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(folder.file().load(), store.current());
+        assert_eq!(folder.file().load().device, store.current());
         assert_eq!(*connection.device_settings().borrow(), store.current());
     }
 
@@ -191,5 +214,65 @@ mod tests {
         assert!(store.apply(changed()).is_err());
         assert_eq!(store.current(), changed());
         assert_eq!(*connection.device_settings().borrow(), changed());
+    }
+
+    #[test]
+    fn update_checks_start_on() {
+        let folder = Folder::new("checks-default");
+        let (store, _connection) = SettingsStore::open(folder.file(), device());
+        assert!(store.check_updates());
+    }
+
+    #[test]
+    fn turning_update_checks_off_survives_a_restart_and_leaves_the_device_settings_alone() {
+        let folder = Folder::new("checks-off");
+        let (store, connection) = SettingsStore::open(folder.file(), device());
+        store.apply(changed()).unwrap();
+        store.set_check_updates(false).unwrap();
+        assert!(!store.check_updates());
+        assert_eq!(*connection.device_settings().borrow(), changed());
+        drop((store, connection));
+
+        let (restarted, connection) = SettingsStore::open(folder.file(), device());
+        assert!(!restarted.check_updates());
+        assert_eq!(restarted.current(), changed());
+        assert_eq!(*connection.device_settings().borrow(), changed());
+    }
+
+    #[test]
+    fn a_device_settings_change_keeps_the_update_checks_setting_in_the_file() {
+        let folder = Folder::new("checks-kept");
+        let (store, _connection) = SettingsStore::open(folder.file(), device());
+        store.set_check_updates(false).unwrap();
+
+        store.apply(changed()).unwrap();
+
+        let saved = folder.file().load();
+        assert!(!saved.check_updates);
+        assert_eq!(saved.device, changed());
+    }
+
+    #[test]
+    fn a_preview_still_unsaved_is_not_saved_by_a_change_of_the_update_checks() {
+        let folder = Folder::new("checks-preview");
+        let (store, _connection) = SettingsStore::open(folder.file(), device());
+
+        store.preview(changed());
+        store.set_check_updates(false).unwrap();
+
+        assert_eq!(store.current(), changed());
+        assert_eq!(folder.file().load().device, DeviceSettings::default());
+    }
+
+    #[test]
+    fn a_failed_save_of_update_checks_still_applies_them_and_reports_the_error() {
+        let folder = Folder::new("checks-unsaveable");
+        let blocked = folder.0.join("blocked");
+        std::fs::write(&blocked, b"not a folder").unwrap();
+        let file = SettingsFile::new(blocked.join("settings.json"));
+        let (store, _connection) = SettingsStore::open(file, device());
+
+        assert!(store.set_check_updates(false).is_err());
+        assert!(!store.check_updates());
     }
 }

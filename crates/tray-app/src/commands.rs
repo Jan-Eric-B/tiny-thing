@@ -115,8 +115,10 @@ fn quote_argument(argument: &str) -> String {
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         autostart,
+        check_updates,
         save_diagnostics,
         set_autostart,
+        set_check_updates,
         settings,
         set_device_settings,
         preview_device_settings,
@@ -138,6 +140,30 @@ pub async fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), CommandE
         autolaunch.enable()?;
     } else {
         autolaunch.disable()?;
+    }
+    Ok(())
+}
+
+/// Whether the Tray app checks for updates of itself on start and every 24
+/// hours.
+#[tauri::command]
+pub async fn check_updates(store: State<'_, SettingsStore>) -> Result<bool, CommandError> {
+    Ok(store.check_updates())
+}
+
+/// Turns the update checks on or off and saves the setting. When saving fails
+/// the setting stays applied and the error says it is lost when the Tray app
+/// quits; it is logged too.
+#[tauri::command]
+pub async fn set_check_updates(
+    store: State<'_, SettingsStore>,
+    enabled: bool,
+) -> Result<(), CommandError> {
+    if let Err(error) = store.set_check_updates(enabled) {
+        tracing::error!(%error, "cannot save the update checks setting");
+        return Err(CommandError(format!(
+            "The setting is applied but could not be saved, so it is lost when TinyThing quits: {error}"
+        )));
     }
     Ok(())
 }

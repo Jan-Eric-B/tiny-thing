@@ -18,6 +18,7 @@ pub mod guidance;
 pub mod link;
 pub mod log_files;
 pub mod media;
+pub mod self_update;
 mod session;
 pub mod settings;
 mod update_channel;
