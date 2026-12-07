@@ -10,6 +10,13 @@ After=systemd-backlight@backlight:backlight.service
 # superbird-als also writes the backlight; it is disabled, and must never run
 # beside the daemon.
 Conflicts=superbird-als.service
+# App updates are installed on the app partition, bound at /opt/tinything by
+# opt-overlay. Wants, not Requires: the Device daemon must keep the Device
+# reachable (ADR-0004) even if the app partition does not come up; it then
+# refuses App updates (logged). opt-overlay runs before basic.target, so the
+# ordering is already given, and stated here so it stays so.
+Wants=opt-overlay@tinything.service
+After=opt-overlay@tinything.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -20,7 +27,20 @@ StartLimitIntervalSec=0
 Type=notify
 WatchdogSec=10s
 TimeoutStartSec=15s
-ExecStart=/usr/bin/device-daemon --tray-interface uncm0 --backlight /sys/class/backlight/backlight --crash-dir /var/lib/tinything/crashes
+# App updates (ticket 13, ADR-0010): installed under --app-dir; --builtin-app
+# is the last step of a rollback; only keys in --update-keys are trusted (the
+# dev image puts the dev key there, a release image its own); the unit is
+# restarted with systemctl, which the Device daemon may do as root (this unit
+# has no User= and no sandboxing). Crash reports go to the same folder as the
+# Device app's, so a rollback can name the newest of its reports.
+ExecStart=/usr/bin/device-daemon \
+    --tray-interface uncm0 \
+    --backlight /sys/class/backlight/backlight \
+    --crash-dir /var/lib/tinything/crashes \
+    --app-dir /opt/tinything \
+    --builtin-app /usr/lib/tinything/device-app \
+    --update-keys /usr/share/tinything/update-keys \
+    --app-supervisor systemd
 Restart=always
 RestartSec=2
 

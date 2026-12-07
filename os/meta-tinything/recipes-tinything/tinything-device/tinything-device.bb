@@ -1,8 +1,9 @@
 SUMMARY = "TinyThing Device daemon and Device app"
 DESCRIPTION = "The two TinyThing programs on the Device (ADR-0004), with their \
 systemd units. The Device daemon goes into the OS (/usr/bin); the Device app's \
-built-in copy goes to /usr/lib/tinything, which opt-overlay@tinything seeds \
-onto the app partition (bandaid) and binds at /opt/tinything. \
+built-in copy goes to /usr/lib/tinything; /opt/tinything is the app partition \
+(bandaid) bound by opt-overlay@tinything, where App updates are installed and \
+which tinything-app-launcher prefers to the built-in copy. \
 The binaries are prebuilt static aarch64-unknown-linux-musl programs (Yocto's \
 Rust is too old for Slint): `just device-binaries` in os/ puts them in \
 files/bin/ (not in git), see os/README.md."
@@ -15,6 +16,8 @@ SRC_URI = " \
     file://bin/device-app \
     file://tinything-daemon.service \
     file://tinything-app.service \
+    file://tinything-app-launcher \
+    file://opt-overlay-tinything.conf \
 "
 
 S = "${UNPACKDIR}"
@@ -57,6 +60,8 @@ do_install() {
     install -d ${D}${bindir}
     install -m 0755 ${S}/bin/device-daemon ${D}${bindir}/device-daemon
 
+    # An empty mount point: opt-overlay binds the app partition here, and the
+    # Device daemon creates everything inside it (versions/, current, ...).
     install -d ${D}${TINYTHING_APP_DIR}
     install -d ${D}${TINYTHING_APP_FLOOR}
     install -m 0755 ${S}/bin/device-app ${D}${TINYTHING_APP_FLOOR}/device-app
@@ -64,6 +69,13 @@ do_install() {
     install -d ${D}${systemd_system_unitdir}
     install -m 0644 ${S}/tinything-daemon.service ${D}${systemd_system_unitdir}/
     install -m 0644 ${S}/tinything-app.service ${D}${systemd_system_unitdir}/
+
+    install -d ${D}${libexecdir}
+    install -m 0755 ${S}/tinything-app-launcher ${D}${libexecdir}/tinything-app-launcher
+
+    install -d ${D}${systemd_system_unitdir}/opt-overlay@tinything.service.d
+    install -m 0644 ${S}/opt-overlay-tinything.conf \
+        ${D}${systemd_system_unitdir}/opt-overlay@tinything.service.d/10-tinything.conf
 }
 
 SYSTEMD_PACKAGES = "${PN}-daemon ${PN}-app"
@@ -79,9 +91,14 @@ FILES:${PN}-app = " \
     ${TINYTHING_APP_DIR} \
     ${TINYTHING_APP_FLOOR}/device-app \
     ${systemd_system_unitdir}/tinything-app.service \
+    ${libexecdir}/tinything-app-launcher \
+    ${systemd_system_unitdir}/opt-overlay@tinything.service.d/10-tinything.conf \
 "
 
-RDEPENDS:${PN}-app = "opt-overlay ${PN}-daemon"
+# The Device daemon applies App updates under /opt/tinything (opt-overlay);
+# the Device app needs the fonts to start at all.
+RDEPENDS:${PN}-daemon = "opt-overlay"
+RDEPENDS:${PN}-app = "opt-overlay ${PN}-daemon tinything-fonts"
 
 # Static, already stripped release builds from outside Yocto: leave them as built.
 INHIBIT_PACKAGE_STRIP = "1"

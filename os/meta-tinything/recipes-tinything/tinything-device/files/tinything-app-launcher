@@ -1,0 +1,24 @@
+#!/bin/sh
+# Starts the Device app: the one an App update installed on the app partition
+# (the `current` link the Device daemon switches, ADR-0010), else the built-in
+# copy in the read-only image. Read at every start of tinything-app.service, so
+# a switched link or a rollback to the built-in copy takes effect with the
+# next restart.
+#
+# exec: the Device app keeps this process's PID, which systemd knows as the
+# unit's main PID (Type=notify, WatchdogSec, kill and restart). Arguments and
+# the environment (NOTIFY_SOCKET, SLINT_KMS_ROTATION) pass through unchanged.
+#
+# A link that is dangling or names a file that is not executable counts as
+# none. A file that is executable but broken is not caught here: it fails to
+# start, systemd restarts it, and the Device daemon's trial rolls back.
+#
+# The two paths can be overridden for a test on another machine; the unit does
+# not set them.
+app=${TINYTHING_APP_CURRENT:-/opt/tinything/current/device-app}
+builtin=${TINYTHING_APP_BUILTIN:-/usr/lib/tinything/device-app}
+
+if [ -f "$app" ] && [ -x "$app" ]; then
+    exec "$app" "$@"
+fi
+exec "$builtin" "$@"

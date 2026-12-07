@@ -1,6 +1,7 @@
 SUMMARY = "TinyThing OS dev image"
 DESCRIPTION = "Mainline kernel, systemd, USB network (CDC-NCM) at 10.42.1.2, \
 SSH by key, and the Device daemon and Device app started by systemd. \
+App updates are accepted when signed with the dev key. \
 No browser, no compositor, no Bluetooth, no audio."
 LICENSE = "MIT"
 
@@ -24,6 +25,7 @@ IMAGE_INSTALL = " \
     tinything-system-config \
     tinything-device-daemon \
     tinything-device-app \
+    tinything-update-keys-dev \
 "
 
 BAD_RECOMMENDATIONS += "kernel-modules udev-hwdb wpa-supplicant wireless-regdb wireless-regdb-static weston-init"

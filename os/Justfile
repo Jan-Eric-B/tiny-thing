@@ -13,6 +13,8 @@ key_dir := "meta-tinything/recipes-core/tinything-root-ssh/files"
 bin_dir := "meta-tinything/recipes-tinything/tinything-device/files/bin"
 superbird_tool := env_var('HOME') / "tools/superbird-tool"
 device_target := "aarch64-unknown-linux-musl"
+# The Device app reports the workspace version; a package must state the same one.
+workspace_version := `sed -n 's/^version = "\(.*\)"$/\1/p' ../Cargo.toml | head -n 1`
 
 default:
   @just --list
@@ -46,6 +48,18 @@ device-binaries from="":
     install -m 0755 "$from/$bin" "{{bin_dir}}/$bin"
   done
   ls -l "{{bin_dir}}"
+
+# Sign a built Device app into an App update package (ticket 13): the dev key by default, which only dev images trust. Runs the packer from crates/app-package on this machine, no cross-compiling.
+app-package version=workspace_version elf=("../target/" + device_target + "/release/device-app") out=("../target/app-update/device-app-" + workspace_version + ".ttapp") key="../keys/dev/app-update.key":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  file -b "{{elf}}" | grep -q 'ELF 64-bit LSB.*ARM aarch64.*statically linked' \
+    || { echo "{{elf}} is not a static aarch64 binary: $(file -b "{{elf}}")" >&2; exit 1; }
+  mkdir -p "$(dirname "{{out}}")"
+  cargo run --release --locked --quiet --manifest-path ../Cargo.toml -p app-package -- \
+    pack --key "{{key}}" --version "{{version}}" "{{elf}}" -o "{{out}}"
+  ls -l "{{out}}"
+  sha256sum "{{out}}"
 
 # Build the dev image. Records disk use before and after in build-disk-use.txt.
 build:

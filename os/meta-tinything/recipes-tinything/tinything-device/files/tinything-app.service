@@ -1,7 +1,9 @@
 [Unit]
 Description=TinyThing Device app
-# /opt/tinything is the app partition's copy of the Device app (opt-overlay).
-Requires=opt-overlay@tinything.service
+# /opt/tinything is the app partition (opt-overlay) with the Device app that
+# App updates installed. Wants, not Requires: without it the launcher starts
+# the built-in copy, so a broken app partition never costs the screen.
+Wants=opt-overlay@tinything.service
 After=opt-overlay@tinything.service
 # Nothing else (ticket 22): the first screen needs no network, adbd or Device
 # daemon. The Device app shows "not connected" and connects to the Device
@@ -25,7 +27,10 @@ TimeoutStartSec=15s
 # overrides it on a Device without a new image.
 Environment=SLINT_KMS_ROTATION=90
 EnvironmentFile=-/var/lib/tinything/device-app.env
-ExecStart=/opt/tinything/device-app --crash-dir /var/lib/tinything/crashes
+# The launcher execs /opt/tinything/current/device-app (an installed App
+# update) if there is one, else /usr/lib/tinything/device-app (built in). The
+# fonts come from /usr/share/tinything/fonts (the default, no --fonts).
+ExecStart=/usr/libexec/tinything-app-launcher --crash-dir /var/lib/tinything/crashes
 Restart=always
 RestartSec=1
 

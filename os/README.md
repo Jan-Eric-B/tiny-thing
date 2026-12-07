@@ -123,6 +123,7 @@ After the Flash, stop `just usb-follow` (Ctrl+C), detach the Car Thing on the VM
 
 - **USB network:** Windows shows a new network adapter, "UsbNcm Host Device", with Microsoft's own driver and no install. The Device is always `10.42.1.2`; the PC gets one of `10.42.1.3` to `.6` by DHCP. `Resolve-DnsName tinything.local` shows `10.42.1.2`.
 - **Both programs run under systemd:** `ssh tinything 'systemctl status tinything-daemon tinything-app --no-pager'` shows both `active (running)`; `journalctl -u tinything-daemon -u tinything-app -b --no-pager` has their output. `systemctl kill tinything-app` must bring it back within a second or two (`Restart=always`), the same for the daemon. `systemctl kill -s STOP tinything-app` (a hang) must bring it back within about 11 seconds, with "Watchdog timeout" in its journal; the same for the daemon. `systemctl show -p RuntimeWatchdogUSec` says `30s`.
+- **Fonts, keys, App update layout:** `ls /usr/share/tinything/fonts` lists four fonts and two licenses, `ls /usr/share/tinything/update-keys` the dev key. `ls -a /opt/tinything` is empty at first and, once the Device daemon is up, holds `versions`, `staging` and `state` (no `device-app`: the running one is `/usr/lib/tinything/device-app`, `cat /proc/$(systemctl show -p MainPID --value tinything-app)/cmdline` shows it); `journalctl -u tinything-daemon -b --no-pager | grep -i "app update"` shows no "refusing" line.
 - **Listening only on the USB network:** `journalctl -u tinything-daemon -b --no-pager | grep listening` names `uncm0` and port 47800 (the image has no `ss` or `netstat`); from Windows, `Test-NetConnection 10.42.1.2 -Port 47800` succeeds.
 - **No login prompt on the screen:** `systemctl is-enabled getty@tty1 autovt@tty2` says `masked` twice; `serial-getty@ttyAML0` stays.
 - **SSH by key**, from PowerShell: `ssh -i $env:USERPROFILE\.ssh\tinything_ed25519 root@tinything.local`.
@@ -147,7 +148,7 @@ cargo zigbuild --release --target aarch64-unknown-linux-musl -p device-daemon
 cargo zigbuild --release --target aarch64-unknown-linux-musl -p device-app --no-default-features --features device
 ```
 
-The binaries land in `target/aarch64-unknown-linux-musl/release/`: `device-daemon` (about 2.3 MB) and `device-app` (about 33 MB, 20 MB of it the built-in fonts). The `device` feature draws straight to the display (Slint's LinuxKMS backend with its software renderer, on `/dev/dri/card1`, connector `DSI-1`) and reads the dial, buttons and touchscreen from `/dev/input`.
+The binaries land in `target/aarch64-unknown-linux-musl/release/`: `device-daemon` (about 2.3 MB) and `device-app` (about 12.4 MB; the fonts are not in it, they come from the image, see below). The `device` feature draws straight to the display (Slint's LinuxKMS backend with its software renderer, on `/dev/dri/card1`, connector `DSI-1`) and reads the dial, buttons and touchscreen from `/dev/input`.
 
 ### Into the image
 
@@ -158,11 +159,20 @@ In the image:
 | What | Where on the Device |
 | --- | --- |
 | Device daemon | `/usr/bin/device-daemon`, in the read-only root, unit `tinything-daemon.service` |
-| Device app, built-in copy | `/usr/lib/tinything/device-app`, in the read-only root |
-| Device app, the one that runs | `/opt/tinything/device-app`: `opt-overlay@tinything` copies the built-in copy once onto the app partition (`/var/lib/bandaid/tinything`) and binds it at `/opt/tinything`; App updates (ticket 13) replace it there. A Flash formats the app partition, so the next boot copies the new built-in one. Unit `tinything-app.service` |
+| Device app, built-in copy | `/usr/lib/tinything/device-app`, in the read-only root: what runs while no App update is installed, and the last step of a rollback |
+| Device app, the one that runs | `tinything-app.service` runs `/usr/libexec/tinything-app-launcher`, which `exec`s `/opt/tinything/current/device-app` (an installed App update) if that is an executable file, else the built-in copy. `exec` keeps the main PID that `Type=notify` and the watchdog need. The launcher decides at every start, so the Device daemon's switch of the `current` link and a rollback need only a restart of the unit |
+| App updates | `/opt/tinything`, the app partition (192 MB ext4, mounted `rw,noatime,sync` at `/var/lib/bandaid`, bound by `opt-overlay@tinything`). The Device daemon (`--app-dir /opt/tinything`) creates and owns everything in it: `versions/<hash>/`, the `current` and `previous` links, `staging/`, `state`. The image puts nothing there: a drop-in for `opt-overlay@tinything` creates the empty folder first, which stops opt-overlay from seeding it with a copy of the built-in Device app. A Flash writes an empty app partition, so a new image starts without installed App updates. Without the app partition the folder is the read-only `/usr/lib/tinything`: no App updates, the built-in copy runs |
+| Fonts | `/usr/share/tinything/fonts`: `Inter-Regular.ttf`, `Inter-Light.ttf`, `Inter-Bold.ttf`, `NotoSansCJK-Regular.ttc` and both license files, from `crates/device-app/fonts` (recipe `tinything-fonts`). The Device app memory-maps them and does not start without them; they change only with an OS update |
+| App update keys | `/usr/share/tinything/update-keys/dev-app-update.pub`, the dev key from `keys/dev/` (recipe `tinything-update-keys-dev`, installed by the dev image only). The Device daemon (`--update-keys`) trusts every `*.pub` there and refuses App updates signed by another key. The dev key's secret half is in the repository: a release image (ticket 15) must not install this recipe and must ship its own key in the same folder |
 | Crash reports | `/var/lib/tinything/crashes`, on the data partition (kept across reboots) |
 
+The Device daemon runs with `--app-dir /opt/tinything --builtin-app /usr/lib/tinything/device-app --update-keys /usr/share/tinything/update-keys --app-supervisor systemd`; it restarts the Device app after an App update with `systemctl` (it runs as root, so no polkit rule is needed). Both programs write their Crash reports to `/var/lib/tinything/crashes`.
+
 Both units restart their program whenever it ends (`Restart=always`, no start limit) and whenever it hangs: they are `Type=notify` with `WatchdogSec=10s`, and each program sends `WATCHDOG=1` every 5 seconds from its own loop. systemd feeds the hardware watchdog (`RuntimeWatchdogSec=30s`), so a whole-system hang resets the Device. The Device daemon starts after the USB gadget and `systemd-backlight`, so its Backlight wins over the restored one, and conflicts with `superbird-als`, which would also drive the backlight. The Device app waits for nothing but the app partition, so its first screen does not wait for the network or the Device daemon. The system journal is kept in RAM only (at most 4 MiB); these settings are in the `tinything-system-config` recipe. The rotation is `Environment=SLINT_KMS_ROTATION=90` in `tinything-app.service`; to try another on a running Device without a new image: `mkdir -p /var/lib/tinything && echo SLINT_KMS_ROTATION=270 > /var/lib/tinything/device-app.env && systemctl restart tinything-app` (delete the file to go back).
+
+### App update packages
+
+`just app-package` (from `os/`) signs a built Device app into an App update package with the dev key: it takes `target/aarch64-unknown-linux-musl/release/device-app` and writes `target/app-update/device-app-<version>.ttapp` (the version is the workspace version, which the Device app reports). It runs the packer of `crates/app-package` on the machine it runs on; `just app-package 0.1.1 /path/to/device-app /path/to/out.ttapp ../keys/dev/app-update.key` takes every part explicitly. The Tray app sends the package to a Device whose installed Device app differs from it; a dev image trusts the dev key, a release image only the release key.
 
 ### By hand
 
