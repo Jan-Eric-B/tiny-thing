@@ -43,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The Device daemon keeps the booted Slot's boot tries fresh at every start, in place of the boot-time timer that marked every Slot good after a minute; a Slot on trial counts as good only once Confirmed. After an OS update, a Device app made for another Device daemon is replaced by the built-in one. A Device update Begin sent while the Device daemon is still starting is answered once it is ready, instead of being refused as busy.
+- The Device daemon keeps the booted Slot's boot tries fresh at every start, in place of the boot-time timer that marked every Slot good after a minute; a Slot on trial counts as good only once Confirmed. After an OS update, a Device app made for another Device daemon is replaced by the built-in one.
 - The Device always has the address 10.42.1.2 on its USB network, and the computer gets one of 10.42.1.3 to 10.42.1.6; until now the address depended on the Device's serial number. `tinything.local` still resolves.
 - The dev image shows no login prompt on the Device's screen, so button presses cannot reach one; the serial console stays.
 - The Tray app connects to the real Device by default, at 10.42.1.2 (the fixed address TinyThing OS gives the Device on its USB network); `--simulator` connects to the Simulator on this computer (127.0.0.1, the link always present) as the Tray app did before, and `--device <address>` still overrides both (a Device flashed before the address was fixed, 10.42.1.58, needs `--device 10.42.1.58:47800`). A start at login keeps `--device 127.0.0.1:47800` for a Tray app started with `--simulator`.
