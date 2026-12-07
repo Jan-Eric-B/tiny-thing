@@ -43,6 +43,14 @@ async fn a_valid_package_is_installed_started_on_trial_and_then_kept() {
 /// restarts failing for longer than the 60 seconds of a trial (the tries wait
 /// 1, 2, 4, ... up to 60 seconds, 123 in all for seven), nothing is rolled
 /// back, and the Device app that finally starts passes its own trial.
+///
+/// Each wait starts when its try has ended, and a try runs in real time
+/// (`spawn_blocking`) while the test moves the clock a second per 20 ms of
+/// real time: on a busy machine a try (or the install before it) outlasts
+/// that, and the restart that goes through comes some seconds later than 123
+/// on the clock. So the test waits for the restart and for the trial's end
+/// instead of counting the seconds to them; slow tries only move both later,
+/// never earlier.
 #[tokio::test(start_paused = true)]
 async fn the_trial_starts_only_once_a_restart_went_through() {
     let _still = keep_clock_still();
@@ -59,7 +67,7 @@ async fn the_trial_starts_only_once_a_restart_went_through() {
     seconds_pass(70).await;
     assert_eq!(daemon.supervisor().restarts(), 0);
     assert!(trial(&status_now(daemon.tray_address()).await));
-    for _ in 0..60 {
+    for _ in 0..600 {
         if daemon.supervisor().restarts() > 0 {
             break;
         }
@@ -67,7 +75,12 @@ async fn the_trial_starts_only_once_a_restart_went_through() {
     }
     assert_eq!(daemon.supervisor().restarts(), 1);
     drop(client);
-    seconds_pass(32).await;
+    for _ in 0..90 {
+        if !trial(&status_now(daemon.tray_address()).await) {
+            break;
+        }
+        advance_and_settle(Duration::from_secs(1)).await;
+    }
 
     let kept = status_soon(daemon.tray_address(), idle).await;
     assert_eq!(kept.installed_app, Some(identity(&package)));

@@ -18,7 +18,8 @@
 //! | b       | o          | otherwise (o ran out of tries, or was given up)     | `Kept(b)`          | keep               | FellBack (its reason, else NeverConfirmed), failed |
 //! | b       | o          | the same, but nothing names o's package             | as with none       | as with none       | as with none                                       |
 //! | b       | none       | the last update wrote b and is Confirmed            | `Kept(b)`          | keep               | unchanged                                          |
-//! | b       | none       | the last update wrote b, not Confirmed              | `Trial(b)`         | the trial back     | Trial                                              |
+//! | b       | none       | the last update wrote b, not Confirmed, b holds it  | `Trial(b)`         | the trial back     | Trial                                              |
+//! | b       | none       | the same, but b does not hold it (Flashed since)    | `Kept(b)`          | keep               | Idle                                               |
 //! | b       | none       | the last update wrote o, switching or on trial      | `Kept(b)`          | keep               | FellBack BootEnvReset, not failed                  |
 //! | b       | none       | the last update wrote o and is Confirmed            | `Kept(b)`          | keep               | Idle                                               |
 //! | b       | none       | otherwise                                           | `Kept(b)`          | keep               | unchanged                                          |
@@ -26,7 +27,11 @@
 //! "keep": `slot_active=b slot_b_tries=3 tt_trial=`; "the trial back":
 //! `slot_active=b tt_trial=b tt_os_b=<package>`. A variable already as
 //! written is not written; a `tt_trial` that names no Slot counts as none.
-//! Without a package to name, the history stays as it is.
+//! Without a package to name, the history stays as it is. "b holds it": b
+//! reads back as that package, which the caller checks (`holds`) for that
+//! row only. A Flash resets the boot environment but leaves the history on
+//! the data partition, so without the check a freshly Flashed OS would go on
+//! trial under the name of a package it is not.
 //!
 //! Most rows finish a step that a stopped Device daemon or a power loss cut
 //! short: every step saves the history before it writes the boot environment
@@ -72,11 +77,14 @@ pub(crate) struct AfterBoot {
     pub(crate) change: Change,
 }
 
-/// The table in the [module docs](self).
+/// The table in the [module docs](self). `holds` says whether the booted
+/// Slot reads back as a package; it is asked at most once, only for the row
+/// that would put a trial back, and may take long (a read of both images).
 pub(crate) fn after_boot(
     env: &BTreeMap<String, String>,
     booted: Option<Booted>,
     history: &OsHistory,
+    holds: impl FnOnce(PackageIdentity) -> bool,
 ) -> AfterBoot {
     let vars = BootVars(env);
     let Some(booted) = booted else {
@@ -87,8 +95,8 @@ pub(crate) fn after_boot(
     };
     let (boot, next, writes) = match vars.trial() {
         Some(trial) if trial == booted.slot() => trial_here(vars, booted, history),
-        Some(_) => trial_there(vars, booted, history),
-        None => no_trial(booted, history),
+        Some(_) => trial_there(vars, booted, history, holds),
+        None => no_trial(booted, history, holds),
     };
     // A kept Slot is on no trial: of another Slot that has ended, or a
     // `tt_trial` that names none.
@@ -147,6 +155,7 @@ fn trial_there(
     vars: BootVars<'_>,
     booted: Booted,
     history: &OsHistory,
+    holds: impl FnOnce(PackageIdentity) -> bool,
 ) -> (Boot, OsHistory, EnvWrites) {
     let there = boot_vars::other(booted.slot());
     let os = vars.os(there).or(history.last_in(there));
@@ -162,19 +171,23 @@ fn trial_there(
         ),
         // Nothing says what was on trial there: the booted Slot as if no
         // trial were named.
-        None => no_trial(booted, history),
+        None => no_trial(booted, history, holds),
     }
 }
 
 /// No `tt_trial`: none was ever set, or the boot environment lost it.
-fn no_trial(booted: Booted, history: &OsHistory) -> (Boot, OsHistory, EnvWrites) {
+fn no_trial(
+    booted: Booted,
+    history: &OsHistory,
+    holds: impl FnOnce(PackageIdentity) -> bool,
+) -> (Boot, OsHistory, EnvWrites) {
     let keep = (Boot::Kept(booted), history.clone(), boot_vars::keep(booted));
     let Some((os, slot)) = history.outcome.last() else {
         return keep;
     };
     match history.outcome {
         OsOutcome::Confirmed { .. } if slot == booted.slot() => keep,
-        _ if slot == booted.slot() => (
+        _ if slot == booted.slot() && holds(os) => (
             Boot::Trial(OnTrial {
                 slot: booted,
                 os: Some(os),
@@ -182,6 +195,8 @@ fn no_trial(booted: Booted, history: &OsHistory) -> (Boot, OsHistory, EnvWrites)
             history.on_trial(os, slot),
             boot_vars::trial_back(booted, os),
         ),
+        // A Flash wrote the booted Slot since: the history is stale.
+        _ if slot == booted.slot() => (Boot::Kept(booted), history.idle(), boot_vars::keep(booted)),
         OsOutcome::Switching { .. } | OsOutcome::Trial { .. } => (
             Boot::Kept(booted),
             history.fell_back(os, slot, FallbackReason::BootEnvReset),
@@ -230,9 +245,30 @@ mod tests {
             .collect()
     }
 
-    /// [`after_boot`] with `vars` ([`fill`]ed) and `booted`.
+    /// The booted Slot reads back as any package asked about.
+    fn holds(_: PackageIdentity) -> bool {
+        true
+    }
+
+    /// [`after_boot`] with `vars` ([`fill`]ed) and `booted`, which holds
+    /// the package of the last update.
     fn run(booted: Slot, vars: &[(&str, &str)], history: &OsHistory) -> AfterBoot {
-        after_boot(&filled(booted, vars), Some(Booted::assume(booted)), history)
+        run_with(booted, vars, history, holds)
+    }
+
+    /// [`run`], with the booted Slot holding what `holds` says.
+    fn run_with(
+        booted: Slot,
+        vars: &[(&str, &str)],
+        history: &OsHistory,
+        holds: impl FnOnce(PackageIdentity) -> bool,
+    ) -> AfterBoot {
+        after_boot(
+            &filled(booted, vars),
+            Some(Booted::assume(booted)),
+            history,
+            holds,
+        )
     }
 
     /// `vars` ([`fill`]ed) as writes.
@@ -269,7 +305,7 @@ mod tests {
         let kept = env(&[("slot_active", "a"), ("slot_a_tries", "2")]);
         let in_flight = OsHistory::default().on_trial(os(1), Slot::B);
         for env in [trial, kept, BTreeMap::new()] {
-            let result = after_boot(&env, None, &in_flight);
+            let result = after_boot(&env, None, &in_flight, holds);
 
             assert_eq!(result.boot, Boot::Unknown);
             assert!(result.change.writes().is_empty());
@@ -559,7 +595,7 @@ mod tests {
             OsHistory::default().fell_back(os(1), Slot::A, UNHEALTHY),
             OsHistory::default().fell_back(os(1), Slot::A, NEVER),
         ] {
-            let result = after_boot(&reset(), Some(Booted::assume(Slot::A)), &before);
+            let result = after_boot(&reset(), Some(Booted::assume(Slot::A)), &before, holds);
 
             assert_eq!(result.boot, on_trial(Slot::A, Some(os(1))), "{before:?}");
             assert_eq!(
@@ -585,12 +621,74 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_that_boots_a_slot_flashed_since_the_update_is_no_outcome_and_no_trial() {
+        // A Flash resets the boot environment, but the history on the data
+        // partition still names the package the last update wrote there.
+        for before in [
+            OsHistory::default().switching(os(1), Slot::A),
+            OsHistory::default().on_trial(os(1), Slot::A),
+            OsHistory::default().fell_back(os(1), Slot::A, UNHEALTHY),
+        ] {
+            let mut asked = None;
+            let result = after_boot(&reset(), Some(Booted::assume(Slot::A)), &before, |os| {
+                asked = Some(os);
+                false
+            });
+
+            assert_eq!(asked, Some(os(1)));
+            assert_eq!(result.boot, kept(Slot::A));
+            assert_eq!(
+                result.change.writes(),
+                &EnvWrites::from([("slot_active", "a"), ("slot_a_tries", "3")])
+            );
+            assert_eq!(result.change.history().outcome, OsOutcome::Idle);
+            assert_eq!(result.change.history().failed, before.failed);
+        }
+    }
+
+    #[test]
+    fn only_a_lost_trial_reads_the_booted_slot_back() {
+        let never = |_| panic!("read back");
+        for booted in BOTH {
+            // On trial, switching, or kept: the boot environment says it all.
+            run_with(
+                booted,
+                &[("slot_active", "{b}"), ("tt_trial", "{b}")],
+                &OsHistory::default().switching(os(1), booted),
+                never,
+            );
+            run_with(
+                booted,
+                &[
+                    ("slot_active", "{o}"),
+                    ("tt_trial", "{o}"),
+                    ("slot_{o}_tries", "3"),
+                ],
+                &OsHistory::default().switching(os(1), boot_vars::other(booted)),
+                never,
+            );
+            run_with(
+                booted,
+                &[("slot_active", "{b}")],
+                &OsHistory::default().confirmed(os(1), booted),
+                never,
+            );
+            run_with(
+                booted,
+                &[("slot_active", "{b}")],
+                &OsHistory::default().on_trial(os(1), boot_vars::other(booted)),
+                never,
+            );
+        }
+    }
+
+    #[test]
     fn a_reset_that_boots_the_old_slot_falls_back_as_a_reset_not_a_failure() {
         for before in [
             OsHistory::default().switching(os(1), Slot::B),
             OsHistory::default().on_trial(os(1), Slot::B),
         ] {
-            let result = after_boot(&reset(), Some(Booted::assume(Slot::A)), &before);
+            let result = after_boot(&reset(), Some(Booted::assume(Slot::A)), &before, holds);
 
             assert_eq!(result.boot, kept(Slot::A));
             assert_eq!(
@@ -613,7 +711,7 @@ mod tests {
     fn a_confirmed_update_no_longer_booted_after_a_reset_is_no_outcome() {
         let confirmed = OsHistory::default().confirmed(os(1), Slot::B);
 
-        let result = after_boot(&reset(), Some(Booted::assume(Slot::A)), &confirmed);
+        let result = after_boot(&reset(), Some(Booted::assume(Slot::A)), &confirmed, holds);
 
         assert_eq!(result.boot, kept(Slot::A));
         assert_eq!(result.change.history().outcome, OsOutcome::Idle);
@@ -766,7 +864,7 @@ mod tests {
     #[test]
     fn in_every_case_what_boots_next_follows_the_boot() {
         for (env, booted, history) in every_case() {
-            let result = after_boot(&env, booted.map(Booted::assume), &history);
+            let result = after_boot(&env, booted.map(Booted::assume), &history, holds);
             let context = format!("{env:?} booted {booted:?} {history:?}: {result:?}");
             let writes = result.change.writes();
             let next = result.change.history();
@@ -841,11 +939,12 @@ mod tests {
     fn in_every_case_deciding_again_after_the_change_changes_nothing_more() {
         for (env, booted, history) in every_case() {
             let booted = booted.map(Booted::assume);
-            let first = after_boot(&env, booted, &history);
+            let first = after_boot(&env, booted, &history, holds);
             let again = after_boot(
                 &applied(&env, first.change.writes()),
                 booted,
                 first.change.history(),
+                holds,
             );
 
             let context = format!("{env:?} {booted:?} {history:?}");
@@ -862,8 +961,8 @@ mod tests {
         // old boot environment.
         for (env, booted, history) in every_case() {
             let booted = booted.map(Booted::assume);
-            let first = after_boot(&env, booted, &history);
-            let again = after_boot(&env, booted, first.change.history());
+            let first = after_boot(&env, booted, &history, holds);
+            let again = after_boot(&env, booted, first.change.history(), holds);
 
             let context = format!("{env:?} {booted:?} {history:?}");
             assert_eq!(again.boot, first.boot, "{context}");

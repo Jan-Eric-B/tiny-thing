@@ -149,7 +149,11 @@ impl Runner {
         self.builtin = opened.builtin;
         // A trial to resume always comes with a restart.
         let trial = if opened.restart {
-            self.restart_and_start_trial(events).await
+            let trial = self.restart_and_start_trial(events).await;
+            // At once, with nothing awaited since the restart: an OS
+            // update's Confirm leaves out every link opened before it.
+            self.updates.publish(|gate| gate.restarted_at_start = true);
+            trial
         } else {
             None
         };

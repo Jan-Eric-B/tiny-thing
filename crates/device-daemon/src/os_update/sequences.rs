@@ -8,7 +8,7 @@
 use crate::os_update::after_boot::{Boot, after_boot};
 use crate::os_update::boot_env::BootEnv;
 use crate::os_update::boot_vars::{self, BootVars, EnvWrites};
-use crate::os_update::history::{OsHistory, OsOutcome};
+use crate::os_update::history::{OsHistory, OsImages, OsOutcome};
 use crate::os_update::slots::{Booted, Inactive, MountedRoot, SlotDevices, SlotPart};
 use crate::os_update::steps::{self, Change, OnTrial};
 use protocol::{FallbackReason, PackageIdentity, Sha256Hash, Slot, SoftwareVersion};
@@ -34,6 +34,20 @@ const BAD_OS: PackageIdentity = PackageIdentity {
 const FIRST_OS: PackageIdentity = PackageIdentity {
     version: SoftwareVersion::new(0, 1, 5),
     sha256: Sha256Hash([0x1f; 32]),
+};
+
+/// The images the history keeps at a switch. Here a Slot holds a package
+/// when its root starts with the package's hash ([`Device::start`]), so the
+/// images are not looked at.
+const IMAGES: OsImages = OsImages {
+    boot: os_package::Part {
+        len: 0,
+        sha256: Sha256Hash([0; 32]),
+    },
+    root: os_package::Part {
+        len: 0,
+        sha256: Sha256Hash([0; 32]),
+    },
 };
 
 /// How a write is cut short.
@@ -228,9 +242,13 @@ impl Device {
         cut
     }
 
-    /// The Device daemon starts: [`after_boot`], applied.
+    /// The Device daemon starts: [`after_boot`], applied. A Slot holds a
+    /// package when its root starts with the package's hash ([`stream`]).
     fn start(&mut self) -> Step<Boot> {
-        let decided = after_boot(&self.env(), self.slots.booted(), &self.history);
+        let booted = self.slots.booted();
+        let decided = after_boot(&self.env(), booted, &self.history, |os| {
+            booted.is_some_and(|booted| self.os_in(booted.slot()) == os.sha256.0)
+        });
         self.apply(decided.change)?;
         Ok(decided.boot)
     }
@@ -247,7 +265,7 @@ impl Device {
         assert_ne!(target.slot(), self.boot.booted(), "writing the booted Slot");
         self.apply(steps::before_writing(&self.history, target))?;
         self.stream(target, os)?;
-        self.apply(steps::switch(&self.history, target, os))?;
+        self.apply(steps::switch(&self.history, target, os, IMAGES))?;
         Ok(target)
     }
 
@@ -613,7 +631,7 @@ fn switch_torn(device: &mut Device, os: PackageIdentity) {
     // The history, then the boot environment's write.
     device.faults.arm(1, Cut::Torn);
     assert_eq!(
-        device.apply(steps::switch(&device.history, target, os)),
+        device.apply(steps::switch(&device.history, target, os, IMAGES)),
         Err(Cut::Torn)
     );
 }

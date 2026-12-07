@@ -34,13 +34,17 @@ pub struct OsUpdateConfig {
     pub trusted_keys: os_package::TrustedKeys,
     /// Reboots the Device once it has switched Slots.
     pub rebooter: Arc<dyn Rebooter>,
+    /// The booted TinyThing OS's os-release file (`/etc/os-release` on the
+    /// Device): its `VERSION_ID` is the OS version the status reports.
+    pub os_release: PathBuf,
 }
 
 /// How far OS updates are. The runner publishes it; a BeginOs is checked
 /// against it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
-    /// Getting ready at start: a Begin is refused as busy.
+    /// Getting ready at start: a Begin waits for it (and one checked
+    /// meanwhile all the same is refused as busy).
     Opening,
     /// Which Slot booted cannot be told, or its partitions cannot be used:
     /// every OS update is refused as unsupported, as without OS updates.
@@ -53,8 +57,7 @@ pub(crate) enum Phase {
     /// The boot environment boots another Slot next: only the reboot is
     /// left.
     RebootPending,
-    /// The booted Slot is on trial, not Confirmed yet. Set at start by the
-    /// code that reads the boot environment (ticket 14, P4b).
+    /// The booted Slot is on trial, not Confirmed yet: the Confirm rule runs.
     Trial,
 }
 
@@ -98,7 +101,8 @@ pub struct OsUpdates {
 pub(super) struct Inner {
     trusted_keys: os_package::TrustedKeys,
     pub(super) slots: SlotDevices,
-    boot_env: Arc<dyn BootEnv>,
+    pub(super) boot_env: Arc<dyn BootEnv>,
+    pub(super) os_release: PathBuf,
     history_file: HistoryFile,
     /// The history as last saved (or about to be: a change that failed
     /// leaves it as it was, and is applied again). Locked only off the
@@ -151,6 +155,7 @@ impl OsUpdates {
                 trusted_keys: config.trusted_keys,
                 slots: config.slots,
                 boot_env: config.boot_env,
+                os_release: config.os_release,
                 history_file: HistoryFile::in_folder(&config.history_folder),
                 history: Mutex::default(),
                 status,

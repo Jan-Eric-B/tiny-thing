@@ -9,16 +9,17 @@
 //! knows at least as much as the boot environment.
 
 use crate::persisted::{self, FormatError};
-use protocol::{FallbackReason, OsUpdateState, PackageIdentity, Sha256Hash, Slot};
+use os_package::{OsManifest, Part};
+use protocol::{FallbackReason, OsUpdateState, PackageIdentity, Sha256Hash, Slot, SoftwareVersion};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// The first byte of the `state` file: the format of what follows. Format 1
-/// kept the update channel's `OsUpdateState`; it never left a development
-/// Device and reads as unreadable. A later format gets the next number, and
-/// this one stays readable.
-const FORMAT: u8 = 2;
+/// kept the update channel's `OsUpdateState`, format 2 no images; neither
+/// left a development Device, and both read as unreadable. A later format
+/// gets the next number, and this one stays readable.
+const FORMAT: u8 = 3;
 
 /// What the Device daemon keeps about OS updates.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,8 +27,41 @@ pub(crate) struct OsHistory {
     /// Where the last OS update has got to, reported while no other is under
     /// way.
     pub(crate) outcome: OsOutcome,
+    /// The images of the package the last switch went to, as its manifest
+    /// states them: what its Slot must read back as before a trial that a
+    /// reset boot environment lost is put back
+    /// ([`images_of`](Self::images_of)).
+    pub(crate) images: Option<OsImages>,
     /// TinyThing OS packages that fell back; refused from then on.
     pub(crate) failed: Vec<FailedOs>,
+}
+
+/// The two images of a TinyThing OS package, as its manifest states them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OsImages {
+    pub(crate) boot: Part,
+    pub(crate) root: Part,
+}
+
+impl OsImages {
+    pub(crate) fn of(manifest: &OsManifest) -> Self {
+        Self {
+            boot: manifest.boot,
+            root: manifest.root,
+        }
+    }
+
+    /// The hash that names a package of these images
+    /// ([`OsManifest::identity_sha256`], which reads only them).
+    pub(crate) fn identity_sha256(&self) -> Sha256Hash {
+        OsManifest {
+            version: SoftwareVersion::new(0, 0, 0),
+            hardware: String::new(),
+            boot: self.boot,
+            root: self.root,
+        }
+        .identity_sha256()
+    }
 }
 
 /// Where the last OS update has got to, with the Slot it was written into:
@@ -152,6 +186,7 @@ impl OsHistory {
 
     /// The OS update under way, if the outcome says one is: switching to its
     /// Slot, or booted on trial.
+    #[cfg(test)]
     pub(crate) fn in_flight(&self) -> Option<(PackageIdentity, Slot)> {
         match self.outcome {
             OsOutcome::Switching { os, slot } | OsOutcome::Trial { os, slot } => Some((os, slot)),
@@ -164,6 +199,23 @@ impl OsHistory {
     #[must_use]
     pub(crate) fn switching(&self, os: PackageIdentity, slot: Slot) -> Self {
         self.with_outcome(OsOutcome::Switching { os, slot })
+    }
+
+    /// The same history, with `images` those of the package the last switch
+    /// went to.
+    #[must_use]
+    pub(crate) fn with_images(&self, images: OsImages) -> Self {
+        Self {
+            images: Some(images),
+            ..self.clone()
+        }
+    }
+
+    /// The images of `os`, if the history has them: those of the last
+    /// switch, when they make up `os`.
+    pub(crate) fn images_of(&self, os: PackageIdentity) -> Option<OsImages> {
+        self.images
+            .filter(|images| images.identity_sha256() == os.sha256)
     }
 
     /// `slot` booted `os` on trial.
@@ -399,11 +451,41 @@ mod tests {
         }
     }
 
+    fn images(byte: u8) -> OsImages {
+        OsImages {
+            boot: Part {
+                len: 4096,
+                sha256: Sha256Hash([byte; 32]),
+            },
+            root: Part {
+                len: 8192,
+                sha256: Sha256Hash([byte ^ 0xff; 32]),
+            },
+        }
+    }
+
+    #[test]
+    fn the_images_of_the_last_switch_are_known_only_for_the_package_they_make_up() {
+        let os = PackageIdentity {
+            version: SoftwareVersion::new(0, 2, 0),
+            sha256: images(1).identity_sha256(),
+        };
+        let history = OsHistory::default()
+            .switching(os, Slot::B)
+            .with_images(images(1))
+            .on_trial(os, Slot::B);
+
+        assert_eq!(history.images_of(os), Some(images(1)));
+        assert_eq!(history.images_of(self::os(1)), None);
+        assert_eq!(OsHistory::default().images_of(os), None);
+    }
+
     #[test]
     fn a_history_reads_back_as_written_and_starts_with_its_format() {
         let history = OsHistory::default()
             .fell_back(os(1), Slot::B, FallbackReason::NeverConfirmed)
-            .switching(os(2), Slot::B);
+            .switching(os(2), Slot::B)
+            .with_images(images(2));
 
         let bytes = history.to_bytes();
 
@@ -422,6 +504,11 @@ mod tests {
         assert_eq!(
             OsHistory::from_bytes(&[1, 0, 0]),
             Err(FormatError::Format(Some(1)))
+        );
+        // Format 2 (no images).
+        assert_eq!(
+            OsHistory::from_bytes(&[2, 0, 0]),
+            Err(FormatError::Format(Some(2)))
         );
     }
 }

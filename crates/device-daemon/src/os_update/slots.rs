@@ -56,6 +56,20 @@ impl Inactive {
     }
 }
 
+/// Either Slot may be read ([`SlotDevices::read_back`]); only an
+/// [`Inactive`] one written.
+impl From<Booted> for Slot {
+    fn from(slot: Booted) -> Self {
+        slot.0
+    }
+}
+
+impl From<Inactive> for Slot {
+    fn from(slot: Inactive) -> Self {
+        slot.0
+    }
+}
+
 /// One of a Slot's two partitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotPart {
@@ -156,11 +170,11 @@ impl SlotDevices {
     pub(crate) fn read_back(
         &self,
         part: SlotPart,
-        slot: Inactive,
+        slot: impl Into<Slot>,
         len: u64,
     ) -> io::Result<Sha256Hash> {
         let mut hasher = Sha256::new();
-        read_direct(&self.partition(part, slot.0), 0, len, |bytes| {
+        read_direct(&self.partition(part, slot.into()), 0, len, |bytes| {
             hasher.update(bytes);
         })?;
         Ok(Sha256Hash(hasher.finalize().into()))
@@ -175,10 +189,10 @@ impl SlotDevices {
     pub(crate) fn tail_is_zero(
         &self,
         part: SlotPart,
-        slot: Inactive,
+        slot: impl Into<Slot>,
         from: u64,
     ) -> io::Result<bool> {
-        let path = self.partition(part, slot.0);
+        let path = self.partition(part, slot.into());
         let end = File::open(&path)?.seek(SeekFrom::End(0))?;
         let Some(len) = end.checked_sub(from) else {
             return Err(io::Error::new(

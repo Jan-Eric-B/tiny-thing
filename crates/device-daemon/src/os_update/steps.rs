@@ -23,7 +23,7 @@
 
 use crate::os_update::boot_env::BootEnv;
 use crate::os_update::boot_vars::{self, EnvWrites};
-use crate::os_update::history::OsHistory;
+use crate::os_update::history::{OsHistory, OsImages};
 use crate::os_update::slots::{Booted, Inactive};
 use protocol::{FallbackReason, PackageIdentity};
 use std::io;
@@ -57,6 +57,7 @@ impl Change {
     }
 
     /// The history from now on.
+    #[cfg(test)]
     pub(crate) fn history(&self) -> &OsHistory {
         &self.history
     }
@@ -105,12 +106,17 @@ pub(crate) fn before_writing(history: &OsHistory, slot: Inactive) -> Change {
     Change::new(history, next, boot_vars::before_writing(slot))
 }
 
-/// The switch to `slot`, written with `os` and read back: it boots next, on
-/// trial. The Device reboots once it is applied.
-pub(crate) fn switch(history: &OsHistory, slot: Inactive, os: PackageIdentity) -> Change {
+/// The switch to `slot`, written with `os` (made of `images`) and read
+/// back: it boots next, on trial. The Device reboots once it is applied.
+pub(crate) fn switch(
+    history: &OsHistory,
+    slot: Inactive,
+    os: PackageIdentity,
+    images: OsImages,
+) -> Change {
     Change::new(
         history,
-        history.switching(os, slot.slot()),
+        history.switching(os, slot.slot()).with_images(images),
         boot_vars::switch_to(slot, os),
     )
 }
@@ -138,6 +144,7 @@ pub(crate) fn give_up(history: &OsHistory, trial: OnTrial) -> Change {
 mod tests {
     use super::*;
     use crate::os_update::history::OsOutcome;
+    use os_package::Part;
     use protocol::{Sha256Hash, Slot, SoftwareVersion};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -146,6 +153,17 @@ mod tests {
     const OS: PackageIdentity = PackageIdentity {
         version: SoftwareVersion::new(0, 2, 0),
         sha256: Sha256Hash([0x2a; 32]),
+    };
+
+    const IMAGES: OsImages = OsImages {
+        boot: Part {
+            len: 1,
+            sha256: Sha256Hash([1; 32]),
+        },
+        root: Part {
+            len: 2,
+            sha256: Sha256Hash([2; 32]),
+        },
     };
 
     /// A boot environment that notes each write in a shared log.
@@ -185,6 +203,7 @@ mod tests {
             &OsHistory::default(),
             Booted::assume(Slot::A).inactive(),
             OS,
+            IMAGES,
         );
 
         let history = change
@@ -219,6 +238,7 @@ mod tests {
             &OsHistory::default(),
             Booted::assume(Slot::A).inactive(),
             OS,
+            IMAGES,
         );
 
         let error = change

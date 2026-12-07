@@ -139,6 +139,20 @@ impl UpdateState {
         next
     }
 
+    /// The installed Device apps were made for another local protocol than
+    /// this Device daemon speaks: both links name the built-in copy from now
+    /// on, and a trial under way ends without an outcome. Not counted as
+    /// failed: the Device apps were not judged.
+    #[must_use]
+    pub(crate) fn dropped(&self) -> Self {
+        Self {
+            current: None,
+            previous: None,
+            outcome: AppUpdateState::Idle,
+            ..self.clone()
+        }
+    }
+
     /// The Device daemon asked for the Device app to be started again.
     #[must_use]
     pub(crate) fn restarted(&self) -> Self {

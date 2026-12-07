@@ -223,8 +223,9 @@ impl DeviceDaemon {
 
     /// Applies App updates as `config` says. Their folder is got ready once
     /// this runs, off the Device daemon's thread, while the Tray app is
-    /// served already (ADR-0004); until then a Begin is refused as busy and
-    /// the Device status names no installed Device app
+    /// served already (ADR-0004); until then a Begin waits (it is answered
+    /// once the start ran, not refused as busy) and the Device status names
+    /// no installed Device app
     /// ([`AppUpdates::opened`]). A folder that cannot be used refuses every
     /// App update as unsupported, as does a Device daemon without this.
     #[must_use]
@@ -238,9 +239,10 @@ impl DeviceDaemon {
     }
 
     /// Applies OS updates as `config` says. They get ready once this runs,
-    /// off the Device daemon's thread (ADR-0004): until then a BeginOs, and
-    /// an App update's Begin, is refused as busy ([`OsUpdates::opened`]).
-    /// A Slot that cannot be told refuses every OS update as unsupported, as
+    /// off the Device daemon's thread (ADR-0004), deciding the boot (a trial to
+    /// Confirm, a reboot still due): until then a BeginOs, and an App
+    /// update's Begin, waits, and the Device status names no OS
+    /// ([`OsUpdates::opened`]). A Slot that cannot be told refuses every OS update as unsupported, as
     /// does a Device daemon without this.
     #[must_use]
     pub fn with_os_updates(mut self, config: OsUpdateConfig) -> Self {
@@ -352,10 +354,18 @@ impl DeviceDaemon {
             }
         };
         let os_updates = {
+            // Followed before anything at start can restart the Device app
+            // (App updates getting ready), as an OS update's Confirm needs.
+            let (current, events) = state.health.follow();
+            let start = os_update::Start {
+                current,
+                events,
+                app_updates: state.app_updates.clone(),
+            };
             let runner = self.os_updates.map(|(_, runner)| runner);
             async move {
                 if let Some(runner) = runner {
-                    runner.run().await;
+                    runner.run(start).await;
                 }
             }
         };

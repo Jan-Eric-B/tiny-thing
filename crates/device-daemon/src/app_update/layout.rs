@@ -226,12 +226,17 @@ impl AppDir {
     /// Which Device app the version folder `name` holds, as its manifest
     /// says.
     pub(crate) fn identity(&self, name: &str) -> io::Result<PackageIdentity> {
-        let bytes = fs::read(self.version(name).join(MANIFEST))?;
-        let manifest: Manifest = postcard::from_bytes(&bytes).map_err(io::Error::other)?;
+        let manifest = self.manifest(name)?;
         Ok(PackageIdentity {
             version: manifest.version,
             sha256: manifest.payload_sha256,
         })
+    }
+
+    /// The manifest of the Device app in the version folder `name`.
+    pub(crate) fn manifest(&self, name: &str) -> io::Result<Manifest> {
+        let bytes = fs::read(self.version(name).join(MANIFEST))?;
+        postcard::from_bytes(&bytes).map_err(io::Error::other)
     }
 
     /// The version folder of the Device app with hash `sha256`.

@@ -12,7 +12,7 @@ use protocol::Slot;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use uboot::Env;
 
 /// The size of each fake `boot_<x>` partition.
@@ -25,6 +25,8 @@ pub const FAKE_ROOT_PARTITION: usize = 256 * 1024;
 pub struct FakeBoot {
     folder: Arc<TempFolder>,
     state: Arc<Mutex<State>>,
+    /// Whether reads of the boot environment are held ([`FakeBoot::hold_env_reads`]).
+    reads_held: Arc<(Mutex<bool>, Condvar)>,
 }
 
 #[derive(Debug)]
@@ -32,6 +34,9 @@ struct State {
     /// `uboot.env`; `None`: missing or damaged.
     env: Option<Env>,
     booted: Slot,
+    /// The TinyThing OS version in each Slot (A, B), which os-release
+    /// states once it booted.
+    versions: [String; 2],
 }
 
 impl FakeBoot {
@@ -46,18 +51,57 @@ impl FakeBoot {
             state: Arc::new(Mutex::new(State {
                 env: Some(uboot::default_env()),
                 booted: Slot::A,
+                versions: [FLASHED_VERSION.to_owned(), FLASHED_VERSION.to_owned()],
             })),
+            reads_held: Arc::default(),
         };
+        boot.zero_partitions();
+        boot.reboot();
+        boot
+    }
+
+    /// Every partition zeros.
+    fn zero_partitions(&self) {
         for slot in [Slot::A, Slot::B] {
             for (part, size) in [
                 (SlotPart::Boot, FAKE_BOOT_PARTITION),
                 (SlotPart::Root, FAKE_ROOT_PARTITION),
             ] {
-                std::fs::write(boot.partition(part, slot), vec![0; size]).unwrap();
+                std::fs::write(self.partition(part, slot), vec![0; size]).unwrap();
             }
         }
-        boot.reboot();
-        boot
+    }
+
+    /// Flashes the Device again (the image's environment, both Slots
+    /// [`FLASHED_VERSION`] and their partitions zeros, as [`flashed`](Self::flashed)
+    /// makes them) and powers it on: Slot A booted. What is not on the Slots
+    /// or in the boot environment (the data partition) stays.
+    pub fn flash(&self) -> Slot {
+        {
+            let mut state = self.state();
+            state.env = Some(uboot::default_env());
+            state.versions = [FLASHED_VERSION.to_owned(), FLASHED_VERSION.to_owned()];
+        }
+        self.zero_partitions();
+        self.reboot()
+    }
+
+    /// The TinyThing OS in `slot` is `version` from now on: its os-release
+    /// states it once `slot` boots.
+    pub fn set_os_version(&self, slot: Slot, version: &str) {
+        self.state().versions[slot_index(slot)] = version.to_owned();
+    }
+
+    /// Holds every read of the boot environment until the returned guard is
+    /// dropped: a Device daemon's start waits there.
+    pub fn hold_env_reads(&self) -> HeldEnvReads {
+        *lock(&self.reads_held.0) = true;
+        HeldEnvReads(Arc::clone(&self.reads_held))
+    }
+
+    /// The booted OS's os-release file.
+    pub fn os_release_path(&self) -> PathBuf {
+        self.folder.path().join("os-release")
     }
 
     /// Powers the Device off and on: U-Boot boots the Slot its `ab_boot`
@@ -75,6 +119,14 @@ impl FakeBoot {
         .unwrap();
         let root = self.partition(SlotPart::Root, slot);
         std::fs::write(self.root_record_path(), root.to_string_lossy().as_bytes()).unwrap();
+        std::fs::write(
+            self.os_release_path(),
+            format!(
+                "ID=tinything\nVERSION_ID=\"{}\"\n",
+                state.versions[slot_index(slot)]
+            ),
+        )
+        .unwrap();
         slot
     }
 
@@ -159,8 +211,40 @@ impl FakeBoot {
     }
 }
 
+/// The version os-release states in a Slot that a Flash wrote.
+pub const FLASHED_VERSION: &str = "0.1.0";
+
+/// Reads of a [`FakeBoot`]'s boot environment held until this is dropped.
+#[must_use = "the reads go on as soon as the guard is dropped"]
+#[derive(Debug)]
+pub struct HeldEnvReads(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for HeldEnvReads {
+    fn drop(&mut self) {
+        *lock(&self.0.0) = false;
+        self.0.1.notify_all();
+    }
+}
+
+fn slot_index(slot: Slot) -> usize {
+    match slot {
+        Slot::A => 0,
+        Slot::B => 1,
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl BootEnv for FakeBoot {
     fn read(&self) -> io::Result<BTreeMap<String, String>> {
+        let (held, let_go) = &*self.reads_held;
+        let mut held = lock(held);
+        while *held {
+            held = let_go.wait(held).unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(held);
         self.env()
             .ok_or_else(|| io::Error::other("Cannot read environment"))
     }

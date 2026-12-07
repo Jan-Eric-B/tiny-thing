@@ -118,6 +118,12 @@ impl FakeSupervisor {
         self.state().restarts
     }
 
+    /// How many links stand-ins have made so far, counted once they said
+    /// hello; wait for the next one with [`linked_after`](Self::linked_after).
+    pub fn links(&self) -> usize {
+        self.links.load(Ordering::SeqCst)
+    }
+
     /// Every stand-in started so far, the first one at boot.
     pub fn started(&self) -> Vec<StandIn> {
         self.state().started.clone()
@@ -159,7 +165,7 @@ impl FakeSupervisor {
     /// more than `links` links; fails the test after [`PATIENCE`]. A refused
     /// connection takes Windows about two seconds, during which a test
     /// moving the clock would leave the Device app behind.
-    async fn linked_after(&self, links: usize) {
+    pub async fn linked_after(&self, links: usize) {
         let start = std::time::Instant::now();
         while self.links.load(Ordering::SeqCst) <= links {
             assert!(
@@ -261,6 +267,8 @@ pub struct AppUpdateDaemon {
     key: SigningKey,
     /// With OS updates ([`start_device_daemon_with_os_updates`]).
     pub(crate) os: Option<OsParts>,
+    /// The running Device daemon's App and OS updates.
+    handles: Option<(device_daemon::AppUpdates, Option<device_daemon::OsUpdates>)>,
     // Last: removed after everything that uses it has stopped.
     _folder: TempFolder,
 }
@@ -290,6 +298,7 @@ async fn start(boot: Option<FakeBoot>) -> AppUpdateDaemon {
     let loopback_any_port = SocketAddr::from(([127, 0, 0, 1], 0));
     let mut daemon = AppUpdateDaemon {
         daemon: None,
+        handles: None,
         supervisor,
         app_dir,
         key,
@@ -362,6 +371,45 @@ impl AppUpdateDaemon {
         }
     }
 
+    /// Powers the Device off and on: the Device daemon stops, U-Boot picks
+    /// the Slot ([`FakeBoot::reboot`], which this returns), and the Device
+    /// app and the Device daemon start as systemd starts them at boot, on the
+    /// same addresses and folders. Returns once the Device daemon's start has
+    /// run (the boot decided) and the Device app has linked, if it is one
+    /// that does.
+    pub async fn reboot(&mut self) -> protocol::Slot {
+        let links = self.supervisor.links.load(Ordering::SeqCst);
+        let slot = self.reboot_unready().await;
+        self.ready().await;
+        if self.supervisor.reconnects() {
+            self.supervisor.linked_after(links).await;
+        }
+        slot
+    }
+
+    /// [`reboot`](Self::reboot), returning as soon as the Device daemon
+    /// serves: its start may still run (held, say, by
+    /// [`FakeBoot::hold_env_reads`]). Wait for it with [`ready`](Self::ready).
+    pub async fn reboot_unready(&mut self) -> protocol::Slot {
+        let running = self.daemon.take().unwrap();
+        let (tray_address, app_address) = (running.tray_address, running.app_address);
+        running.stop().await;
+        let slot = self.boot().reboot();
+        self.supervisor.start();
+        self.spawn_daemon(tray_address, app_address).await;
+        slot
+    }
+
+    /// Waits until the Device daemon's App and OS updates are ready: its
+    /// start ran (a trial under way resumed, the boot decided).
+    pub async fn ready(&self) {
+        let (updates, os_updates) = self.handles.as_ref().unwrap();
+        updates.opened().await;
+        if let Some(os_updates) = os_updates {
+            os_updates.opened().await;
+        }
+    }
+
     fn running(&self) -> &RunningDaemon {
         self.daemon.as_ref().unwrap()
     }
@@ -369,6 +417,12 @@ impl AppUpdateDaemon {
     /// Runs the Device daemon and waits until its App updates are ready
     /// (a trial under way resumed).
     async fn run_daemon(&mut self, tray_address: SocketAddr, app_address: SocketAddr) {
+        self.spawn_daemon(tray_address, app_address).await;
+        self.ready().await;
+    }
+
+    /// Runs the Device daemon.
+    async fn spawn_daemon(&mut self, tray_address: SocketAddr, app_address: SocketAddr) {
         let config = AppUpdateConfig::new(
             self.app_dir.clone(),
             TrustedKeys::from_keys([self.key.verifying_key()]),
@@ -398,10 +452,7 @@ impl AppUpdateDaemon {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(running.app_address);
         self.daemon = Some(running);
-        updates.opened().await;
-        if let Some(os_updates) = os_updates {
-            os_updates.opened().await;
-        }
+        self.handles = Some((updates, os_updates));
     }
 }
 

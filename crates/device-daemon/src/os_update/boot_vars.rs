@@ -122,6 +122,7 @@ impl BootVars<'_> {
     }
 
     /// `tt_trial` is set to something that names no Slot.
+    #[cfg(test)]
     pub(crate) fn trial_is_garbage(&self) -> bool {
         self.get(TRIAL).is_some() && self.trial().is_none()
     }

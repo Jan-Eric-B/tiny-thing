@@ -40,6 +40,7 @@ impl UpdateReceiver {
             UpdatePart::BeginApp(head) => {
                 // Abandoned before the checks: they may depend on it.
                 self.transfer = Transfer::None;
+                self.started().await;
                 self.transfer = match app_update::receive::begin(&self.app, &head).await {
                     Some(receiving) => Transfer::App(Box::new(receiving)),
                     None => Transfer::Refused,
@@ -47,6 +48,7 @@ impl UpdateReceiver {
             }
             UpdatePart::BeginOs(head) => {
                 self.transfer = Transfer::None;
+                self.started().await;
                 self.transfer = match &self.os {
                     None => {
                         tracing::warn!("OS update refused: no OS updates on this Device");
@@ -98,6 +100,18 @@ impl UpdateReceiver {
                     }
                 }
             },
+        }
+    }
+
+    /// Waits until both kinds of Device update have got ready at start (the
+    /// boot decided, a trial resumed): a Begin is checked only then, against
+    /// what the start found, instead of being refused as busy while it runs.
+    /// A Tray app takes Busy for an answer and does not send again before it
+    /// connects anew. What arrives meanwhile waits in the connection.
+    async fn started(&self) {
+        self.app.opened().await;
+        if let Some(os) = &self.os {
+            os.opened().await;
         }
     }
 

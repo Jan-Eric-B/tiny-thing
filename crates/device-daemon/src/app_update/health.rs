@@ -73,7 +73,6 @@ impl AppHealth {
     /// The newest link as it stands now, if one is open, and every event
     /// after that.
     #[must_use]
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by the OS update runner"))]
     pub fn follow(&self) -> (Option<CurrentLink>, broadcast::Receiver<LinkEvent>) {
         let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         (*current, self.events.subscribe())

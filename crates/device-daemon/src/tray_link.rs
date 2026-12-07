@@ -143,7 +143,10 @@ async fn receive_updates(
     let mut silence = Silence::new();
     loop {
         let message = tokio::select! {
-            // Both are cancel-safe.
+            // A message already here wins: a Begin waits for the start
+            // (`UpdateReceiver`), and what the Tray app sent meanwhile is
+            // not silence. Both are cancel-safe.
+            biased;
             message = reader.recv() => message?,
             () = silence.dead() => return Err(TrayLinkError::Silent),
         };
@@ -262,7 +265,10 @@ async fn receive_from_tray(
     let mut silence = Silence::new();
     loop {
         let message = tokio::select! {
-            // Both are cancel-safe.
+            // A message already here wins: a Begin waits for the start
+            // (`UpdateReceiver`), and what the Tray app sent meanwhile is
+            // not silence. Both are cancel-safe.
+            biased;
             message = reader.recv() => message?,
             () = silence.dead() => return Err(TrayLinkError::Silent),
         };

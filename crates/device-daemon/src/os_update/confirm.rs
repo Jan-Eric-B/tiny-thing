@@ -3,35 +3,31 @@
 //! version), AND the Device daemon bound its Tray port on the USB address. A
 //! Tray app need not be reachable. Pure, like the App trial.
 //!
-//! A Device app that fails the rule gives the Slot up at once. A port that is
-//! never bound is waited for without end: the trial guard reboots the Device
-//! after a while, and three boots without a Confirm fall back.
+//! The Device daemon binds its Tray port before it runs (`DeviceDaemon::bind`;
+//! a port that cannot be bound ends it, and systemd starts it again), so the
+//! runner starts the rule with the port bound. A rule started without it
+//! waits for it without end: the trial guard reboots the Device after a
+//! while, and three boots without a Confirm fall back.
+//!
+//! A Device app that fails the rule gives the Slot up at once.
 //!
 //! The Device app starts on its own at boot, often before the Device daemon
 //! has decided the boot: the rule starts from the link it has already
 //! opened ([`AppHealth::follow`](crate::app_update::AppHealth::follow)), as
-//! if it had happened at the rule's start.
+//! if it had happened at the rule's start, and takes the events that queued
+//! in the follower's receiver meanwhile as if they happened then too.
 
 use crate::app_update::health::CurrentLink;
 use crate::app_update::{Decision, LinkEvent, Trial, TrialEvent};
 use protocol::RollbackReason;
 use tokio::time::Instant;
 
-/// What happened that the Confirm rule looks at.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ConfirmEvent {
-    /// For the Device app's half (also [`TrialEvent::Timer`]).
-    App(TrialEvent),
-    /// The Device daemon bound its Tray port.
-    PortBound,
-}
-
 /// What the Confirm rule has come to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
     /// Not decided yet; ask again by this moment at the latest.
     WaitUntil(Instant),
-    /// The Device app is healthy; the Tray port is not bound yet.
+    /// The Device app is healthy; the Tray port is not bound.
     WaitForPort,
     /// Confirm the Slot.
     Confirm,
@@ -49,7 +45,7 @@ pub(crate) struct ConfirmRule {
 
 impl ConfirmRule {
     /// The rule for a Slot that booted on trial, starting `now`, with the
-    /// Tray port bound already or not, and the Device app's link open now
+    /// Tray port bound or not, and the Device app's link open now
     /// (`current`, from [`AppHealth::follow`](crate::app_update::AppHealth::follow),
     /// whose receiver then feeds [`on`](Self::on)): what it has reported so
     /// far counts as reported `now`, so its 30 seconds count from here.
@@ -57,10 +53,11 @@ impl ConfirmRule {
     /// Every restart of the Device app that the Device daemon asks for at
     /// its start (dropping a `current` Device app made for another local
     /// protocol, resuming an App update) must be asked for after `follow`
-    /// and before this, and then `current` must be `None`: the link open then
-    /// belongs to the Device app being stopped, and its end would count as a
-    /// crash of the one on trial. The link the restarted Device app opens
-    /// comes through the receiver.
+    /// and before this, and then `current` must be `None` and the events
+    /// queued until the restart dropped: the link open then belongs to the
+    /// Device app being stopped, and its end would count as a crash of the
+    /// one on trial. The link the restarted Device app opens comes through
+    /// the receiver.
     pub(crate) fn start(now: Instant, port_bound: bool, current: Option<CurrentLink>) -> Self {
         let mut app = Trial::any_version(now);
         if let Some(link) = current {
@@ -83,19 +80,12 @@ impl ConfirmRule {
         }
     }
 
-    /// Takes in `event`, which happened `now`, and says where the Confirm
-    /// stands. Once it says [`Verdict::Confirm`] or [`Verdict::GiveUp`], it
-    /// is over.
-    pub(crate) fn on(&mut self, event: ConfirmEvent, now: Instant) -> Verdict {
-        let app_event = match event {
-            ConfirmEvent::App(event) => event,
-            ConfirmEvent::PortBound => {
-                self.port_bound = true;
-                TrialEvent::Timer
-            }
-        };
+    /// Takes in `event` about the Device app (or only the time moving on),
+    /// which happened `now`, and says where the Confirm stands. Once it says
+    /// [`Verdict::Confirm`] or [`Verdict::GiveUp`], it is over.
+    pub(crate) fn on(&mut self, event: TrialEvent, now: Instant) -> Verdict {
         if let Some(trial) = self.app.as_mut() {
-            match trial.on(app_event, now) {
+            match trial.on(event, now) {
                 Decision::WaitUntil(moment) => return Verdict::WaitUntil(moment),
                 Decision::Unhealthy(reason) => return Verdict::GiveUp(reason),
                 Decision::Healthy => self.app = None,
@@ -126,7 +116,7 @@ mod tests {
 
     impl Run {
         fn new() -> Self {
-            Self::with(false, None)
+            Self::with(true, None)
         }
 
         fn with(port_bound: bool, current: Option<CurrentLink>) -> Self {
@@ -137,16 +127,16 @@ mod tests {
             }
         }
 
-        fn at(&mut self, seconds: u64, event: ConfirmEvent) -> Verdict {
+        fn at(&mut self, seconds: u64, event: TrialEvent) -> Verdict {
             self.rule.on(event, self.t0 + Duration::from_secs(seconds))
         }
 
         fn link(&mut self, seconds: u64, event: LinkEvent) -> Verdict {
-            self.at(seconds, ConfirmEvent::App(TrialEvent::Link(event)))
+            self.at(seconds, TrialEvent::Link(event))
         }
 
         fn timer(&mut self, seconds: u64) -> Verdict {
-            self.at(seconds, ConfirmEvent::App(TrialEvent::Timer))
+            self.at(seconds, TrialEvent::Timer)
         }
 
         /// A Device app of some version connects at 1 s and draws at 2 s.
@@ -163,7 +153,6 @@ mod tests {
     #[test]
     fn a_healthy_device_app_and_a_bound_port_confirm() {
         let mut run = Run::new();
-        run.at(0, ConfirmEvent::PortBound);
         run.app_draws();
 
         assert_eq!(
@@ -174,8 +163,8 @@ mod tests {
     }
 
     #[test]
-    fn a_healthy_device_app_waits_for_the_port_and_confirms_once_it_is_bound() {
-        let mut run = Run::new();
+    fn without_the_port_bound_a_healthy_device_app_is_never_confirmed() {
+        let mut run = Run::with(false, None);
         run.app_draws();
 
         assert_eq!(run.timer(32), Verdict::WaitForPort);
@@ -184,7 +173,7 @@ mod tests {
             run.link(100, LinkEvent::Ended(LinkId(1))),
             Verdict::WaitForPort
         );
-        assert_eq!(run.at(300, ConfirmEvent::PortBound), Verdict::Confirm);
+        assert_eq!(run.timer(3600), Verdict::WaitForPort);
     }
 
     #[test]
@@ -193,7 +182,7 @@ mod tests {
         run.app_draws();
 
         assert_eq!(
-            run.at(10, ConfirmEvent::PortBound),
+            run.timer(10),
             Verdict::WaitUntil(run.t0 + Duration::from_secs(32))
         );
     }
@@ -201,7 +190,6 @@ mod tests {
     #[test]
     fn a_device_app_that_crashes_gives_the_slot_up_at_once_even_with_the_port_bound() {
         let mut run = Run::new();
-        run.at(0, ConfirmEvent::PortBound);
         run.app_draws();
 
         assert_eq!(
@@ -213,7 +201,6 @@ mod tests {
     #[test]
     fn a_device_app_that_never_draws_gives_the_slot_up_at_60_seconds() {
         let mut run = Run::new();
-        run.at(0, ConfirmEvent::PortBound);
 
         assert_eq!(run.timer(60), Verdict::GiveUp(RollbackReason::NeverHealthy));
     }
@@ -226,14 +213,6 @@ mod tests {
             version,
             drawn,
         }
-    }
-
-    #[test]
-    fn a_port_bound_before_the_start_counts() {
-        let mut run = Run::with(true, None);
-        run.app_draws();
-
-        assert_eq!(run.timer(32), Verdict::Confirm);
     }
 
     #[test]
@@ -292,17 +271,11 @@ mod tests {
 
         assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(
-            rule.on(
-                ConfirmEvent::App(TrialEvent::Timer),
-                t0 + Duration::from_secs(29)
-            ),
+            rule.on(TrialEvent::Timer, t0 + Duration::from_secs(29)),
             Verdict::WaitUntil(t0 + Duration::from_secs(30))
         );
         assert_eq!(
-            rule.on(
-                ConfirmEvent::App(TrialEvent::Timer),
-                t0 + Duration::from_secs(30)
-            ),
+            rule.on(TrialEvent::Timer, t0 + Duration::from_secs(30)),
             Verdict::Confirm
         );
     }
@@ -320,10 +293,7 @@ mod tests {
 
         let ended = events.try_recv().unwrap();
         assert_eq!(
-            rule.on(
-                ConfirmEvent::App(TrialEvent::Link(ended)),
-                t0 + Duration::from_secs(2)
-            ),
+            rule.on(TrialEvent::Link(ended), t0 + Duration::from_secs(2)),
             Verdict::GiveUp(RollbackReason::Crashed)
         );
     }

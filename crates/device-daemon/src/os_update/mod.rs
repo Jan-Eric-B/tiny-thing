@@ -40,27 +40,29 @@
 //!    zero tail, then `steps::switch`, then reboot.
 //! 3. At every start, before anything else touches the OS update:
 //!    `AppHealth::follow`, then any restart of the Device app, then read the
-//!    history and the boot environment, `after_boot`, apply its change, and
-//!    only then act on its `Boot`: `RebootPending` reboots, `Trial` starts
+//!    history and the boot environment, `after_boot` (reading the booted
+//!    Slot back before it puts a trial back that a reset boot environment
+//!    lost), apply its change, and only then act on its `Boot`:
+//!    `RebootPending` reboots, `Trial` starts
 //!    `ConfirmRule::start(now, port_bound, current)` (`current` only if no
 //!    restart was asked for), `Kept` and `Unknown` touch nothing more.
 //! 4. The Confirm rule's verdict: `steps::confirm`, or `steps::give_up`
 //!    then reboot.
 //! 5. Run every `BootEnv` call, `Change::apply` and the read-back off the
 //!    Device daemon's thread (`spawn_blocking`).
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start (after_boot, Confirm, give-up) is wired in P4b"
-    )
-)]
+//!
+//! The status's `os` (the version os-release states, and the package
+//! `tt_os_<booted>` names) is published together with the `os_update` the
+//! start decided, never before it: a Tray app sends nothing while `os` is
+//! unknown, and would take an Idle shown with it for a Device with no update
+//! under way.
 
 mod after_boot;
 mod boot_env;
 mod boot_vars;
 mod confirm;
 mod history;
+mod os_release;
 mod rebooter;
 pub(crate) mod receive;
 mod runner;
@@ -76,4 +78,4 @@ pub use rebooter::{NoRebooter, Rebooter, SystemdRebooter};
 pub use slots::{MountedRoot, SlotDevices, SlotPart};
 pub use updates::{OsUpdateConfig, OsUpdates};
 
-pub(crate) use runner::Runner;
+pub(crate) use runner::{Runner, Start};

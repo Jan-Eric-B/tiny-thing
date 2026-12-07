@@ -8,12 +8,19 @@
 //!   switched to and rebooted into; damaged or abandoned on the way.
 //! - `refusals`: heads refused at the Begin.
 //! - `busy`: App and OS updates refusing each other.
+//! - `confirm`: the Slot rebooted into on trial, Confirmed or given up, and
+//!   one that never runs the Device daemon.
+//! - `start`: what every start makes of the boot: a reset boot environment,
+//!   a Flash, a reboot still pending, a Begin while the start runs, and the
+//!   status it publishes.
 
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
 
 mod busy;
+mod confirm;
 mod refusals;
+mod start;
 mod writing;
 
 use os_package::OsPackage;
@@ -192,4 +199,64 @@ async fn wait_until(done: impl Fn() -> bool) {
             .await
             .unwrap();
     }
+}
+
+impl ChannelClient {
+    /// Fails if a status answers a Begin (counts more than `before`) within
+    /// a while of real time, the clock kept still.
+    async fn no_answer_for_a_while(&mut self, before: u32) {
+        let pause = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(300)));
+        tokio::pin!(pause);
+        loop {
+            tokio::select! {
+                _ = &mut pause => return,
+                // Cancel-safe.
+                message = self.reader.recv() => {
+                    if let Some(DeviceUpdateMessage::Status(status)) = message.unwrap() {
+                        assert_eq!(status.begins, before, "a Begin answered: {status:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Moves a still clock on one second at a time.
+async fn seconds_pass(seconds: u64) {
+    for _ in 0..seconds {
+        test_support::advance_and_settle(Duration::from_secs(1)).await;
+    }
+}
+
+/// Sends a good package of [`NEW_OS`] from the Slot that booted into the
+/// other one, and waits until the Device daemon has switched and asked for
+/// its reboot: the package, its identity and the Slot written. The Slot
+/// states [`NEW_OS`] in its os-release once it boots.
+async fn update(daemon: &AppUpdateDaemon) -> (OsPackage, PackageIdentity, Slot) {
+    let package = daemon.os_package(NEW_OS, &boot_image(), &root_image());
+    let os = os_identity(&package);
+    let target = match daemon.boot().booted() {
+        Slot::A => Slot::B,
+        Slot::B => Slot::A,
+    };
+    let reboots = daemon.rebooter().reboots();
+    let mut client = ChannelClient::connect(daemon.tray_address()).await;
+    client.send_os(&package).await;
+    client.status_where(installed).await;
+    wait_until(|| daemon.rebooter().reboots() == reboots + 1).await;
+    daemon.boot().set_os_version(target, &NEW_OS.to_string());
+    (package, os, target)
+}
+
+/// A status Tray app connecting now gets.
+async fn status_now(address: SocketAddr) -> UpdateStatus {
+    ChannelClient::connect(address).await.status().await
+}
+
+fn on_trial(status: &UpdateStatus) -> bool {
+    matches!(status.os_update, OsUpdateState::Trial { .. })
+}
+
+fn confirmed(status: &UpdateStatus) -> bool {
+    matches!(status.os_update, OsUpdateState::Confirmed { .. })
 }

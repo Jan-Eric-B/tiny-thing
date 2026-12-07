@@ -6,10 +6,10 @@ use super::*;
 use protocol::{AppUpdateState, RefusedReason};
 use test_support::{BUILTIN_APP, StandIn, keep_clock_still};
 
-const NEW_APP: &[u8] = b"the new Device app, version 0.3.0";
-const NEW_APP_VERSION: SoftwareVersion = SoftwareVersion::new(0, 3, 0);
+pub(super) const NEW_APP: &[u8] = b"the new Device app, version 0.3.0";
+pub(super) const NEW_APP_VERSION: SoftwareVersion = SoftwareVersion::new(0, 3, 0);
 
-async fn send_app(client: &mut ChannelClient, package: &app_package::Package) {
+pub(super) async fn send_app(client: &mut ChannelClient, package: &app_package::Package) {
     client
         .send(UpdatePart::BeginApp(
             PackageHead::new(package.signed_manifest().to_bytes()).unwrap(),
@@ -91,7 +91,7 @@ async fn an_os_update_during_an_app_trial_is_refused_as_busy_and_nothing_is_writ
     assert_eq!(daemon.rebooter().reboots(), 0);
 }
 
-fn identity_of_app(package: &app_package::Package) -> PackageIdentity {
+pub(super) fn identity_of_app(package: &app_package::Package) -> PackageIdentity {
     PackageIdentity {
         version: package.manifest().version,
         sha256: package.manifest().payload_sha256,

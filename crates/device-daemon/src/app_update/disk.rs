@@ -13,6 +13,7 @@ use super::state::{self, UpdateState};
 use super::{MAX_INTERRUPTIONS, Staged, identity_of, remove_staged};
 use crate::DEVICE_DAEMON_VERSION;
 use device_crash::CrashDir;
+use protocol::local::LOCAL_PROTOCOL_VERSION;
 use protocol::{PackageIdentity, RollbackReason};
 use std::io;
 
@@ -51,9 +52,11 @@ pub(crate) struct Opened {
 }
 
 /// Gets the folder ready at start, up to the links: empties the staging
-/// folder, hashes the built-in copy, and counts an interruption of a trial
+/// folder, hashes the built-in copy, counts an interruption of a trial
 /// under way (rolling it back at the third, or when its program is gone),
-/// saved before this returns. Changes nothing when it fails.
+/// and drops the installed Device apps when `current` names one made for
+/// another local protocol ([`for_this_daemon`]), saved before this returns.
+/// Changes nothing when it fails.
 pub(crate) fn prepare(dir: &AppDir, crashes: Option<&CrashDir>) -> Result<Prepared, PrepareError> {
     dir.prepare().map_err(PrepareError::Unusable)?;
     let state = match dir.load_state().map_err(PrepareError::NotRead)? {
@@ -64,6 +67,7 @@ pub(crate) fn prepare(dir: &AppDir, crashes: Option<&CrashDir>) -> Result<Prepar
             state_from_links(dir)
         }
     };
+    let state = for_this_daemon(dir, state);
     if let Err(error) = dir.save_state(&state) {
         // The links still follow it; the next start counts once more.
         tracing::error!(%error, "cannot save the App update state; going on without");
@@ -101,6 +105,30 @@ pub(crate) fn open(dir: &AppDir, crashes: Option<&CrashDir>) -> io::Result<Opene
         PrepareError::Unusable(error) | PrepareError::NotRead(error) => error,
     })?;
     follow(dir, &prepared)
+}
+
+/// `state`, or [`UpdateState::dropped`] when the Device app `current` names
+/// was made for another local protocol than this Device daemon speaks: an
+/// OS update brought a Device daemon of a newer one, and the old Device app
+/// would fail on its messages. The built-in copy, built into the same
+/// TinyThing OS, runs instead, and the Tray app sends its Device app again
+/// (its LocalProtocol refusal is retried once the OS changed). A manifest
+/// that cannot be read keeps the Device app.
+fn for_this_daemon(dir: &AppDir, state: UpdateState) -> UpdateState {
+    let Some(current) = state.current else {
+        return state;
+    };
+    match dir.manifest(&AppDir::name_of(current.app.sha256)) {
+        Ok(manifest) if manifest.local_protocol != LOCAL_PROTOCOL_VERSION => {
+            tracing::warn!(version = %current.app.version, local_protocol = %manifest.local_protocol, "the Device app installed speaks another local protocol; the built-in copy runs instead");
+            state.dropped()
+        }
+        Ok(_) => state,
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the manifest of the Device app installed; keeping it");
+            state
+        }
+    }
 }
 
 /// The state after the Device daemon stopped with `state` saved: a trial
@@ -547,6 +575,52 @@ mod tests {
         commit(&faulty, &rolled_back).unwrap();
 
         assert_eq!(faulty.steps(), Some(4));
+        assert_eq!(program_of(&dir), OLD);
+    }
+
+    /// The Device app installed in `dir` from `program` states `local`.
+    fn made_for(dir: &AppDir, program: &[u8], local: protocol::local::LocalProtocolVersion) {
+        let mut manifest = package(program).manifest().clone();
+        manifest.local_protocol = local;
+        let path = dir
+            .root()
+            .join("versions")
+            .join(AppDir::name_of(manifest.payload_sha256))
+            .join("manifest");
+        std::fs::write(path, postcard::to_stdvec(&manifest).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_device_app_for_another_local_protocol_is_dropped_for_the_built_in_copy() {
+        let (_folder, dir, kept) = with_old_kept("disk-local-protocol");
+        switched(install(&dir, &kept, &staged(&dir, NEW)));
+        let other = protocol::local::LocalProtocolVersion(LOCAL_PROTOCOL_VERSION.0 + 1);
+        made_for(&dir, NEW, other);
+
+        let opened = open(&dir, None).unwrap();
+
+        assert_eq!(opened.state.current, None);
+        assert_eq!(opened.state.previous, None);
+        assert_eq!(opened.state.outcome, protocol::AppUpdateState::Idle);
+        assert!(opened.state.failed.is_empty());
+        assert!(opened.restart);
+        assert_eq!(program_of(&dir), b"the built-in Device app");
+        assert_sound(&dir, &opened);
+        // Kept so from then on.
+        let again = open(&dir, None).unwrap();
+        assert_eq!(again.state, opened.state);
+        assert!(!again.restart);
+    }
+
+    #[test]
+    fn a_device_app_for_this_local_protocol_is_kept() {
+        let (_folder, dir, kept) = with_old_kept("disk-same-protocol");
+        made_for(&dir, OLD, LOCAL_PROTOCOL_VERSION);
+
+        let opened = open(&dir, None).unwrap();
+
+        assert_eq!(opened.state, kept);
+        assert!(!opened.restart);
         assert_eq!(program_of(&dir), OLD);
     }
 

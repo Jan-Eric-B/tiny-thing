@@ -56,6 +56,7 @@ impl OsParts {
             history_folder: self.history_folder.clone(),
             trusted_keys: TrustedKeys::from_keys([key.verifying_key()]),
             rebooter: self.rebooter.clone(),
+            os_release: self.boot.os_release_path(),
         }
     }
 }

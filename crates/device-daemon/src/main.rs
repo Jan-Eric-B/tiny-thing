@@ -138,6 +138,7 @@ impl Args {
             history_folder,
             trusted_keys: self.trusted_keys(),
             rebooter,
+            os_release: PathBuf::from("/etc/os-release"),
         })
     }
 

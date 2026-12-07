@@ -92,7 +92,8 @@ impl AppUpdateConfig {
 /// How far App updates are. The runner publishes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
-    /// Getting the folder ready at start: a Begin is refused as busy.
+    /// Getting the folder ready at start: a Begin waits for it (and one
+    /// checked meanwhile all the same is refused as busy).
     Opening,
     /// The folder cannot be used: every App update is refused as
     /// unsupported, as without App updates.
@@ -125,6 +126,10 @@ pub(crate) struct Gate {
     pub(crate) phase: Phase,
     /// The hashes of the Device apps that failed their trial.
     pub(crate) failed: Vec<Sha256Hash>,
+    /// Getting ready at start had the Device app started again (a trial
+    /// resumed, `current` changed, a rollback's restart was due): set the
+    /// moment the restart went through, before the phase leaves Opening.
+    pub(crate) restarted_at_start: bool,
 }
 
 /// App updates of one Device daemon ([module docs](self)); cheap to clone.
@@ -185,6 +190,7 @@ impl AppUpdates {
                 gate: watch::Sender::new(Gate {
                     phase: Phase::Opening,
                     failed: Vec::new(),
+                    restarted_at_start: false,
                 }),
                 generation: AtomicU64::new(0),
                 staged,
@@ -214,6 +220,7 @@ impl AppUpdates {
                 gate: watch::Sender::new(Gate {
                     phase: Phase::Unavailable,
                     failed: Vec::new(),
+                    restarted_at_start: false,
                 }),
                 generation: AtomicU64::new(0),
                 staged,
@@ -228,6 +235,18 @@ impl AppUpdates {
         let mut gate = self.inner.gate.subscribe();
         // The sender lives as long as `self`.
         let _ = gate.wait_for(|gate| gate.phase != Phase::Opening).await;
+    }
+
+    /// Waits until getting ready at start has had the Device app started
+    /// again (`true`, the moment the restart went through), or is done
+    /// without (`false`): a link open before the restart belongs to the
+    /// Device app it stopped, which an OS update's Confirm must not count.
+    pub(crate) async fn restarted_at_start(&self) -> bool {
+        let mut gate = self.inner.gate.subscribe();
+        // The sender lives as long as `self`.
+        gate.wait_for(|gate| gate.restarted_at_start || gate.phase != Phase::Opening)
+            .await
+            .is_ok_and(|gate| gate.restarted_at_start)
     }
 
     fn set_status(&self, change: impl FnOnce(&mut UpdateStatus)) {

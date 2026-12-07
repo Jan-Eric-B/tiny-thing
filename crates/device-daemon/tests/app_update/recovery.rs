@@ -206,7 +206,9 @@ pub(super) async fn run_daemon(
 
 /// Getting App updates ready may take long (a slow app partition, a stuck
 /// `systemctl`): the Tray app is served meanwhile (ADR-0004), and a Begin
-/// is refused as busy.
+/// waits for the start and is answered after it, not refused as busy (a Tray
+/// app takes Busy for an answer and does not send again on that
+/// connection).
 #[tokio::test(start_paused = true)]
 async fn the_tray_app_is_served_while_app_updates_get_ready() {
     let _still = keep_clock_still();
@@ -249,18 +251,20 @@ async fn the_tray_app_is_served_while_app_updates_get_ready() {
         &key,
     );
     client.send(begin(&other)).await;
-    assert_eq!(
-        client.status_where(refused).await.app_update,
-        AppUpdateState::Refused {
-            reason: RefusedReason::Busy,
-            app: Some(identity(&other)),
-        }
-    );
+    client.no_answer_for_a_while(status.begins).await;
 
     drop(held);
     updates.opened().await;
-    let status = client.status_where(trial_started).await;
-    assert_eq!(status.installed_app, Some(identity(&package)));
+    // Checked against the trial the start resumed: refused, the refusal
+    // hidden behind the trial (ADR-0009).
+    let answer = client.answer(status.begins).await;
+    assert_eq!(
+        answer.app_update,
+        AppUpdateState::Trial {
+            app: identity(&package)
+        }
+    );
+    assert!(trial_started(&answer));
     assert_eq!(supervisor.restarts.load(Ordering::SeqCst), 2);
 }
 
