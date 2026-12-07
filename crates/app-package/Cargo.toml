@@ -9,8 +9,7 @@ publish.workspace = true
 
 [dependencies]
 clap.workspace = true
-ed25519-dalek.workspace = true
-getrandom.workspace = true
+package-signing.workspace = true
 postcard.workspace = true
 protocol.workspace = true
 serde.workspace = true

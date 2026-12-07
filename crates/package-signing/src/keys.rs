@@ -1,4 +1,4 @@
-//! App update keys as files.
+//! Update keys as files.
 //!
 //! Both halves of a key pair are text files holding one line: the key's 32
 //! bytes as 64 lowercase hex digits. The secret half is `<name>.key` (the
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
-/// The public keys a Device accepts App update packages from.
+/// The public keys a Device accepts update packages (App and OS) from.
 #[derive(Debug, Clone, Default)]
 pub struct TrustedKeys {
     pub(crate) keys: Vec<VerifyingKey>,
@@ -75,7 +75,7 @@ impl TrustedKeys {
 pub enum KeyError {
     #[error("{}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
-    #[error("{}: not an App update key (expected 64 hex digits)", path.display())]
+    #[error("{}: not an update key (expected 64 hex digits)", path.display())]
     Invalid { path: PathBuf },
 }
 

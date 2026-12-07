@@ -1,0 +1,18 @@
+[package]
+name = "package-signing"
+description = "What the signed Device update packages (App and OS) have in common: update keys as files, the signed head, and the check of a streamed payload."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+protocol.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

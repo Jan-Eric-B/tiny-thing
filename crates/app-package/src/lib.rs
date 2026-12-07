@@ -26,17 +26,18 @@
 
 use std::io::{self, Read, Write};
 
-use ed25519_dalek::{Signature, Signer};
+use package_signing::{HeadFormat, SignatureError, SignedHead, StreamCheck, StreamError};
 use protocol::Sha256Hash;
 use protocol::SoftwareVersion;
 use protocol::local::LocalProtocolVersion;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use ed25519_dalek::{SigningKey, VerifyingKey};
-pub use keys::{KeyError, TrustedKeys, read_signing_key, read_verifying_key, write_key_pair};
-
-mod keys;
+// The key files and the trusted keys are shared with the OS package.
+pub use package_signing::{
+    DEV_PUBLIC_KEY, FormatError, KeyError, ReadError as PackageError, SigningKey, TrustedKeys,
+    VerifyingKey, read_signing_key, read_verifying_key, write_key_pair,
+};
 
 /// The version of the package layout, the last byte of [`MAGIC`].
 pub const LAYOUT_VERSION: u8 = 1;
@@ -46,9 +47,6 @@ pub const MAGIC: [u8; 8] = *b"TTAPP\0\0\x01";
 
 const _: () = assert!(MAGIC[7] == LAYOUT_VERSION);
 
-/// The part of [`MAGIC`] that names the file, before the layout version.
-const MAGIC_NAME: &[u8] = b"TTAPP\0\0";
-
 /// The largest manifest a head may announce; a real one is under 100 bytes.
 pub const MAX_MANIFEST_LEN: u32 = 4 * 1024;
 
@@ -57,12 +55,12 @@ pub const MAX_MANIFEST_LEN: u32 = 4 * 1024;
 /// (192 MB), which holds the current, the previous and the staged Device app.
 pub const MAX_PAYLOAD_LEN: u64 = 64 * 1024 * 1024;
 
-/// The public half of the dev App update key, `keys/dev/app-update.pub`.
-/// Only dev images trust it; a release image must not (ticket 15).
-pub const DEV_PUBLIC_KEY: [u8; 32] = [
-    0xb7, 0xd1, 0x7e, 0x81, 0x84, 0xe9, 0x33, 0xf4, 0xe2, 0x07, 0xbb, 0x5d, 0x38, 0xb5, 0x63, 0x0b,
-    0xc1, 0x1e, 0x2f, 0x63, 0x72, 0xdb, 0x42, 0xb9, 0xaa, 0x8b, 0x60, 0xae, 0xe1, 0x0c, 0xd2, 0x72,
-];
+/// How the head starts: the shared layout (`package-signing`) with this
+/// kind's magic and manifest cap.
+static HEAD_FORMAT: HeadFormat = HeadFormat {
+    magic: &MAGIC,
+    max_manifest_len: MAX_MANIFEST_LEN,
+};
 
 /// What a package says about the Device app it carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,12 +89,10 @@ pub struct AppInfo {
 /// travels as [`SignedManifest::to_bytes`], opaque to the update protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedManifest {
-    /// The manifest bytes exactly as signed.
-    manifest_bytes: Vec<u8>,
-    /// The same, decoded.
+    /// The manifest bytes as signed, and the signature.
+    head: SignedHead,
+    /// The same manifest, decoded.
     manifest: Manifest,
-    signer: [u8; 32],
-    signature: [u8; 64],
 }
 
 impl SignedManifest {
@@ -104,67 +100,34 @@ impl SignedManifest {
     #[must_use]
     pub fn sign(manifest: Manifest, key: &SigningKey) -> Self {
         let manifest_bytes = postcard::to_stdvec(&manifest).expect("a manifest always encodes");
-        let signature = key.sign(&signed_bytes(&manifest_bytes));
         Self {
-            manifest_bytes,
+            head: SignedHead::sign(&HEAD_FORMAT, manifest_bytes, key),
             manifest,
-            signer: key.verifying_key().to_bytes(),
-            signature: signature.to_bytes(),
         }
     }
 
     /// The head as it starts the package file.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(MAGIC.len() + 4 + self.manifest_bytes.len() + 32 + 64);
-        bytes.extend_from_slice(&MAGIC);
-        bytes.extend_from_slice(&(self.manifest_bytes.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&self.manifest_bytes);
-        bytes.extend_from_slice(&self.signer);
-        bytes.extend_from_slice(&self.signature);
-        bytes
+        self.head.to_bytes()
     }
 
     /// Reads a head written by [`SignedManifest::to_bytes`], and nothing
     /// after it. Checks the layout only; the signature is the
     /// [`Verifier`]'s.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
-        let mut rest = bytes;
-        let head = match Self::read_from(&mut rest) {
-            Ok(head) => head,
-            Err(PackageError::Format(error)) => return Err(error),
-            // Reading a slice fails only at its end.
-            Err(PackageError::Io(_)) => return Err(FormatError::Truncated),
-        };
-        if !rest.is_empty() {
-            return Err(FormatError::Malformed);
-        }
-        Ok(head)
+        Self::decode(SignedHead::from_bytes(&HEAD_FORMAT, bytes)?)
     }
 
     /// Reads the head off the front of `reader`, leaving the payload.
     fn read_from(reader: &mut impl Read) -> Result<Self, PackageError> {
-        let magic: [u8; 8] = read_array(reader)?;
-        if &magic[..MAGIC_NAME.len()] != MAGIC_NAME {
-            return Err(FormatError::NotAPackage.into());
-        }
-        let layout = magic[MAGIC_NAME.len()];
-        if layout != LAYOUT_VERSION {
-            return Err(FormatError::UnsupportedLayout { layout }.into());
-        }
-        let manifest_len = u32::from_le_bytes(read_array(reader)?);
-        if manifest_len > MAX_MANIFEST_LEN {
-            return Err(FormatError::Malformed.into());
-        }
-        let mut manifest_bytes = vec![0; manifest_len as usize];
-        read_exact(reader, &mut manifest_bytes)?;
-        let manifest = postcard::from_bytes(&manifest_bytes).map_err(|_| FormatError::Malformed)?;
-        Ok(Self {
-            manifest_bytes,
-            manifest,
-            signer: read_array(reader)?,
-            signature: read_array(reader)?,
-        })
+        Ok(Self::decode(SignedHead::read_from(&HEAD_FORMAT, reader)?)?)
+    }
+
+    fn decode(head: SignedHead) -> Result<Self, FormatError> {
+        let manifest =
+            postcard::from_bytes(head.manifest_bytes()).map_err(|_| FormatError::Malformed)?;
+        Ok(Self { head, manifest })
     }
 
     /// The manifest as the head states it; trust it only after
@@ -177,7 +140,7 @@ impl SignedManifest {
     /// The public key the head says signed it.
     #[must_use]
     pub fn signer(&self) -> &[u8; 32] {
-        &self.signer
+        self.head.signer()
     }
 }
 
@@ -252,52 +215,6 @@ impl Package {
     }
 }
 
-/// A package file, or a head, that is not laid out as one.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum FormatError {
-    #[error("not a Device app package (wrong magic bytes)")]
-    NotAPackage,
-    /// A package layout this program does not read (a newer one, say).
-    #[error("package layout {layout}, this program reads layout 1")]
-    UnsupportedLayout { layout: u8 },
-    #[error("the package ends inside its head")]
-    Truncated,
-    /// The manifest cannot be decoded or is too long, or a head has bytes
-    /// after it.
-    #[error("the package manifest cannot be read")]
-    Malformed,
-}
-
-/// A package file that cannot be read.
-#[derive(Debug, thiserror::Error)]
-pub enum PackageError {
-    #[error(transparent)]
-    Format(#[from] FormatError),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-}
-
-fn read_exact(reader: &mut impl Read, buffer: &mut [u8]) -> Result<(), PackageError> {
-    reader.read_exact(buffer).map_err(|error| {
-        if error.kind() == io::ErrorKind::UnexpectedEof {
-            FormatError::Truncated.into()
-        } else {
-            error.into()
-        }
-    })
-}
-
-fn read_array<const N: usize>(reader: &mut impl Read) -> Result<[u8; N], PackageError> {
-    let mut array = [0; N];
-    read_exact(reader, &mut array)?;
-    Ok(array)
-}
-
-/// What the signature covers: the magic bytes, then the manifest.
-fn signed_bytes(manifest: &[u8]) -> Vec<u8> {
-    [&MAGIC[..], manifest].concat()
-}
-
 /// Checks one incoming package: the signature at Begin, the payload as it
 /// arrives, its length and hash at End. Once it returns an error the package
 /// is refused; there is no recovering a Verifier.
@@ -310,20 +227,7 @@ impl Verifier {
     /// Checks the signed head of a package. Nothing of the payload is needed
     /// yet, so a foreign package is refused before its first payload byte.
     pub fn begin(signed: &SignedManifest, trusted: &TrustedKeys) -> Result<Self, VerifyError> {
-        if trusted.keys.is_empty() {
-            return Err(VerifyError::NoTrustedKeys);
-        }
-        let signer = trusted
-            .keys
-            .iter()
-            .find(|key| key.as_bytes() == &signed.signer)
-            .ok_or(VerifyError::UntrustedKey)?;
-        signer
-            .verify_strict(
-                &signed_bytes(&signed.manifest_bytes),
-                &Signature::from_bytes(&signed.signature),
-            )
-            .map_err(|_| VerifyError::BadSignature)?;
+        signed.head.verify(trusted)?;
         Ok(Self {
             payload: PayloadCheck::new(signed.manifest.clone())?,
         })
@@ -357,8 +261,7 @@ impl Verifier {
 #[derive(Debug)]
 struct PayloadCheck {
     manifest: Manifest,
-    received: u64,
-    hasher: Sha256,
+    stream: StreamCheck,
 }
 
 impl PayloadCheck {
@@ -369,35 +272,17 @@ impl PayloadCheck {
             });
         }
         Ok(Self {
+            stream: StreamCheck::new(manifest.payload_len, manifest.payload_sha256),
             manifest,
-            received: 0,
-            hasher: Sha256::new(),
         })
     }
 
     fn update(&mut self, chunk: &[u8]) -> Result<(), VerifyError> {
-        let received = self.received + chunk.len() as u64;
-        if received > self.manifest.payload_len {
-            return Err(VerifyError::Length {
-                expected: self.manifest.payload_len,
-                received,
-            });
-        }
-        self.received = received;
-        self.hasher.update(chunk);
-        Ok(())
+        Ok(self.stream.update(chunk)?)
     }
 
     fn finish(self) -> Result<Manifest, VerifyError> {
-        if self.received != self.manifest.payload_len {
-            return Err(VerifyError::Length {
-                expected: self.manifest.payload_len,
-                received: self.received,
-            });
-        }
-        if Sha256Hash(self.hasher.finalize().into()) != self.manifest.payload_sha256 {
-            return Err(VerifyError::HashMismatch);
-        }
+        self.stream.finish()?;
         Ok(self.manifest)
     }
 }
@@ -423,4 +308,23 @@ pub enum VerifyError {
     Length { expected: u64, received: u64 },
     #[error("the payload does not match the hash in the manifest")]
     HashMismatch,
+}
+
+impl From<SignatureError> for VerifyError {
+    fn from(error: SignatureError) -> Self {
+        match error {
+            SignatureError::NoTrustedKeys => Self::NoTrustedKeys,
+            SignatureError::UntrustedKey => Self::UntrustedKey,
+            SignatureError::BadSignature => Self::BadSignature,
+        }
+    }
+}
+
+impl From<StreamError> for VerifyError {
+    fn from(error: StreamError) -> Self {
+        match error {
+            StreamError::Length { expected, received } => Self::Length { expected, received },
+            StreamError::HashMismatch => Self::HashMismatch,
+        }
+    }
 }

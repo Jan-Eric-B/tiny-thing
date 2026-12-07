@@ -281,8 +281,7 @@ name = "app-package"
 version = "0.1.0"
 dependencies = [
  "clap",
- "ed25519-dalek",
- "getrandom 0.4.3",
+ "package-signing",
  "postcard",
  "protocol",
  "serde",
@@ -4741,6 +4740,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-package"
+version = "0.1.0"
+dependencies = [
+ "app-package",
+ "clap",
+ "package-signing",
+ "postcard",
+ "protocol",
+ "serde",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "os_info"
 version = "3.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4762,6 +4776,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
 dependencies = [
  "ttf-parser",
+]
+
+[[package]]
+name = "package-signing"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "protocol",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

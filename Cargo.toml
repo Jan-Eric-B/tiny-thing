@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/device-crash", "crates/tray-core", "crates/tray-app", "crates/device-daemon", "crates/device-watchdog", "crates/device-app", "crates/test-support", "crates/app-package"]
+members = ["crates/protocol", "crates/device-crash", "crates/tray-core", "crates/tray-app", "crates/device-daemon", "crates/device-watchdog", "crates/device-app", "crates/test-support", "crates/app-package", "crates/package-signing", "crates/os-package"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,16 +17,18 @@ device-watchdog = { path = "crates/device-watchdog" }
 tray-core = { path = "crates/tray-core" }
 test-support = { path = "crates/test-support" }
 app-package = { path = "crates/app-package" }
+package-signing = { path = "crates/package-signing" }
+os-package = { path = "crates/os-package" }
 
 clap = { version = "4.6.9", features = ["derive"] }
-# Signs and checks App update packages (pure Rust). Its curve25519-dalek is
+# Signs and checks update packages (pure Rust). Its curve25519-dalek is
 # held at 5.0.0 in Cargo.lock: 5.1.0 is newer than two weeks.
 ed25519-dalek = "3.0.0"
 fast_image_resize = "6.2.0"
 # Slint's font library, only to choose how it reaches fontconfig (device-app).
 fontique = { version = "0.12.0", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
-# Random seed of a new App update key (app-package keygen).
+# Random seed of a new update key (app-package keygen, via package-signing).
 getrandom = "0.4.3"
 i-slint-backend-testing = "1.19.0"
 # Decodes the Artwork a Media session supplies; the formats Windows players

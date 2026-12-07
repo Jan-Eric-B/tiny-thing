@@ -61,6 +61,16 @@ app-package version=workspace_version elf=("../target/" + device_target + "/rele
   ls -l "{{out}}"
   sha256sum "{{out}}"
 
+# Sign the boot and root images of a built TinyThing OS into an OS update package (ticket 14): the dev key by default, which only dev images trust. Pass the boot partition's FAT image and the squashfs from the deploy folder. Runs the packer from crates/os-package on this machine, no cross-compiling.
+os-package boot root version=workspace_version out=("../target/os-update/tinything-os-" + workspace_version + ".ttos") key="../keys/dev/app-update.key":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  mkdir -p "$(dirname "{{out}}")"
+  cargo run --release --locked --quiet --manifest-path ../Cargo.toml -p os-package -- \
+    pack --key "{{key}}" --version "{{version}}" --boot "{{boot}}" --root "{{root}}" -o "{{out}}"
+  ls -l "{{out}}"
+  sha256sum "{{out}}"
+
 # Build the dev image. Records disk use before and after in build-disk-use.txt.
 build:
   #!/usr/bin/env bash
