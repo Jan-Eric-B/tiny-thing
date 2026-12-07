@@ -13,7 +13,8 @@
 //! ([`keep_clock_still`](crate::keep_clock_still)): the stand-ins wait for
 //! the Device daemon in real time, so they never move it.
 
-use crate::{PATIENCE, RunningDaemon, TempFolder};
+use crate::os_updates::{FakeRebooter, OsParts};
+use crate::{FakeBoot, PATIENCE, RunningDaemon, TempFolder};
 use app_package::{AppInfo, Package, SigningKey, TrustedKeys};
 use device_daemon::app_update::DEVICE_TARGET;
 use device_daemon::{
@@ -258,6 +259,8 @@ pub struct AppUpdateDaemon {
     supervisor: Arc<FakeSupervisor>,
     app_dir: AppDir,
     key: SigningKey,
+    /// With OS updates ([`start_device_daemon_with_os_updates`]).
+    pub(crate) os: Option<OsParts>,
     // Last: removed after everything that uses it has stopped.
     _folder: TempFolder,
 }
@@ -267,6 +270,17 @@ pub struct AppUpdateDaemon {
 /// trusted when signed by [`AppUpdateDaemon::signing_key`], the Device app
 /// run by a [`FakeSupervisor`], which starts it at once (boot).
 pub async fn start_device_daemon_with_app_updates() -> AppUpdateDaemon {
+    start(None).await
+}
+
+/// [`start_device_daemon_with_app_updates`], that also applies OS updates
+/// to `boot`: packages signed by the same key, the history in the temporary
+/// folder, the Device rebooted by a [`FakeRebooter`] (which only counts).
+pub async fn start_device_daemon_with_os_updates(boot: FakeBoot) -> AppUpdateDaemon {
+    start(Some(boot)).await
+}
+
+async fn start(boot: Option<FakeBoot>) -> AppUpdateDaemon {
     let folder = TempFolder::new("app-updates");
     let builtin = folder.path().join("builtin-device-app");
     std::fs::write(&builtin, BUILTIN_APP).unwrap();
@@ -279,6 +293,11 @@ pub async fn start_device_daemon_with_app_updates() -> AppUpdateDaemon {
         supervisor,
         app_dir,
         key,
+        os: boot.map(|boot| OsParts {
+            history_folder: folder.path().join("os"),
+            boot,
+            rebooter: Arc::new(FakeRebooter::default()),
+        }),
         _folder: folder,
     };
     daemon
@@ -366,7 +385,12 @@ impl AppUpdateDaemon {
         .await
         .unwrap()
         .with_app_updates(config);
+        let daemon = match &self.os {
+            Some(os) => daemon.with_os_updates(os.config(&self.key)),
+            None => daemon,
+        };
         let updates = daemon.app_updates().unwrap();
+        let os_updates = daemon.os_updates();
         let running = RunningDaemon::spawn(daemon);
         *self
             .supervisor
@@ -375,6 +399,9 @@ impl AppUpdateDaemon {
             .unwrap_or_else(PoisonError::into_inner) = Some(running.app_address);
         self.daemon = Some(running);
         updates.opened().await;
+        if let Some(os_updates) = os_updates {
+            os_updates.opened().await;
+        }
     }
 }
 

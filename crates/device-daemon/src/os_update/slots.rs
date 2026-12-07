@@ -134,6 +134,12 @@ impl SlotDevices {
         mounted.then_some(Booted(slot))
     }
 
+    /// How many bytes `slot`'s `part` holds: what an image written into it
+    /// may take at most.
+    pub(crate) fn capacity(&self, part: SlotPart, slot: Inactive) -> io::Result<u64> {
+        File::open(self.partition(part, slot.0))?.seek(SeekFrom::End(0))
+    }
+
     /// Writes `slot`'s `part` from its start, chunk by chunk.
     pub(crate) fn writer(&self, part: SlotPart, slot: Inactive) -> io::Result<PartitionWriter> {
         PartitionWriter::open(&self.partition(part, slot.0))

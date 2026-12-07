@@ -25,7 +25,7 @@
 mod disk;
 pub(crate) mod health;
 mod layout;
-mod receive;
+pub(crate) mod receive;
 mod runner;
 mod state;
 mod supervisor;
@@ -35,10 +35,10 @@ pub use layout::AppDir;
 pub use supervisor::{AppSupervisor, NoSupervisor, SystemdSupervisor};
 
 pub(crate) use health::{AppHealth, LinkEvent};
-pub(crate) use receive::UpdateReceiver;
-pub(crate) use runner::Runner;
+pub(crate) use runner::{Runner, until_done};
 pub(crate) use trial::{Decision, Trial, TrialEvent};
 
+use crate::update_kinds::{self, UnderWay, UpdateKind};
 use app_package::{Manifest, SignedManifest, TrustedKeys, Verifier, VerifyError};
 use device_crash::CrashDir;
 use protocol::local::LOCAL_PROTOCOL_VERSION;
@@ -112,6 +112,11 @@ impl Phase {
     fn under_way(self) -> bool {
         matches!(self, Self::Installing | Self::Trial)
     }
+
+    /// An OS update's Begin is refused as busy ([`UnderWay`]).
+    fn blocks_os(self) -> bool {
+        matches!(self, Self::Opening | Self::Installing | Self::Trial)
+    }
 }
 
 /// What a Begin is checked against, as the runner last published it.
@@ -142,6 +147,8 @@ struct Inner {
     generation: AtomicU64,
     /// Packages received whole, to the runner.
     staged: mpsc::UnboundedSender<Staged>,
+    /// Whether an App or an OS update is under way: each refuses the other.
+    under_way: UnderWay,
 }
 
 /// A package received whole and checked, waiting in the staging folder.
@@ -166,8 +173,10 @@ impl AppUpdates {
     pub(crate) fn new(
         config: AppUpdateConfig,
         status: watch::Sender<DeviceStatus>,
+        under_way: UnderWay,
     ) -> (Self, Runner) {
         let (staged, received) = mpsc::unbounded_channel();
+        under_way.set(UpdateKind::App, Phase::Opening.blocks_os());
         let updates = Self {
             inner: Arc::new(Inner {
                 trusted_keys: config.trusted_keys,
@@ -179,6 +188,7 @@ impl AppUpdates {
                 }),
                 generation: AtomicU64::new(0),
                 staged,
+                under_way,
             }),
         };
         let runner = Runner::new(
@@ -194,7 +204,7 @@ impl AppUpdates {
     /// No App updates (a Device daemon without an app folder): every one is
     /// refused as unsupported, as when the folder cannot be used. There is
     /// no runner, so the phase stays [`Phase::Unavailable`], and no folder.
-    pub(crate) fn unavailable(status: watch::Sender<DeviceStatus>) -> Self {
+    pub(crate) fn unavailable(status: watch::Sender<DeviceStatus>, under_way: UnderWay) -> Self {
         let (staged, _) = mpsc::unbounded_channel();
         Self {
             inner: Arc::new(Inner {
@@ -207,6 +217,7 @@ impl AppUpdates {
                 }),
                 generation: AtomicU64::new(0),
                 staged,
+                under_way,
             }),
         }
     }
@@ -220,15 +231,14 @@ impl AppUpdates {
     }
 
     fn set_status(&self, change: impl FnOnce(&mut UpdateStatus)) {
-        self.inner.status.send_if_modified(|status| {
-            let before = status.update.clone();
-            change(&mut status.update);
-            status.update != before
-        });
+        update_kinds::set_status(&self.inner.status, change);
     }
 
     fn publish(&self, change: impl FnOnce(&mut Gate)) {
         self.inner.gate.send_modify(change);
+        self.inner
+            .under_way
+            .set(UpdateKind::App, self.phase().blocks_os());
     }
 
     fn phase(&self) -> Phase {
@@ -248,10 +258,7 @@ impl AppUpdates {
     /// ([`UpdateStatus::begins`]), so the answer always goes out, also when
     /// it shows what the status showed before (ADR-0009).
     pub(crate) fn answer_begin(&self, change: impl FnOnce(&mut UpdateStatus)) {
-        self.inner.status.send_modify(|status| {
-            change(&mut status.update);
-            status.update.begins = status.update.begins.wrapping_add(1);
-        });
+        update_kinds::answer_begin(&self.inner.status, change);
     }
 
     /// Checks the head of a package at its Begin (everything that can be
@@ -290,7 +297,7 @@ impl AppUpdates {
         let app = Some(identity_of(manifest));
         {
             let gate = self.inner.gate.borrow();
-            if gate.phase != Phase::Idle {
+            if gate.phase != Phase::Idle || self.inner.under_way.is(UpdateKind::Os) {
                 return Err((RefusedReason::Busy, app));
             }
             if manifest.target != DEVICE_TARGET {
@@ -332,10 +339,18 @@ impl AppUpdates {
     /// installs it unless an update is under way by then. Refused as a
     /// storage failure when there is no runner (any more).
     pub(crate) fn received(&self, staged: Staged) -> Result<(), (Staged, RefusedReason)> {
+        // Under way from now on, before the runner gets round to it: an OS
+        // update's Begin in between would not see the install coming.
+        self.inner.under_way.set(UpdateKind::App, true);
         self.inner
             .staged
             .send(staged)
-            .map_err(|mpsc::error::SendError(staged)| (staged, RefusedReason::Storage))
+            .map_err(|mpsc::error::SendError(staged)| {
+                self.inner
+                    .under_way
+                    .set(UpdateKind::App, self.phase().blocks_os());
+                (staged, RefusedReason::Storage)
+            })
     }
 }
 
@@ -380,7 +395,9 @@ fn refused_for(error: &VerifyError) -> RefusedReason {
 }
 
 /// Runs `work` off the Device daemon's thread.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
     tokio::task::spawn_blocking(work)
         .await
         .map_err(io::Error::other)

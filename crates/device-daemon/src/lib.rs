@@ -35,6 +35,12 @@
 //! session. It installs a signed Device app package beside the current one,
 //! switches to it, has systemd start it (ADR-0010) and rolls it back when it
 //! fails its trial. Without them every App update is refused as unsupported.
+//!
+//! With [`OsUpdates`] it applies OS updates the same ways: it streams a signed
+//! OS package into the inactive Slot, reads it back, switches Slots in U-Boot's
+//! boot environment and reboots (ticket 14, ADR-0011). App and OS updates
+//! refuse each other as busy. Without them every OS update is refused as
+//! unsupported.
 
 mod app_link;
 pub mod app_update;
@@ -47,11 +53,16 @@ mod persisted;
 mod ram_log;
 mod subprocess;
 mod tray_link;
+mod update_kinds;
+mod update_receiver;
 
 pub use app_update::{
     AppDir, AppSupervisor, AppUpdateConfig, AppUpdates, NoSupervisor, SystemdSupervisor,
 };
 pub use backlight::{BacklightOutput, LoggingBacklight, SysfsBacklight};
+pub use os_update::{
+    NoRebooter, OsUpdateConfig, OsUpdates, Rebooter, SlotDevices, SystemdRebooter,
+};
 pub use ram_log::{Chunks, RamLog};
 
 use app_update::AppHealth;
@@ -170,6 +181,9 @@ pub struct DeviceDaemon {
     supervisor: Supervisor,
     status: watch::Sender<DeviceStatus>,
     app_updates: Option<(AppUpdates, app_update::Runner)>,
+    os_updates: Option<(OsUpdates, os_update::Runner)>,
+    /// Which kind of Device update is under way, shared by both kinds.
+    under_way: update_kinds::UnderWay,
 }
 
 impl fmt::Debug for DeviceDaemon {
@@ -202,6 +216,8 @@ impl DeviceDaemon {
             supervisor: Supervisor::none(),
             status: watch::Sender::new(DeviceStatus::default()),
             app_updates: None,
+            os_updates: None,
+            under_way: update_kinds::UnderWay::default(),
         })
     }
 
@@ -213,8 +229,33 @@ impl DeviceDaemon {
     /// App update as unsupported, as does a Device daemon without this.
     #[must_use]
     pub fn with_app_updates(mut self, config: AppUpdateConfig) -> Self {
-        self.app_updates = Some(AppUpdates::new(config, self.status.clone()));
+        self.app_updates = Some(AppUpdates::new(
+            config,
+            self.status.clone(),
+            self.under_way.clone(),
+        ));
         self
+    }
+
+    /// Applies OS updates as `config` says. They get ready once this runs,
+    /// off the Device daemon's thread (ADR-0004): until then a BeginOs, and
+    /// an App update's Begin, is refused as busy ([`OsUpdates::opened`]).
+    /// A Slot that cannot be told refuses every OS update as unsupported, as
+    /// does a Device daemon without this.
+    #[must_use]
+    pub fn with_os_updates(mut self, config: OsUpdateConfig) -> Self {
+        self.os_updates = Some(OsUpdates::new(
+            config,
+            self.status.clone(),
+            self.under_way.clone(),
+        ));
+        self
+    }
+
+    /// The OS updates this applies, if any.
+    #[must_use]
+    pub fn os_updates(&self) -> Option<OsUpdates> {
+        self.os_updates.as_ref().map(|(updates, _)| updates.clone())
     }
 
     /// The App updates this applies, if any.
@@ -293,9 +334,10 @@ impl DeviceDaemon {
             clock: watch::Sender::new(None),
             settings: watch::Sender::new(None),
             app_updates: self.app_updates.as_ref().map_or_else(
-                || AppUpdates::unavailable(self.status.clone()),
+                || AppUpdates::unavailable(self.status.clone(), self.under_way.clone()),
                 |(updates, _)| updates.clone(),
             ),
+            os_updates: self.os_updates.as_ref().map(|(updates, _)| updates.clone()),
             status: self.status,
             logs: self.logs,
             health: AppHealth::default(),
@@ -306,6 +348,14 @@ impl DeviceDaemon {
             async move {
                 if let Some(runner) = runner {
                     runner.run(events).await;
+                }
+            }
+        };
+        let os_updates = {
+            let runner = self.os_updates.map(|(_, runner)| runner);
+            async move {
+                if let Some(runner) = runner {
+                    runner.run().await;
                 }
             }
         };
@@ -320,6 +370,7 @@ impl DeviceDaemon {
             app_link::serve(self.app_listener, state, inputs, backlight),
             heartbeats(&self.supervisor),
             app_updates,
+            os_updates,
         );
     }
 }
@@ -375,6 +426,8 @@ struct State {
     /// App updates; every one is refused as unsupported when this Device
     /// daemon does not apply them.
     app_updates: AppUpdates,
+    /// OS updates; every one is refused as unsupported without them.
+    os_updates: Option<OsUpdates>,
 }
 
 /// A view of [`State`] that follows its changes.

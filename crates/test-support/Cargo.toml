@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 app-package.workspace = true
+os-package.workspace = true
 device-crash.workspace = true
 device-daemon.workspace = true
 protocol.workspace = true

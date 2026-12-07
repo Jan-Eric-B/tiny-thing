@@ -1,7 +1,15 @@
-//! OS updates on the Device daemon's side: the parts that decide (pure) and
-//! the adapters to the Device; the runner that drives them comes later
-//! (ticket 14).
+//! OS updates on the Device daemon's side: the parts that decide (pure), the
+//! adapters to the Device, and what drives them.
 //!
+//! - [`OsUpdates`] (`updates`): a cheap handle each Tray app connection uses
+//!   to check a BeginOs (signature, trusted key, hardware, the images fit the
+//!   partitions, busy, failed before) and to take each step; the runner
+//!   publishes how far OS updates are (`Phase`). App and OS updates refuse
+//!   each other's Begin as busy (`update_kinds`).
+//! - `receive`: one connection's transfer, streamed straight into the
+//!   inactive Slot's partitions.
+//! - `runner`: gets ready at start, then reads each package written whole
+//!   back, switches Slots and reboots ([`Rebooter`]).
 //! - [`BootEnv`] ([`FwEnv`] on the Device): U-Boot's boot environment, which
 //!   decides the Slot that boots; `boot_vars` reads it as U-Boot does and
 //!   makes the changes: switch to a new Slot, Confirm, give up, keep.
@@ -40,18 +48,32 @@
 //!    then reboot.
 //! 5. Run every `BootEnv` call, `Change::apply` and the read-back off the
 //!    Device daemon's thread (`spawn_blocking`).
-#![cfg_attr(not(test), expect(dead_code, reason = "wired by the OS update runner"))]
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the start (after_boot, Confirm, give-up) is wired in P4b"
+    )
+)]
 
 mod after_boot;
 mod boot_env;
 mod boot_vars;
 mod confirm;
 mod history;
+mod rebooter;
+pub(crate) mod receive;
+mod runner;
 #[cfg(test)]
 mod sequences;
 mod slots;
 mod steps;
+mod updates;
 
 pub use boot_env::{BootEnv, FW_TIMEOUT, FwEnv};
 pub use boot_vars::EnvWrites;
+pub use rebooter::{NoRebooter, Rebooter, SystemdRebooter};
 pub use slots::{MountedRoot, SlotDevices, SlotPart};
+pub use updates::{OsUpdateConfig, OsUpdates};
+
+pub(crate) use runner::Runner;

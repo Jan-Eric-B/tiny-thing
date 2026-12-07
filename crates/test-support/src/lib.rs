@@ -16,14 +16,16 @@
 mod app_updates;
 mod fake_boot;
 mod log_capture;
+mod os_updates;
 mod temp_folder;
 
 pub use app_updates::{
     AppUpdateDaemon, BUILTIN_APP, FakeSupervisor, StandIn, TRUSTED_KEY_SEED,
-    start_device_daemon_with_app_updates,
+    start_device_daemon_with_app_updates, start_device_daemon_with_os_updates,
 };
 pub use fake_boot::{FAKE_BOOT_PARTITION, FAKE_ROOT_PARTITION, FakeBoot};
 pub use log_capture::{LogCapture, capture_logs};
+pub use os_updates::FakeRebooter;
 pub use temp_folder::TempFolder;
 
 use device_crash::CrashDir;

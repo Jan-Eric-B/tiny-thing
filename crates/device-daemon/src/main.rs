@@ -2,9 +2,11 @@ use app_package::TrustedKeys;
 use clap::Parser;
 use clap::ValueEnum;
 use device_crash::{CrashDir, install_panic_hook};
+use device_daemon::os_update::FwEnv;
 use device_daemon::{
     AppDir, AppSupervisor, AppUpdateConfig, BacklightOutput, DEVICE_DAEMON_VERSION, DaemonConfig,
-    DeviceDaemon, LoggingBacklight, NoSupervisor, RamLog, SysfsBacklight, SystemdSupervisor,
+    DeviceDaemon, LoggingBacklight, NoRebooter, NoSupervisor, OsUpdateConfig, RamLog, Rebooter,
+    SlotDevices, SysfsBacklight, SystemdRebooter, SystemdSupervisor,
 };
 use device_watchdog::Supervisor;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -59,8 +61,9 @@ struct Args {
     #[arg(long, default_value = "/usr/lib/tinything/device-app")]
     builtin_app: PathBuf,
 
-    /// Folder of the Device update keys to trust: every `*.pub` file in it.
-    /// Without it, or with no key in it, every App update is refused.
+    /// Folder of the Device update keys to trust: every `*.pub` file in it,
+    /// for App and OS updates alike. Without it, or with no key in it, every
+    /// App and OS update is refused.
     #[arg(long)]
     update_keys: Option<PathBuf>,
 
@@ -70,10 +73,33 @@ struct Args {
     /// App update would be installed, never started, and rolled back.
     #[arg(long, value_enum)]
     app_supervisor: Option<AppSupervisorKind>,
+
+    /// Folder of the OS update history on the data partition, which both
+    /// Slots share (`/var/lib/tinything/os` on the Device). Turns OS updates
+    /// on: the Slots' partitions by their GPT label, the booted Slot from
+    /// `/proc/cmdline` and the root mounted at `/`, the boot environment
+    /// through `fw_printenv` and `fw_setenv` (`/etc/fw_env.config`). Without
+    /// it every OS update is refused as unsupported (the Simulator). Needs
+    /// `--rebooter`.
+    #[arg(long, requires = "rebooter")]
+    os_updates: Option<PathBuf>,
+
+    /// Who reboots the Device once an OS update has switched Slots:
+    /// `systemd` (`systemctl reboot`, on the Device) or `none` (rebooted by
+    /// hand). No default: with `none` on the Device an OS update would wait
+    /// for the next power cycle, and the Tray app for it.
+    #[arg(long, value_enum)]
+    rebooter: Option<RebooterKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum AppSupervisorKind {
+    Systemd,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RebooterKind {
     Systemd,
     None,
 }
@@ -83,13 +109,7 @@ impl Args {
     /// when the key folder cannot be read (logged).
     fn app_updates(&self, crashes: Option<&CrashDir>) -> Option<AppUpdateConfig> {
         let app_dir = self.app_dir.as_ref()?;
-        let trusted_keys = match &self.update_keys {
-            Some(folder) => TrustedKeys::load(folder).unwrap_or_else(|error| {
-                tracing::error!(%error, "cannot read the Device update keys; trusting none");
-                TrustedKeys::none()
-            }),
-            None => TrustedKeys::none(),
-        };
+        let trusted_keys = self.trusted_keys();
         let supervisor: Arc<dyn AppSupervisor> = match self.app_supervisor? {
             AppSupervisorKind::Systemd => Arc::new(SystemdSupervisor::default()),
             AppSupervisorKind::None => Arc::new(NoSupervisor),
@@ -101,6 +121,36 @@ impl Args {
         );
         config.crashes = crashes.cloned();
         Some(config)
+    }
+
+    /// How OS updates are applied, if at all (`--os-updates`): on the
+    /// Device's Slots and boot environment. Trusts no key when the key folder
+    /// cannot be read (logged).
+    fn os_updates(&self) -> Option<OsUpdateConfig> {
+        let history_folder = self.os_updates.clone()?;
+        let rebooter: Arc<dyn Rebooter> = match self.rebooter? {
+            RebooterKind::Systemd => Arc::new(SystemdRebooter::default()),
+            RebooterKind::None => Arc::new(NoRebooter),
+        };
+        Some(OsUpdateConfig {
+            slots: SlotDevices::device(),
+            boot_env: Arc::new(FwEnv::new()),
+            history_folder,
+            trusted_keys: self.trusted_keys(),
+            rebooter,
+        })
+    }
+
+    /// The Device update keys (`--update-keys`); none when the folder cannot
+    /// be read (logged).
+    fn trusted_keys(&self) -> TrustedKeys {
+        match &self.update_keys {
+            Some(folder) => TrustedKeys::load(folder).unwrap_or_else(|error| {
+                tracing::error!(%error, "cannot read the Device update keys; trusting none");
+                TrustedKeys::none()
+            }),
+            None => TrustedKeys::none(),
+        }
     }
 
     /// Where the Tray app connects: what was asked for, else every address
@@ -157,13 +207,20 @@ async fn serve(args: Args) -> ExitCode {
     // start reported to systemd (ADR-0004). A folder that cannot be used
     // refuses App updates, and the Device daemon serves on.
     let app_updates = args.app_updates(crashes.as_ref());
+    // The same for OS updates: the boot environment and the Slots are read
+    // off its thread once it serves.
+    let os_updates = args.os_updates();
     let daemon = match DeviceDaemon::bind_with(&config, backlight).await {
         Ok(daemon) => {
             let daemon = daemon
                 .with_logs(ram_log, crashes)
                 .with_supervisor(Supervisor::from_environment());
-            match app_updates {
+            let daemon = match app_updates {
                 Some(app_config) => daemon.with_app_updates(app_config),
+                None => daemon,
+            };
+            match os_updates {
+                Some(os_config) => daemon.with_os_updates(os_config),
                 None => daemon,
             }
         }
@@ -274,6 +331,41 @@ mod tests {
             args.update_keys.as_deref(),
             Some(Path::new("/usr/share/tinything/update-keys"))
         );
+    }
+
+    #[test]
+    fn by_default_os_updates_are_off() {
+        let args = args(&[]);
+
+        assert!(args.os_updates().is_none());
+        assert_eq!(args.rebooter, None);
+    }
+
+    #[test]
+    fn os_updates_without_a_rebooter_are_refused() {
+        let parsed =
+            Args::try_parse_from(["device-daemon", "--os-updates", "/var/lib/tinything/os"]);
+
+        assert_eq!(
+            parsed.expect_err("an error").kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn os_updates_use_the_devices_slots_and_the_history_folder() {
+        let config = args(&[
+            "--os-updates",
+            "/var/lib/tinything/os",
+            "--rebooter",
+            "systemd",
+        ])
+        .os_updates()
+        .expect("OS updates");
+
+        assert_eq!(config.slots, SlotDevices::device());
+        assert_eq!(config.history_folder, Path::new("/var/lib/tinything/os"));
+        assert!(config.trusted_keys.is_empty());
     }
 
     #[test]

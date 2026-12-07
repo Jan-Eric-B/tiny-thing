@@ -359,7 +359,7 @@ enum Attempt<R, F> {
 /// waiting [`FIRST_RETRY_WAIT`] after the first, twice as long after each
 /// one after it, up to [`MAX_RETRY_WAIT`]: for steps that must not be
 /// skipped.
-async fn until_done<T, E, F>(what: &str, mut attempt: impl FnMut() -> F) -> T
+pub(crate) async fn until_done<T, E, F>(what: &str, mut attempt: impl FnMut() -> F) -> T
 where
     E: fmt::Display,
     F: Future<Output = Result<T, E>>,
@@ -510,6 +510,7 @@ mod tests {
         let (_updates, mut runner) = AppUpdates::new(
             AppUpdateConfig::new(dir, TrustedKeys::none(), supervisor),
             status.clone(),
+            crate::update_kinds::UnderWay::default(),
         );
         runner.state = on_trial.state.clone();
         runner.builtin = on_trial.builtin;
@@ -550,6 +551,7 @@ mod tests {
         let (updates, runner) = AppUpdates::new(
             AppUpdateConfig::new(dir, TrustedKeys::none(), supervisor),
             status.clone(),
+            crate::update_kinds::UnderWay::default(),
         );
         let (events, feed) = broadcast::channel(16);
         tokio::spawn(async move {

@@ -1,132 +1,48 @@
-//! One Tray app connection's side of a Device update: the parts as they
-//! arrive (over the update channel or in a session), written to the staging
+//! One Tray app connection's side of an App update: the package as it
+//! arrives (over the update channel or in a session), written to the staging
 //! folder and hashed off the Device daemon's thread.
 
 use super::{AppUpdates, Staged, blocking, identity_of, refused_for, remove_staged};
 use app_package::Verifier;
-use protocol::{
-    OsUpdateState, PackageHead, PackageIdentity, RefusedReason, UpdateChunk, UpdatePart,
-};
+use protocol::{PackageHead, PackageIdentity, RefusedReason, UpdateChunk};
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 
-/// The Device updates of one Tray app connection. A Begin abandons a
-/// transfer under way, and so does dropping this (the connection ended):
-/// its staged file is removed.
-#[derive(Debug)]
-pub(crate) struct UpdateReceiver {
-    updates: AppUpdates,
-    transfer: Transfer,
-}
-
-#[derive(Debug)]
-enum Transfer {
-    /// Nothing begun: a chunk or an End is out of order.
-    None,
-    Receiving(Box<Receiving>),
-    /// The transfer was refused: its remaining parts are dropped quietly.
-    Refused,
-}
-
-impl UpdateReceiver {
-    pub(crate) fn new(updates: AppUpdates) -> Self {
-        Self {
-            updates,
-            transfer: Transfer::None,
+/// Begins an App update: the Begin is answered by [`AppUpdates::begin`]; a
+/// staged file that cannot be made refuses the transfer after that. `None`
+/// when it was refused.
+pub(crate) async fn begin(updates: &AppUpdates, head: &PackageHead) -> Option<Receiving> {
+    let begun = updates.begin(head.as_bytes())?;
+    let dir = begun.dir;
+    let app = identity_of(begun.verifier.manifest());
+    let mut receiving = Receiving {
+        updates: updates.clone(),
+        app,
+        generation: begun.generation,
+        path: None,
+        file: None,
+        verifier: Some(begun.verifier),
+    };
+    match blocking(move || dir.new_staging_file()).await {
+        Ok(Ok((path, file))) => {
+            receiving.path = Some(path);
+            receiving.file = Some(file);
+            Some(receiving)
         }
-    }
-
-    pub(crate) async fn on_part(&mut self, part: UpdatePart) {
-        match part {
-            UpdatePart::BeginApp(head) => {
-                self.transfer = Transfer::None;
-                self.begin_app(head).await;
-            }
-            UpdatePart::BeginOs(_) => {
-                self.transfer = Transfer::Refused;
-                tracing::warn!("OS update refused: not supported yet");
-                self.updates.answer_begin(|status| {
-                    status.os_update = OsUpdateState::Refused {
-                        reason: RefusedReason::Unsupported,
-                        os: None,
-                    };
-                });
-            }
-            UpdatePart::Chunk(chunk) => match &mut self.transfer {
-                Transfer::None => self.refuse(RefusedReason::OutOfOrder, None),
-                Transfer::Refused => {}
-                Transfer::Receiving(receiving) => {
-                    let app = receiving.app;
-                    if let Err(reason) = receiving.write(chunk).await {
-                        self.refuse(reason, Some(app));
-                    }
-                }
-            },
-            UpdatePart::End => match std::mem::replace(&mut self.transfer, Transfer::None) {
-                Transfer::None => self.refuse(RefusedReason::OutOfOrder, None),
-                Transfer::Refused => {}
-                Transfer::Receiving(receiving) => {
-                    let updates = receiving.updates.clone();
-                    let app = receiving.app;
-                    match (*receiving).finish().await {
-                        Ok(staged) => {
-                            if let Err((staged, reason)) = updates.received(staged) {
-                                let _ = blocking(move || remove_staged(&staged.path)).await;
-                                self.refuse(reason, Some(app));
-                            }
-                        }
-                        Err(reason) => self.refuse(reason, Some(app)),
-                    }
-                }
-            },
+        Ok(Err(error)) | Err(error) => {
+            tracing::error!(%error, "cannot stage a Device app");
+            drop(receiving);
+            updates.refuse(RefusedReason::Storage, Some(app));
+            None
         }
-    }
-
-    /// The Begin is answered by [`AppUpdates::begin`]; a staged file that
-    /// cannot be made refuses the transfer after that.
-    async fn begin_app(&mut self, head: PackageHead) {
-        let Some(begun) = self.updates.begin(head.as_bytes()) else {
-            self.transfer = Transfer::Refused;
-            return;
-        };
-        let updates = self.updates.clone();
-        let dir = begun.dir;
-        let app = identity_of(begun.verifier.manifest());
-        let mut receiving = Receiving {
-            updates,
-            app,
-            generation: begun.generation,
-            path: None,
-            file: None,
-            verifier: Some(begun.verifier),
-        };
-        match blocking(move || dir.new_staging_file()).await {
-            Ok(Ok((path, file))) => {
-                receiving.path = Some(path);
-                receiving.file = Some(file);
-                self.transfer = Transfer::Receiving(Box::new(receiving));
-            }
-            Ok(Err(error)) | Err(error) => {
-                tracing::error!(%error, "cannot stage a Device app");
-                drop(receiving);
-                self.refuse(RefusedReason::Storage, Some(app));
-            }
-        }
-    }
-
-    /// Refuses the transfer under way (its staged file is removed first) or
-    /// the part that came without one; `app` names the package once its
-    /// head's signature was checked.
-    fn refuse(&mut self, reason: RefusedReason, app: Option<PackageIdentity>) {
-        self.transfer = Transfer::Refused;
-        self.updates.refuse(reason, app);
     }
 }
 
-/// A package arriving into its staged file.
+/// A package arriving into its staged file. Dropped before its End, it is
+/// abandoned: the staged file goes.
 #[derive(Debug)]
-struct Receiving {
+pub(crate) struct Receiving {
     updates: AppUpdates,
     /// The package arriving, as its checked head names it.
     app: PackageIdentity,
@@ -140,8 +56,13 @@ struct Receiving {
 }
 
 impl Receiving {
+    /// The package arriving, as its checked head names it.
+    pub(crate) fn app(&self) -> PackageIdentity {
+        self.app
+    }
+
     /// Hashes and writes `chunk`, off the Device daemon's thread.
-    async fn write(&mut self, chunk: UpdateChunk) -> Result<(), RefusedReason> {
+    pub(crate) async fn write(&mut self, chunk: UpdateChunk) -> Result<(), RefusedReason> {
         let (Some(mut file), Some(mut verifier)) = (self.file.take(), self.verifier.take()) else {
             return Err(RefusedReason::Storage);
         };
@@ -162,6 +83,18 @@ impl Receiving {
         self.file = Some(file);
         self.verifier = Some(verifier);
         result
+    }
+
+    /// The End: checks the package and hands it to the runner. On a refusal
+    /// the staged file is removed.
+    pub(crate) async fn end(self) -> Result<(), RefusedReason> {
+        let updates = self.updates.clone();
+        let staged = self.finish().await?;
+        if let Err((staged, reason)) = updates.received(staged) {
+            let _ = blocking(move || remove_staged(&staged.path)).await;
+            return Err(reason);
+        }
+        Ok(())
     }
 
     /// Checks the length and hash, syncs and closes the file and hands it

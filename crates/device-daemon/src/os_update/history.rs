@@ -11,6 +11,8 @@
 use crate::persisted::{self, FormatError};
 use protocol::{FallbackReason, OsUpdateState, PackageIdentity, Sha256Hash, Slot};
 use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::{Path, PathBuf};
 
 /// The first byte of the `state` file: the format of what follows. Format 1
 /// kept the update channel's `OsUpdateState`; it never left a development
@@ -71,6 +73,60 @@ impl OsOutcome {
             Self::Confirmed { os, .. } => OsUpdateState::Confirmed { os },
             Self::FellBack { os, reason, .. } => OsUpdateState::FellBack { os, reason },
         }
+    }
+}
+
+/// The `state` file in a folder on the data partition, which both Slots
+/// share (`/var/lib/tinything/os` on the Device).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HistoryFile {
+    path: PathBuf,
+}
+
+impl HistoryFile {
+    /// The `state` file in `folder`.
+    pub(crate) fn in_folder(folder: &Path) -> Self {
+        Self {
+            path: folder.join("state"),
+        }
+    }
+
+    /// The history the file holds: none yet when there is no file, and none
+    /// either when its bytes do not decode (damaged, another format), which
+    /// are set aside as `state.unreadable` for a person to look at. An error
+    /// only when the file cannot be read at all: that says nothing about the
+    /// history, so read it again later.
+    ///
+    /// Blocks: run it off the Device daemon's thread.
+    pub(crate) fn load(&self) -> io::Result<OsHistory> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(OsHistory::default());
+            }
+            Err(error) => return Err(error),
+        };
+        match OsHistory::from_bytes(&bytes) {
+            Ok(history) => Ok(history),
+            Err(error) => {
+                tracing::error!(%error, path = %self.path.display(), "the OS update history cannot be read; starting a new one");
+                let aside = self.path.with_file_name("state.unreadable");
+                if let Err(error) = std::fs::rename(&self.path, &aside) {
+                    tracing::warn!(%error, "cannot set the unreadable OS update history aside");
+                }
+                Ok(OsHistory::default())
+            }
+        }
+    }
+
+    /// Saves `history`, on the storage when this returns (made with its
+    /// folder if there is none yet). For [`Change::apply`](super::steps::Change::apply)
+    /// only; blocks.
+    pub(crate) fn save(&self, history: &OsHistory) -> io::Result<()> {
+        if let Some(folder) = self.path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        persisted::write_replacing(&self.path, &history.to_bytes())
     }
 }
 
