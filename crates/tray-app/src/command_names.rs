@@ -14,4 +14,7 @@ pub const COMMANDS: &[&str] = &[
     "set_device_settings",
     "preview_device_settings",
     "watch_status",
+    "check_now",
+    "install_now",
+    "watch_self_update",
 ];

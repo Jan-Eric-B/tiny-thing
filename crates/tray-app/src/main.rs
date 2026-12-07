@@ -24,6 +24,8 @@ mod logging;
 #[cfg(windows)]
 mod retry;
 #[cfg(windows)]
+mod self_update;
+#[cfg(windows)]
 mod settings_store;
 #[cfg(windows)]
 mod settings_window;

@@ -29,6 +29,9 @@
 //!   cut short then never runs again at every start; if the shell notices the
 //!   failure it tells the policy with [`Event::InstallFailed`], which ends in
 //!   [`State::Failed`] (the next tick or "check now" downloads afresh).
+//! - From an install decision until the process ends the policy is
+//!   [`State::Installing`]: further clicks install nothing, and nothing is
+//!   checked, downloaded or discarded.
 //! - Nothing installs while a Device update is being sent (the Tray app
 //!   quitting would cut it off): [`Event::DeviceUpdateSending`] tells the
 //!   policy.
@@ -56,6 +59,9 @@ pub enum State {
     /// A newer version is downloaded and waits for a click or the next
     /// start.
     Ready(SoftwareVersion),
+    /// The installer of this version is being launched; the Tray app ends
+    /// and the installer restarts it.
+    Installing(SoftwareVersion),
     /// The last check, download or install failed; the next tick or "check
     /// now" tries again.
     Failed,
@@ -150,7 +156,7 @@ impl Policy {
         let mut decisions = Vec::new();
         match pending {
             Some(version) if version > running => {
-                policy.state = State::Ready(version);
+                policy.state = State::Installing(version);
                 return (policy, vec![Decision::InstallAtStart]);
             }
             // Not newer: it was installed or is outdated.
@@ -199,9 +205,14 @@ impl Policy {
                 }
                 Vec::new()
             }
-            Event::InstallClicked if self.can_install() => vec![Decision::InstallNow],
-            Event::InstallClicked => Vec::new(),
-            Event::InstallFailed if matches!(self.state, State::Ready(_)) => {
+            Event::InstallClicked => match self.state {
+                State::Ready(version) if self.can_install() => {
+                    self.state = State::Installing(version);
+                    vec![Decision::InstallNow]
+                }
+                _ => Vec::new(),
+            },
+            Event::InstallFailed if matches!(self.state, State::Installing(_)) => {
                 self.state = State::Failed;
                 vec![Decision::DiscardPending]
             }
@@ -213,14 +224,18 @@ impl Policy {
         }
     }
 
-    /// Starts a check unless one runs, a download runs or an update waits.
+    /// Starts a check unless one runs, a download runs, an update waits or
+    /// installs.
     fn check_unless_busy(&mut self) -> Vec<Decision> {
         match self.state {
             State::Idle | State::UpToDate | State::Failed => {
                 self.state = State::Checking;
                 vec![Decision::Check]
             }
-            State::Checking | State::Downloading { .. } | State::Ready(_) => Vec::new(),
+            State::Checking
+            | State::Downloading { .. }
+            | State::Ready(_)
+            | State::Installing(_) => Vec::new(),
         }
     }
 
@@ -232,10 +247,18 @@ impl Policy {
         if checks {
             return self.check_unless_busy();
         }
+        // The installer has the update: nothing is left to discard.
+        if matches!(self.state, State::Installing(_)) {
+            return Vec::new();
+        }
         let decisions = match self.state {
             State::Downloading { .. } => vec![Decision::CancelDownload],
             State::Ready(_) => vec![Decision::DiscardPending],
-            State::Idle | State::Checking | State::UpToDate | State::Failed => Vec::new(),
+            State::Idle
+            | State::Checking
+            | State::UpToDate
+            | State::Failed
+            | State::Installing(_) => Vec::new(),
         };
         // A check in flight is dropped too: its result will find the state
         // not waiting for one.
@@ -523,6 +546,41 @@ mod tests {
     fn a_click_installs_a_ready_update() {
         let mut policy = ready();
         assert_eq!(policy.handle(Event::InstallClicked), [InstallNow]);
+        assert_eq!(policy.state(), State::Installing(NEWER));
+    }
+
+    /// A policy that is installing `NEWER` after a click.
+    fn installing() -> Policy {
+        let mut policy = ready();
+        policy.handle(Event::InstallClicked);
+        policy
+    }
+
+    #[test]
+    fn while_installing_further_clicks_are_ignored() {
+        let mut policy = installing();
+        assert!(!policy.can_install());
+        assert_eq!(policy.handle(Event::InstallClicked), []);
+        assert_eq!(policy.state(), State::Installing(NEWER));
+        let (mut at_start, _) = Policy::start(RUNNING, true, Some(NEWER));
+        assert_eq!(at_start.handle(Event::InstallClicked), []);
+    }
+
+    #[test]
+    fn while_installing_nothing_checks_downloads_or_discards() {
+        let mut policy = installing();
+        assert_eq!(policy.handle(Event::Tick), []);
+        assert_eq!(policy.handle(Event::CheckNow), []);
+        assert_eq!(policy.handle(Event::CheckResult(Newer(NEWER))), []);
+        assert_eq!(policy.handle(Event::DownloadDone), []);
+        // The installer has the update already: turning checks off has
+        // nothing left to discard.
+        assert_eq!(policy.handle(Event::ChecksToggled(false)), []);
+        assert_eq!(policy.handle(Event::ChecksToggled(true)), []);
+        policy.handle(Event::DeviceUpdateSending(true));
+        policy.handle(Event::DeviceUpdateSending(false));
+        assert_eq!(policy.state(), State::Installing(NEWER));
+        assert!(!policy.can_install());
     }
 
     #[test]
@@ -640,7 +698,8 @@ mod tests {
     fn a_pending_newer_update_installs_at_the_start() {
         let (policy, decisions) = Policy::start(RUNNING, true, Some(NEWER));
         assert_eq!(decisions, [InstallAtStart]);
-        assert_eq!(policy.state(), State::Ready(NEWER));
+        assert_eq!(policy.state(), State::Installing(NEWER));
+        assert!(!policy.can_install());
     }
 
     #[test]
@@ -662,7 +721,7 @@ mod tests {
         // A "Check now" with checks off downloaded it; the user did not click.
         let (policy, decisions) = Policy::start(RUNNING, false, Some(NEWER));
         assert_eq!(decisions, [InstallAtStart]);
-        assert_eq!(policy.state(), State::Ready(NEWER));
+        assert_eq!(policy.state(), State::Installing(NEWER));
     }
 
     #[test]
@@ -684,19 +743,20 @@ mod tests {
 
     #[test]
     fn after_a_failed_install_the_next_tick_or_check_now_checks_again() {
-        let mut ticked = ready();
+        let mut ticked = installing();
         ticked.handle(Event::InstallFailed);
         assert_eq!(ticked.handle(Event::Tick), [Check]);
         assert_eq!(ticked.state(), State::Checking);
 
-        let mut asked = ready();
+        let mut asked = installing();
         asked.handle(Event::InstallFailed);
         assert_eq!(asked.handle(Event::CheckNow), [Check]);
     }
 
     #[test]
     fn an_install_failure_nobody_waits_for_is_ignored() {
-        let mut others = vec![started(true), started(false), downloading()];
+        // A ready update that nobody clicked is not being installed either.
+        let mut others = vec![started(true), started(false), downloading(), ready()];
         others.extend(resting().into_iter().map(|(policy, _)| policy));
         for mut policy in others {
             let before = policy.state();

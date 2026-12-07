@@ -3,6 +3,7 @@
 //! in `capabilities/settings.json`; a test keeps the three together.
 
 use crate::diagnostics::{self, DiagnosticsSource, SaveOutcome};
+use crate::self_update::{self, SelfUpdate};
 use crate::settings_store::SettingsStore;
 use crate::views::{self, SettingsView, StatusView};
 use crate::windows_clock::WindowsClock;
@@ -126,6 +127,9 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         set_device_settings,
         preview_device_settings,
         watch_status,
+        self_update::check_now,
+        self_update::install_now,
+        self_update::watch_self_update,
     ]
 }
 
@@ -156,13 +160,16 @@ pub async fn check_updates(store: State<'_, SettingsStore>) -> Result<bool, Comm
 
 /// Turns the update checks on or off and saves the setting. When saving fails
 /// the setting stays applied and the error says it is lost when the Tray app
-/// quits; it is logged too.
+/// quits; it is logged too. Turning them off discards a downloaded update.
 #[tauri::command]
 pub async fn set_check_updates(
     store: State<'_, SettingsStore>,
+    self_update: State<'_, SelfUpdate>,
     enabled: bool,
 ) -> Result<(), CommandError> {
-    if let Err(error) = store.set_check_updates(enabled) {
+    let saved = store.set_check_updates(enabled);
+    self_update.checks_toggled(enabled);
+    if let Err(error) = saved {
         tracing::error!(%error, "cannot save the update checks setting");
         return Err(CommandError(format!(
             "The setting is applied but could not be saved, so it is lost when TinyThing quits: {error}"
@@ -746,9 +753,10 @@ mod tests {
         let marker = "generate_handler![";
         let start = source.find(marker).expect("the handler") + marker.len();
         let end = start + source[start..].find(']').expect("the end of the handler");
+        // A command of another module is registered by its path.
         let mut registered: Vec<&str> = source[start..end]
             .split(',')
-            .map(str::trim)
+            .map(|name| name.trim().rsplit("::").next().unwrap_or_default())
             .filter(|name| !name.is_empty())
             .collect();
         registered.sort_unstable();

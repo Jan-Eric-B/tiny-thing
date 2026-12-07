@@ -17,6 +17,8 @@ app-package.workspace = true
 clap.workspace = true
 protocol.workspace = true
 serde.workspace = true
+# The release manifest of a pending update (the self-update sidecar).
+serde_json.workspace = true
 tauri = { workspace = true, features = ["tray-icon"] }
 # The save dialog of Save diagnostics: used from Rust only, the settings window
 # gets no permission for the plugin's own commands.
@@ -55,6 +57,11 @@ windows = { workspace = true, features = [
 ] }
 windows-core.workspace = true
 windows-future.workspace = true
+# The Tray app's own updates (ticket 16): used from Rust only, the settings
+# window gets no permission for the plugin's own commands. Registered only
+# when the release configuration configures it. Its rustls is held back in
+# Cargo.lock: 0.23.47 and 0.23.48 are newer than two weeks, so 0.23.46.
+tauri-plugin-updater = "2.14.1"
 
 [target.'cfg(windows)'.dev-dependencies]
 # Encodes the small images the tests hand around as Artwork.

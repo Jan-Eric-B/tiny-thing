@@ -5,13 +5,16 @@
   "windows": ["settings"],
   "permissions": [
     "allow-autostart",
+    "allow-check-now",
     "allow-check-updates",
+    "allow-install-now",
     "allow-save-diagnostics",
     "allow-set-autostart",
     "allow-set-check-updates",
     "allow-settings",
     "allow-set-device-settings",
     "allow-preview-device-settings",
+    "allow-watch-self-update",
     "allow-watch-status"
   ]
 }

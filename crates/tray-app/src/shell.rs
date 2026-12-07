@@ -6,6 +6,7 @@
 use crate::commands::{self, StatusWatch};
 use crate::diagnostics::DiagnosticsSource;
 use crate::forwarding::{Stopped, forward_to_device};
+use crate::self_update::tauri_updater;
 use crate::settings_store::SettingsStore;
 use crate::tauri_notifier::TauriNotifier;
 use crate::windows_usb::WindowsUsbDevices;
@@ -25,6 +26,9 @@ use tray_core::guidance::{Guidance, GuidanceKind, GuidanceWatch};
 use tray_core::settings::SettingsFile;
 use tray_core::usb::CarThing;
 use tray_core::{Connection, ConnectionState};
+
+/// The tray icon's id.
+pub const TRAY_ICON: &str = "tiny-thing";
 
 const SETTINGS: &str = "settings";
 const QUIT: &str = "quit";
@@ -61,7 +65,9 @@ pub fn run(
     default_device: SocketAddr,
     device_app_package: Option<&Path>,
 ) -> Result<i32, ShellError> {
-    let app = tauri::Builder::default()
+    let context = tauri::generate_context!();
+    let self_updating = tauri_updater::configured(&context);
+    let app = tauri_updater::with_plugin(tauri::Builder::default(), self_updating)
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .args(commands::autostart_args(
@@ -77,7 +83,7 @@ pub fn run(
         // plugin's own commands.
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(commands::handler())
-        .build(tauri::generate_context!())?;
+        .build(context)?;
     // The log files are in the app's log folder, which Tauri knows only once
     // the app is built.
     let log_dir = app.path().app_log_dir()?;
@@ -90,6 +96,15 @@ pub fn run(
     let connection = with_bundled_app(connection, device_app_package);
     let state = connection.state();
     let app_update = connection.app_update();
+    // Before anything shows: a pending Tray app update installs here, and
+    // then the process ends.
+    let self_update = tauri_updater::start(
+        app.handle(),
+        self_updating,
+        store.check_updates(),
+        app_update.clone(),
+    );
+    app.manage(self_update);
     // Lives until the Tray app quits: dropping it stops the watching.
     let first_setup = FirstSetup::start(app.handle());
     app.manage(StatusWatch {
@@ -194,7 +209,7 @@ fn add_tray_icon(
     let settings = MenuItem::with_id(app, SETTINGS, "Settings...", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, QUIT, "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&settings, &quit])?;
-    TrayIconBuilder::with_id("tiny-thing")
+    TrayIconBuilder::with_id(TRAY_ICON)
         .icon(state_icon(app_icon, state))
         .tooltip(connection_icon::tooltip(state, AppUpdateProgress::Idle))
         .menu(&menu)
