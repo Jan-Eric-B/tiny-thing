@@ -5,6 +5,7 @@
 //! [`Session`] with the Device daemon (ADR-0003: the Device listens, the Tray
 //! app connects), which a [`Connection`] starts again whenever one ends.
 
+pub mod announce;
 pub mod app_update;
 mod artwork;
 mod artwork_supply;
@@ -13,12 +14,14 @@ mod connection;
 mod device_info;
 mod device_logs;
 pub mod diagnostics;
+pub mod guidance;
 pub mod link;
 pub mod log_files;
 pub mod media;
 mod session;
 pub mod settings;
 mod update_channel;
+pub mod usb;
 pub mod volume;
 
 pub use connection::{Connection, ConnectionState, LinkReason, RETRY_DELAY};
