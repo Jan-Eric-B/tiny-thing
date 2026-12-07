@@ -14,9 +14,31 @@ export interface DeviceInfo {
   appUpdate: string | null;
 }
 
+/** One numbered step of a guidance; `code` is a command or address to select and copy. */
+export interface GuidanceStep {
+  text: string;
+  code: string | null;
+}
+
+/**
+ * What to do about the Car Thing that is plugged in, in the Tray app's words:
+ * paragraphs, then numbered steps, then closing paragraphs.
+ */
+export interface Guidance {
+  kind: 'enterRecoveryMode' | 'flash';
+  title: string;
+  text: string[];
+  steps: GuidanceStep[];
+  notes: string[];
+}
+
 export interface Status {
   connection: Connection;
   device: DeviceInfo;
+  /** What the plugged-in Car Thing calls for; null when nothing. */
+  guidance: Guidance | null;
+  /** Shown while no Car Thing is seen and there is no guidance (stock firmware is invisible on USB). */
+  notSeenHint: Guidance | null;
 }
 
 /**

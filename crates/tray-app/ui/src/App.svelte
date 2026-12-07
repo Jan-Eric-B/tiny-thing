@@ -14,6 +14,7 @@
     DIM_DELAY_MINUTES,
     SCREEN_OFF_DELAY_MINUTES,
     type Connection,
+    type Guidance,
     type SaveOutcome,
     type Settings,
     type Status,
@@ -157,11 +158,45 @@
   }
 </script>
 
+{#snippet guide(guidance: Guidance, withTitle = true)}
+  {#if withTitle}
+    <h3>{guidance.title}</h3>
+  {/if}
+  {#each guidance.text as paragraph (paragraph)}
+    <p>{paragraph}</p>
+  {/each}
+  <ol>
+    {#each guidance.steps as step (step.text)}
+      <li>
+        {step.text}
+        {#if step.code}
+          <pre><code>{step.code}</code></pre>
+        {/if}
+      </li>
+    {/each}
+  </ol>
+  {#each guidance.notes as note (note)}
+    <p class="hint">{note}</p>
+  {/each}
+{/snippet}
+
 <main>
   <h1>TinyThing settings</h1>
 
   {#if error}
     <p class="error" role="alert">{error}</p>
+  {/if}
+
+  {#if status?.guidance}
+    <section class="first-setup" aria-labelledby="first-setup-heading">
+      <h2 id="first-setup-heading">First setup</h2>
+      {@render guide(status.guidance)}
+    </section>
+  {:else if status?.notSeenHint}
+    <details class="not-seen">
+      <summary>{status.notSeenHint.title}</summary>
+      {@render guide(status.notSeenHint, false)}
+    </details>
   {/if}
 
   <section aria-labelledby="device-heading">
@@ -380,6 +415,46 @@
   .hint {
     margin: 0.5rem 0 0;
     color: GrayText;
+  }
+  .first-setup {
+    padding: 0 0.9rem 0.75rem;
+    border: 2px solid Highlight;
+    border-radius: 6px;
+  }
+  h3 {
+    font-size: 1rem;
+    margin: 0 0 0.5rem;
+  }
+  .first-setup p,
+  details p {
+    margin: 0.5rem 0;
+  }
+  ol {
+    margin: 0.5rem 0;
+    padding-left: 1.4rem;
+  }
+  li {
+    margin: 0.4rem 0;
+    overflow-wrap: anywhere;
+  }
+  pre {
+    margin: 0.3rem 0 0;
+    padding: 0.4rem 0.6rem;
+    border: 1px solid GrayText;
+    border-radius: 4px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+  code {
+    font: 0.9em ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  }
+  details {
+    margin: 1rem 0 0;
+  }
+  summary {
+    cursor: pointer;
+    font-weight: 600;
   }
   button {
     margin-top: 0.75rem;

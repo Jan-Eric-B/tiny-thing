@@ -113,8 +113,7 @@ mod guidance {
     use std::time::Duration;
     use tokio::sync::watch;
     use tray_core::guidance::{
-        BACKUP_NOTE, FLASHTHING_VERSION, FLASHTHING_WINDOWS_SHA256, Guidance, GuidanceWatch,
-        IMAGE_FILE, SETTLE,
+        FLASHTHING_VERSION, FLASHTHING_WINDOWS_SHA256, Guidance, GuidanceWatch, SETTLE,
     };
     use tray_core::usb::FakeUsbDevices;
 
@@ -134,8 +133,6 @@ mod guidance {
         Guidance::Flash {
             flashthing_version: FLASHTHING_VERSION,
             flashthing_sha256: FLASHTHING_WINDOWS_SHA256,
-            image_file: IMAGE_FILE,
-            backup_note: BACKUP_NOTE,
         }
     }
 
@@ -298,7 +295,7 @@ mod announcer {
     use super::*;
     use std::time::Duration;
     use tray_core::announce::{Announcer, FakeNotifier, QUIET_PERIOD};
-    use tray_core::guidance::{GuidanceWatch, SETTLE};
+    use tray_core::guidance::{GuidanceKind, GuidanceWatch, SETTLE};
     use tray_core::usb::FakeUsbDevices;
 
     async fn settle() {
@@ -369,7 +366,7 @@ mod announcer {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_change_of_kind_is_announced_with_other_words() {
+    async fn a_change_of_kind_is_announced_as_that_kind() {
         let Setup {
             usb,
             notifier,
@@ -379,10 +376,10 @@ mod announcer {
         settle().await;
         usb.set(vec![recovery_mode()]);
         settle().await;
-        let shown = notifier.shown();
-        assert_eq!(shown.len(), 2);
-        assert_ne!(shown[0].title, shown[1].title);
-        assert_ne!(shown[0].body, shown[1].body);
+        assert_eq!(
+            notifier.shown(),
+            [GuidanceKind::EnterRecoveryMode, GuidanceKind::Flash]
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,6 +1,7 @@
 //! What the Tray app tells a user about the Car Thing that is plugged in.
 //!
-//! This is data, not wording: the Tray app words it.
+//! This is data, not wording: the Tray app words it (the guidance, the
+//! notification and the tooltip).
 
 use crate::usb::{CarThing, OldFirmware, UsbDevices, classify};
 use std::time::Duration;
@@ -15,12 +16,6 @@ pub const FLASHTHING_VERSION: &str = "0.6.0";
 pub const FLASHTHING_WINDOWS_SHA256: &str =
     "9791ab9d1493dbc1e9376dc286a17cee929a6cd99dea0ed1515b16bc6c8f8e32";
 
-/// The file of the system image to flash, as the build produces it.
-pub const IMAGE_FILE: &str = "tinything-dev-image-superbird-flashthing.zip";
-
-/// What to say about the backup before a Flash.
-pub const BACKUP_NOTE: &str = "A Flash replaces the Car Thing's stock firmware, which cannot be brought back to life. A Flash can always be repeated from recovery mode. Keeping the env partition with superbird-tool first is optional (see the README).";
-
 /// How long a vanished Car Thing keeps its guidance: in recovery mode the
 /// device reconnects several times during a Flash.
 pub const SETTLE: Duration = Duration::from_secs(3);
@@ -34,8 +29,6 @@ pub enum Guidance {
     Flash {
         flashthing_version: &'static str,
         flashthing_sha256: &'static str,
-        image_file: &'static str,
-        backup_note: &'static str,
     },
 }
 
@@ -61,8 +54,6 @@ impl Guidance {
             CarThing::RecoveryMode => Some(Self::Flash {
                 flashthing_version: FLASHTHING_VERSION,
                 flashthing_sha256: FLASHTHING_WINDOWS_SHA256,
-                image_file: IMAGE_FILE,
-                backup_note: BACKUP_NOTE,
             }),
             CarThing::TinyThing => None,
         }

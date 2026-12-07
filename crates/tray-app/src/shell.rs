@@ -7,6 +7,8 @@ use crate::commands::{self, StatusWatch};
 use crate::diagnostics::DiagnosticsSource;
 use crate::forwarding::{Stopped, forward_to_device};
 use crate::settings_store::SettingsStore;
+use crate::tauri_notifier::TauriNotifier;
+use crate::windows_usb::WindowsUsbDevices;
 use crate::{bundled_app, connection_icon, logging, settings_window};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -17,7 +19,9 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{App, AppHandle, Manager, RunEvent};
 use tokio::sync::{oneshot, watch};
+use tray_core::announce::Announcer;
 use tray_core::app_update::AppUpdateProgress;
+use tray_core::guidance::{Guidance, GuidanceWatch};
 use tray_core::settings::SettingsFile;
 use tray_core::{Connection, ConnectionState};
 
@@ -67,6 +71,10 @@ pub fn run(
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
+        // The notification of first-setup guidance: shown from Rust only
+        // ([`TauriNotifier`]); no capability gives the settings window the
+        // plugin's own commands.
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(commands::handler())
         .build(tauri::generate_context!())?;
     // The log files are in the app's log folder, which Tauri knows only once
@@ -81,10 +89,13 @@ pub fn run(
     let connection = with_bundled_app(connection, device_app_package);
     let state = connection.state();
     let app_update = connection.app_update();
+    // Lives until the Tray app quits: dropping it stops the watching.
+    let first_setup = FirstSetup::start(app.handle());
     app.manage(StatusWatch {
         state: state.clone(),
         device: connection.device_info(),
         app_update: app_update.clone(),
+        guidance: first_setup.guidance.clone(),
     });
     app.manage(DiagnosticsSource {
         device: connection.log_requester(),
@@ -101,6 +112,7 @@ pub fn run(
     let showing_state = async_runtime::spawn(show_state(
         state,
         app_update,
+        first_setup.guidance.clone(),
         tray_icon.clone(),
         app_icon.clone(),
     ));
@@ -125,6 +137,7 @@ pub fn run(
     });
 
     drop(quit);
+    drop(first_setup);
     // The timer must be created inside the runtime, so in the async block.
     let stopped =
         async_runtime::block_on(async { tokio::time::timeout(STOP_TIMEOUT, shown).await });
@@ -132,6 +145,31 @@ pub fn run(
         tracing::warn!("forwarding did not stop within {STOP_TIMEOUT:?}");
     }
     Ok(exit_code)
+}
+
+/// What follows the USB devices for a Car Thing that needs first setup:
+/// the guidance it calls for, and the announcing of it by notification. The
+/// words are the Tray app's ([`crate::views`], [`TauriNotifier`]).
+struct FirstSetup {
+    guidance: watch::Receiver<Option<Guidance>>,
+    _announcer: Announcer,
+    _usb: WindowsUsbDevices,
+}
+
+impl FirstSetup {
+    fn start(app: &AppHandle) -> Self {
+        // The watching tasks are spawned inside the runtime.
+        async_runtime::block_on(async {
+            let usb = WindowsUsbDevices::start();
+            let guidance = GuidanceWatch::start(&usb);
+            let announcer = Announcer::start(guidance.clone(), TauriNotifier::new(app.clone()));
+            Self {
+                guidance,
+                _announcer: announcer,
+                _usb: usb,
+            }
+        })
+    }
 }
 
 /// `connection` that sends the Device app package it finds ([`bundled_app`])
@@ -174,11 +212,12 @@ fn state_icon(app_icon: &Image<'_>, state: ConnectionState) -> Image<'static> {
 }
 
 /// Shows each state of the connection in the tray icon and its tooltip, and
-/// how far an App update has got in the tooltip, until the connection is
-/// gone.
+/// how far an App update has got and the guidance a Car Thing calls for in
+/// the tooltip, until the connection is gone.
 async fn show_state(
     mut state: watch::Receiver<ConnectionState>,
     mut app_update: watch::Receiver<AppUpdateProgress>,
+    mut guidance: watch::Receiver<Option<Guidance>>,
     tray_icon: TrayIcon,
     app_icon: Image<'static>,
 ) {
@@ -186,6 +225,7 @@ async fn show_state(
     loop {
         let current = *state.borrow_and_update();
         let progress = *app_update.borrow_and_update();
+        let guidance_kind = guidance.borrow_and_update().as_ref().map(Guidance::kind);
         // Only the connection changes the icon; the progress changes often.
         if shown_icon != Some(current) {
             shown_icon = Some(current);
@@ -193,13 +233,18 @@ async fn show_state(
                 tracing::warn!(%error, "cannot show the connection state in the tray icon");
             }
         }
-        if let Err(error) = tray_icon.set_tooltip(Some(connection_icon::tooltip(current, progress)))
-        {
+        let tooltip = connection_icon::with_guidance(
+            connection_icon::tooltip(current, progress),
+            guidance_kind,
+        );
+        if let Err(error) = tray_icon.set_tooltip(Some(tooltip)) {
             tracing::warn!(%error, "cannot show the connection state in the tooltip");
         }
         let ended = tokio::select! {
             changed = state.changed() => changed.is_err(),
             changed = app_update.changed() => changed.is_err(),
+            // Ends with the USB watching too.
+            changed = guidance.changed() => changed.is_err(),
         };
         if ended {
             return;

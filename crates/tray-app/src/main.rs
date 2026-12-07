@@ -28,6 +28,8 @@ mod settings_window;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
+mod tauri_notifier;
+#[cfg(windows)]
 mod views;
 #[cfg(windows)]
 mod windows_clock;
@@ -35,6 +37,8 @@ mod windows_clock;
 mod windows_link;
 #[cfg(windows)]
 mod windows_media;
+#[cfg(windows)]
+mod windows_usb;
 #[cfg(windows)]
 mod windows_volume;
 

@@ -2,6 +2,7 @@
 //! Device. Pure, so it is tested without Tauri.
 
 use tray_core::app_update::AppUpdateProgress;
+use tray_core::guidance::GuidanceKind;
 use tray_core::{ConnectionState, LinkReason};
 
 /// How much of its opacity the icon keeps in No link, in 256ths.
@@ -31,6 +32,23 @@ pub fn tooltip(state: ConnectionState, progress: AppUpdateProgress) -> String {
         (ConnectionState::Connected, _) => "Connected to Device".to_owned(),
     };
     format!("{APP_NAME}: {shown}")
+}
+
+/// `tooltip` with a line for the guidance the plugged-in Car Thing calls for,
+/// if any. Toasts from a program that is not installed can be suppressed, so
+/// the tooltip is the channel that always shows it.
+pub fn with_guidance(tooltip: String, guidance: Option<GuidanceKind>) -> String {
+    let line = match guidance {
+        None => return tooltip,
+        Some(GuidanceKind::EnterRecoveryMode) => {
+            "Car Thing found: open Settings to put it into recovery mode"
+        }
+        Some(GuidanceKind::Flash) => "Car Thing in recovery mode: open Settings to flash it",
+    };
+    format!(
+        "{tooltip}
+{line}"
+    )
 }
 
 /// The tooltip once forwarding to the Device has stopped for `reason`, which
@@ -227,5 +245,55 @@ mod tests {
             stopped_tooltip("Now Playing from Windows stopped"),
             "TinyThing: Now Playing from Windows stopped, restart to retry"
         );
+    }
+
+    #[test]
+    fn a_tooltip_without_guidance_is_left_as_it_is() {
+        let shown = tooltip(ConnectionState::Connected, AppUpdateProgress::Idle);
+        assert_eq!(with_guidance(shown.clone(), None), shown);
+    }
+
+    #[test]
+    fn guidance_adds_a_line_that_points_to_the_settings() {
+        let shown = with_guidance(
+            tooltip(ConnectionState::NoLink, AppUpdateProgress::Idle),
+            Some(GuidanceKind::Flash),
+        );
+        assert_eq!(
+            shown,
+            "TinyThing: No link to Device
+Car Thing in recovery mode: open Settings to flash it"
+        );
+        let shown = with_guidance(
+            tooltip(ConnectionState::NoLink, AppUpdateProgress::Idle),
+            Some(GuidanceKind::EnterRecoveryMode),
+        );
+        assert_eq!(
+            shown,
+            "TinyThing: No link to Device
+Car Thing found: open Settings to put it into recovery mode"
+        );
+    }
+
+    #[test]
+    fn a_tooltip_with_guidance_fits_the_127_characters_windows_shows() {
+        let versions = SoftwareVersion::new(255, 255, 255);
+        let updating = AppUpdateProgress::Sending {
+            version: versions,
+            percent: Percent::new(100).unwrap(),
+        };
+        let states = [
+            ConnectionState::NoLink,
+            ConnectionState::Link(LinkReason::Attempting),
+            ConnectionState::Connected,
+        ];
+        for state in states {
+            for progress in [AppUpdateProgress::Idle, updating] {
+                for kind in [GuidanceKind::EnterRecoveryMode, GuidanceKind::Flash] {
+                    let shown = with_guidance(tooltip(state, progress), Some(kind));
+                    assert!(shown.encode_utf16().count() <= 127, "{shown}");
+                }
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 mod fake;
 
-pub use fake::{FakeNotifier, Notification};
+pub use fake::FakeNotifier;
 
 use crate::guidance::{Guidance, GuidanceKind};
 use std::collections::HashMap;
@@ -15,9 +15,11 @@ use tokio::time::Instant;
 pub const QUIET_PERIOD: Duration = Duration::from_secs(300);
 
 /// Shows a notification to the user, behind an interface so the Tray core
-/// runs without a real operating system. Each platform implements it.
+/// runs without a real operating system. Each platform implements it, and the
+/// words are its own: the Tray core only says which kind of guidance to
+/// announce.
 pub trait Notifier: Send + Sync + 'static {
-    fn notify(&self, title: &str, body: &str);
+    fn announce(&self, kind: GuidanceKind);
 }
 
 /// Announces guidance through a [`Notifier`]: once per change of its kind
@@ -45,8 +47,7 @@ impl Announcer {
                             .is_some_and(|at| now.duration_since(*at) < QUIET_PERIOD);
                         if !quiet {
                             announced.insert(kind, now);
-                            let (title, body) = words(kind);
-                            notifier.notify(title, body);
+                            notifier.announce(kind);
                         }
                     }
                 }
@@ -62,20 +63,5 @@ impl Announcer {
 impl Drop for Announcer {
     fn drop(&mut self) {
         self.task.abort();
-    }
-}
-
-/// The notification of a kind of guidance. Short: the Tray app's window and
-/// tooltip carry the details.
-fn words(kind: GuidanceKind) -> (&'static str, &'static str) {
-    match kind {
-        GuidanceKind::EnterRecoveryMode => (
-            "Car Thing found",
-            "It runs other firmware. Open TinyThing to put it into recovery mode.",
-        ),
-        GuidanceKind::Flash => (
-            "Car Thing in recovery mode",
-            "Open TinyThing to see how to flash it.",
-        ),
     }
 }
