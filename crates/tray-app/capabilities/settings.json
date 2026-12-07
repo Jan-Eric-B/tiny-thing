@@ -9,6 +9,7 @@
     "allow-set-autostart",
     "allow-settings",
     "allow-set-device-settings",
+    "allow-preview-device-settings",
     "allow-watch-status"
   ]
 }

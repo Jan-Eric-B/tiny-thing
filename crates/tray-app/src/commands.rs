@@ -119,6 +119,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         set_autostart,
         settings,
         set_device_settings,
+        preview_device_settings,
         watch_status,
     ]
 }
@@ -200,6 +201,18 @@ pub async fn set_device_settings(
         )));
     }
     Ok(views::settings_view(&settings))
+}
+
+/// Applies `settings` to the Device without saving them, for a slider that is
+/// being dragged; the settings window saves with `set_device_settings` when
+/// the slider is let go.
+#[tauri::command]
+pub async fn preview_device_settings(
+    store: State<'_, SettingsStore>,
+    settings: SettingsView,
+) -> Result<(), CommandError> {
+    store.preview(views::device_settings(settings)?);
+    Ok(())
 }
 
 /// Sends the current state of the connection to the Device through

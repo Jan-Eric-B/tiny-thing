@@ -10,5 +10,6 @@ pub const COMMANDS: &[&str] = &[
     "set_autostart",
     "settings",
     "set_device_settings",
+    "preview_device_settings",
     "watch_status",
 ];

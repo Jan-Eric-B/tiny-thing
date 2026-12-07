@@ -4,6 +4,7 @@
     autostart,
     saveDiagnostics,
     setAutostart,
+    previewDeviceSettings,
     setDeviceSettings,
     settings as loadSettings,
     watchStatus,
@@ -87,18 +88,47 @@
     }
   }
 
+  /** The settings as they are sent, minutes whole and within range. */
+  function snapshot(): Settings | null {
+    if (!settings) return null;
+    const sent = $state.snapshot(settings);
+    sent.dimWhenIdle.afterMinutes = wholeMinutes(sent.dimWhenIdle.afterMinutes, DIM_DELAY_MINUTES);
+    sent.screenOff.afterMinutes = wholeMinutes(sent.screenOff.afterMinutes, SCREEN_OFF_DELAY_MINUTES);
+    return sent;
+  }
+
+  // The previews sent so far, one after the other, so none overtakes the
+  // save that ends the drag.
+  let previews: Promise<unknown> = Promise.resolve();
+
   /**
-   * Applies the settings at once (on change, never while a slider is being
-   * dragged). The Tray app answers with them in range.
+   * Applies the settings to the Device while a slider is dragged, without
+   * saving (a slider reports a new value only when it moves a step). The Tray
+   * app sends the Device only the latest of quick previews; `apply` on release
+   * saves the final value.
+   */
+  function preview() {
+    // After `tick`, the slider's binding has updated `settings`.
+    previews = previews
+      .then(tick)
+      .then(() => {
+        const sent = snapshot();
+        return sent && previewDeviceSettings(sent);
+      })
+      .catch((failure) => (error = describe(failure)));
+  }
+
+  /**
+   * Applies and saves the settings at once (on change: a checkbox, or a slider
+   * let go). The Tray app answers with them in range.
    */
   async function apply() {
     // A checkbox's own binding may not have updated `settings` yet.
     await tick();
-    if (!settings) return;
+    await previews;
+    const sent = snapshot();
+    if (!sent) return;
     error = null;
-    const sent = $state.snapshot(settings);
-    sent.dimWhenIdle.afterMinutes = wholeMinutes(sent.dimWhenIdle.afterMinutes, DIM_DELAY_MINUTES);
-    sent.screenOff.afterMinutes = wholeMinutes(sent.screenOff.afterMinutes, SCREEN_OFF_DELAY_MINUTES);
     try {
       adoptCorrections(sent, await setDeviceSettings(sent));
     } catch (failure) {
@@ -177,6 +207,7 @@
             max={BRIGHTNESS.max}
             step={BRIGHTNESS.step}
             bind:value={settings.brightnessPercent}
+            oninput={preview}
             onchange={apply}
           />
           <output for="brightness">{settings.brightnessPercent}%</output>
@@ -213,6 +244,7 @@
               step={BRIGHTNESS.step}
               disabled={!settings.dimWhenIdle.enabled}
               bind:value={settings.dimWhenIdle.brightnessPercent}
+              oninput={preview}
               onchange={apply}
             />
             <output for="dim-brightness">{settings.dimWhenIdle.brightnessPercent}%</output>

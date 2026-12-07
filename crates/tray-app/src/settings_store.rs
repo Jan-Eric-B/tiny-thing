@@ -42,6 +42,15 @@ impl SettingsStore {
         *self.live.borrow()
     }
 
+    /// Applies `settings` to the Device without saving them: for a slider
+    /// that is still being dragged. The connection sends only the latest
+    /// value, so quick previews are coalesced on the way to the Device. The
+    /// final [`apply`](Self::apply) of the drag saves.
+    pub fn preview(&self, settings: DeviceSettings) {
+        let _applying = self.applying.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live.send_replace(settings);
+    }
+
     /// Applies `settings` to the Device, then saves them. A failure to save
     /// does not undo the change: the Device keeps the new settings until the
     /// Tray app quits, and the error says they will not survive that.
@@ -115,6 +124,24 @@ mod tests {
         store.apply(changed()).unwrap();
         assert_eq!(store.current(), changed());
         assert_eq!(*connection.device_settings().borrow(), changed());
+    }
+
+    #[test]
+    fn a_preview_reaches_the_device_without_touching_the_file() {
+        let folder = Folder::new("preview");
+        let (store, connection) = SettingsStore::open(folder.file(), device());
+        for percent in [90, 80, 70] {
+            let settings = DeviceSettings {
+                brightness: Brightness::new(percent).unwrap(),
+                ..DeviceSettings::default()
+            };
+            store.preview(settings);
+            assert_eq!(*connection.device_settings().borrow(), settings);
+        }
+        assert!(!folder.0.join("config").exists());
+
+        store.apply(changed()).unwrap();
+        assert_eq!(folder.file().load(), changed());
     }
 
     #[test]

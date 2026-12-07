@@ -28,6 +28,11 @@ export function setDeviceSettings(settings: Settings): Promise<Settings> {
   return invoke<Settings>('set_device_settings', { settings });
 }
 
+/** Applies the settings to the Device without saving them (a slider being dragged). */
+export function previewDeviceSettings(settings: Settings): Promise<void> {
+  return invoke<void>('preview_device_settings', { settings });
+}
+
 /**
  * Calls `onStatus` with the current status at once and with every change
  * after it. The command ends when the window closes.
