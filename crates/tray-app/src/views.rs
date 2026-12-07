@@ -3,6 +3,7 @@
 
 use protocol::{BrightnessError, MinutesError};
 use serde::{Deserialize, Serialize};
+use tray_core::app_update::AppUpdateProgress;
 use tray_core::settings::{
     Brightness, DeviceSettings, DimDelay, DimWhenIdle, ScreenOff, ScreenOffDelay,
 };
@@ -60,6 +61,9 @@ pub struct DeviceInfoView {
     pub os_version: Option<String>,
     /// The Slot the Device booted from.
     pub slot: Option<String>,
+    /// What to say about the last App update when it failed ("App update to
+    /// 0.3.0 failed, kept 0.2.0"); `None` when there is nothing to say.
+    pub app_update: Option<String>,
 }
 
 /// Everything the settings window shows about the Device, live.
@@ -77,17 +81,39 @@ impl From<&DeviceInfo> for DeviceInfoView {
             app_version: info.status.app_version.map(|version| version.to_string()),
             os_version: info.status.update.os.map(|os| os.version.to_string()),
             slot: info.status.update.slot.map(|slot| slot.to_string()),
+            app_update: None,
         }
     }
 }
 
+/// The Device info line about the App update `progress`: only a failed one
+/// has something to say, which version the Device kept when it can tell.
+fn app_update_line(progress: AppUpdateProgress) -> Option<String> {
+    let AppUpdateProgress::Failed { version, kept, .. } = progress else {
+        return None;
+    };
+    Some(match kept {
+        Some(kept) => format!("App update to {version} failed, kept {kept}"),
+        None => format!("App update to {version} failed"),
+    })
+}
+
 impl StatusView {
-    /// The status while the connection is in `state` and the Device has
-    /// reported `device` (`None` without a session: nothing is known then).
-    pub fn from_connection(state: ConnectionState, device: Option<&DeviceInfo>) -> Self {
+    /// The status while the connection is in `state`, the Device has
+    /// reported `device` (`None` without a session: nothing is known then)
+    /// and the App update is at `progress` (not shown without a link).
+    pub fn from_connection(
+        state: ConnectionState,
+        device: Option<&DeviceInfo>,
+        progress: AppUpdateProgress,
+    ) -> Self {
+        let mut device = device.map(DeviceInfoView::from).unwrap_or_default();
+        if state != ConnectionState::NoLink {
+            device.app_update = app_update_line(progress);
+        }
         Self {
             connection: state.into(),
-            device: device.map(DeviceInfoView::from).unwrap_or_default(),
+            device,
         }
     }
 }
@@ -220,7 +246,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use protocol::{ProtocolVersion, RollbackReason, SoftwareVersion};
     use tray_core::LinkReason;
+    use tray_core::app_update::UpdateFailure;
 
     fn with_brightness(percent: u8) -> SettingsView {
         SettingsView {
@@ -247,12 +275,15 @@ mod tests {
 
     #[test]
     fn status_serializes_in_camel_case_with_unknown_device_info_as_null() {
-        let json =
-            serde_json::to_string(&StatusView::from_connection(ConnectionState::NoLink, None))
-                .expect("a status serializes");
+        let json = serde_json::to_string(&StatusView::from_connection(
+            ConnectionState::NoLink,
+            None,
+            AppUpdateProgress::Idle,
+        ))
+        .expect("a status serializes");
         assert_eq!(
             json,
-            r#"{"connection":"noLink","device":{"daemonVersion":null,"appVersion":null,"osVersion":null,"slot":null}}"#
+            r#"{"connection":"noLink","device":{"daemonVersion":null,"appVersion":null,"osVersion":null,"slot":null,"appUpdate":null}}"#
         );
     }
 
@@ -393,7 +424,7 @@ mod tests {
 
     #[test]
     fn what_the_device_reported_shows_in_the_status() {
-        use protocol::{DeviceStatus, Slot, SoftwareVersion};
+        use protocol::{DeviceStatus, Slot};
         let info = DeviceInfo {
             daemon_version: SoftwareVersion::new(0, 3, 1),
             status: DeviceStatus {
@@ -404,11 +435,81 @@ mod tests {
                 },
             },
         };
-        let status = StatusView::from_connection(ConnectionState::Connected, Some(&info));
+        let status = StatusView::from_connection(
+            ConnectionState::Connected,
+            Some(&info),
+            AppUpdateProgress::Idle,
+        );
         assert_eq!(status.connection, ConnectionView::Connected);
         assert_eq!(status.device.daemon_version.as_deref(), Some("0.3.1"));
         assert_eq!(status.device.app_version.as_deref(), Some("0.3.2"));
         assert_eq!(status.device.os_version, None);
         assert_eq!(status.device.slot.as_deref(), Some("B"));
+        assert_eq!(status.device.app_update, None);
+    }
+
+    fn failed(kept: Option<SoftwareVersion>) -> AppUpdateProgress {
+        AppUpdateProgress::Failed {
+            version: SoftwareVersion::new(0, 3, 0),
+            kept,
+            reason: UpdateFailure::RolledBack(RollbackReason::Crashed),
+        }
+    }
+
+    fn app_update_shown(state: ConnectionState, progress: AppUpdateProgress) -> Option<String> {
+        StatusView::from_connection(state, None, progress)
+            .device
+            .app_update
+    }
+
+    #[test]
+    fn a_failed_app_update_says_which_device_app_was_kept() {
+        assert_eq!(
+            app_update_shown(
+                ConnectionState::Connected,
+                failed(Some(SoftwareVersion::new(0, 2, 0)))
+            )
+            .as_deref(),
+            Some("App update to 0.3.0 failed, kept 0.2.0")
+        );
+    }
+
+    #[test]
+    fn a_failed_app_update_of_a_device_that_cannot_tell_its_device_app_says_only_that_it_failed() {
+        assert_eq!(
+            app_update_shown(ConnectionState::Connected, failed(None)).as_deref(),
+            Some("App update to 0.3.0 failed")
+        );
+    }
+
+    #[test]
+    fn the_failure_shows_over_the_update_channel_too() {
+        let state = ConnectionState::Link(LinkReason::UpdateChannel {
+            device_protocol: ProtocolVersion(99),
+            device_version: SoftwareVersion::new(9, 0, 0),
+        });
+        assert!(app_update_shown(state, failed(None)).is_some());
+    }
+
+    #[test]
+    fn an_app_update_that_did_not_fail_has_no_line() {
+        let sending = AppUpdateProgress::Sending {
+            version: SoftwareVersion::new(0, 3, 0),
+            percent: protocol::Percent::MIN,
+        };
+        let done = AppUpdateProgress::Done {
+            version: SoftwareVersion::new(0, 3, 0),
+        };
+        for progress in [AppUpdateProgress::Idle, sending, done] {
+            assert_eq!(app_update_shown(ConnectionState::Connected, progress), None);
+        }
+    }
+
+    #[test]
+    fn without_a_link_nothing_is_said_about_the_app_update() {
+        assert_eq!(
+            app_update_shown(ConnectionState::NoLink, failed(None)),
+            None
+        );
     }
 }

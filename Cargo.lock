@@ -7382,6 +7382,7 @@ dependencies = [
 name = "tray-app"
 version = "0.1.0"
 dependencies = [
+ "app-package",
  "clap",
  "image",
  "protocol",

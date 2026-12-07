@@ -10,6 +10,8 @@ export interface DeviceInfo {
   osVersion: string | null;
   /** The Slot the Device booted from. */
   slot: string | null;
+  /** What to say about the last App update when it failed ("App update to 0.3.0 failed, kept 0.2.0"); null when nothing. */
+  appUpdate: string | null;
 }
 
 export interface Status {

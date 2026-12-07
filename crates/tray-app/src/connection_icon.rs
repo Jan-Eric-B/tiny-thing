@@ -1,7 +1,8 @@
 //! How the tray icon and its tooltip show the state of the connection to the
 //! Device. Pure, so it is tested without Tauri.
 
-use tray_core::ConnectionState;
+use tray_core::app_update::AppUpdateProgress;
+use tray_core::{ConnectionState, LinkReason};
 
 /// How much of its opacity the icon keeps in No link, in 256ths.
 const NO_LINK_OPACITY: u16 = 96;
@@ -9,14 +10,27 @@ const NO_LINK_OPACITY: u16 = 96;
 /// What every tooltip starts with.
 const APP_NAME: &str = "TinyThing";
 
-/// The tooltip for `state`.
-pub fn tooltip(state: ConnectionState) -> String {
-    let state = match state {
-        ConnectionState::NoLink => "No link to Device",
-        ConnectionState::Link(_) => "Link, connecting to Device",
-        ConnectionState::Connected => "Connected to Device",
+/// The tooltip for `state` and the App update `progress`: an App update under
+/// way shows in place of the state, except without a link (the progress may
+/// be a moment behind a connection that just ended).
+pub fn tooltip(state: ConnectionState, progress: AppUpdateProgress) -> String {
+    let shown = match (state, progress) {
+        (ConnectionState::NoLink, _) => "No link to Device".to_owned(),
+        (_, AppUpdateProgress::Sending { version, percent }) => {
+            format!("Updating Device app to {version} ({} %)", percent.get())
+        }
+        (_, AppUpdateProgress::Checking { .. }) => "Checking new Device app".to_owned(),
+        (ConnectionState::Link(LinkReason::Attempting), _) => {
+            "Link, connecting to Device".to_owned()
+        }
+        // No session will start (the Device runs another protocol version);
+        // only a Device update gets through.
+        (ConnectionState::Link(LinkReason::UpdateChannel { .. }), _) => {
+            "Link, Device runs another version, updates only".to_owned()
+        }
+        (ConnectionState::Connected, _) => "Connected to Device".to_owned(),
     };
-    format!("{APP_NAME}: {state}")
+    format!("{APP_NAME}: {shown}")
 }
 
 /// The tooltip once forwarding to the Device has stopped for `reason`, which
@@ -56,8 +70,11 @@ fn luma(r: u8, g: u8, b: u8) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
-    use tray_core::LinkReason;
+    use protocol::{Percent, ProtocolVersion, RollbackReason, SoftwareVersion};
+    use tray_core::app_update::UpdateFailure;
 
     /// A teal pixel, a dark gray one and a transparent red one.
     const PIXELS: [u8; 12] = [0, 160, 150, 255, 40, 40, 40, 255, 255, 0, 0, 0];
@@ -107,17 +124,100 @@ mod tests {
 
     #[test]
     fn each_state_has_a_tooltip_of_its_own_in_the_glossary_terms() {
+        let idle = AppUpdateProgress::Idle;
         assert_eq!(
-            tooltip(ConnectionState::NoLink),
+            tooltip(ConnectionState::NoLink, idle),
             "TinyThing: No link to Device"
         );
         assert_eq!(
-            tooltip(ConnectionState::Link(LinkReason::Attempting)),
+            tooltip(ConnectionState::Link(LinkReason::Attempting), idle),
             "TinyThing: Link, connecting to Device"
         );
         assert_eq!(
-            tooltip(ConnectionState::Connected),
+            tooltip(ConnectionState::Connected, idle),
             "TinyThing: Connected to Device"
+        );
+    }
+
+    #[test]
+    fn a_link_that_carries_only_the_update_channel_says_so() {
+        // Not "connecting": the Device speaks another protocol version and no
+        // session will start, but the Device app can be updated.
+        let state = ConnectionState::Link(LinkReason::UpdateChannel {
+            device_protocol: ProtocolVersion(99),
+            device_version: SoftwareVersion::new(9, 0, 0),
+        });
+        assert_eq!(
+            tooltip(state, AppUpdateProgress::Idle),
+            "TinyThing: Link, Device runs another version, updates only"
+        );
+    }
+
+    #[test]
+    fn an_app_update_being_sent_shows_its_version_and_percentage() {
+        let sending = AppUpdateProgress::Sending {
+            version: SoftwareVersion::new(0, 3, 0),
+            percent: Percent::new(45).unwrap(),
+        };
+        assert_eq!(
+            tooltip(ConnectionState::Connected, sending),
+            "TinyThing: Updating Device app to 0.3.0 (45 %)"
+        );
+    }
+
+    #[test]
+    fn a_device_app_on_trial_is_being_checked() {
+        let checking = AppUpdateProgress::Checking {
+            version: SoftwareVersion::new(0, 3, 0),
+        };
+        assert_eq!(
+            tooltip(ConnectionState::Connected, checking),
+            "TinyThing: Checking new Device app"
+        );
+    }
+
+    #[test]
+    fn an_app_update_shows_over_either_kind_of_link_with_a_session_or_without() {
+        let checking = AppUpdateProgress::Checking {
+            version: SoftwareVersion::new(0, 3, 0),
+        };
+        let update_channel = ConnectionState::Link(LinkReason::UpdateChannel {
+            device_protocol: ProtocolVersion(99),
+            device_version: SoftwareVersion::new(9, 0, 0),
+        });
+        assert_eq!(
+            tooltip(update_channel, checking),
+            "TinyThing: Checking new Device app"
+        );
+    }
+
+    #[test]
+    fn an_app_update_that_is_over_or_failed_leaves_the_tooltip_to_the_state() {
+        let done = AppUpdateProgress::Done {
+            version: SoftwareVersion::new(0, 3, 0),
+        };
+        let failed = AppUpdateProgress::Failed {
+            version: SoftwareVersion::new(0, 3, 0),
+            kept: Some(SoftwareVersion::new(0, 2, 0)),
+            reason: UpdateFailure::RolledBack(RollbackReason::Crashed),
+        };
+        for progress in [done, failed] {
+            assert_eq!(
+                tooltip(ConnectionState::Connected, progress),
+                "TinyThing: Connected to Device"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_link_there_is_no_app_update_to_show() {
+        // The connection ended mid-update: the progress may be a moment behind.
+        let checking = AppUpdateProgress::Checking {
+            version: SoftwareVersion::new(0, 3, 0),
+        };
+        assert_eq!(
+            tooltip(ConnectionState::NoLink, checking),
+            "TinyThing: No link to Device"
         );
     }
 

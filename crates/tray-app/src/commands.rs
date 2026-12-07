@@ -10,6 +10,7 @@ use serde::{Serialize, Serializer};
 use std::fmt::Display;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
 use tauri::ipc::Channel;
@@ -17,15 +18,18 @@ use tauri::{AppHandle, State, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{Notify, oneshot, watch};
+use tray_core::app_update::AppUpdateProgress;
 use tray_core::diagnostics::default_archive_name;
 use tray_core::{ConnectionState, DeviceInfo};
 
 /// What the settings window shows live: the state of the connection to the
-/// Device and what the Device reported about itself, for [`watch_status`].
-#[derive(Debug)]
+/// Device, what the Device reported about itself and how far the App update
+/// has got, for [`watch_status`].
+#[derive(Debug, Clone)]
 pub struct StatusWatch {
     pub state: watch::Receiver<ConnectionState>,
     pub device: watch::Receiver<Option<DeviceInfo>>,
+    pub app_update: watch::Receiver<AppUpdateProgress>,
 }
 
 /// Why a command failed, as the settings window shows it.
@@ -45,14 +49,25 @@ impl Serialize for CommandError {
 }
 
 /// The arguments the Tray app is started with at login: `--device` when the
-/// Tray app runs with a Device address other than the default, so the
-/// autostart entry keeps it.
-pub fn autostart_args(device: SocketAddr, default_device: SocketAddr) -> Vec<String> {
-    if device == default_device {
-        Vec::new()
-    } else {
-        vec!["--device".to_owned(), device.to_string()]
+/// Tray app runs with a Device address other than the default, and
+/// `--device-app-package` when it was given a Device app package, so the
+/// autostart entry keeps them.
+pub fn autostart_args(
+    device: SocketAddr,
+    default_device: SocketAddr,
+    device_app_package: Option<&Path>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if device != default_device {
+        args.extend(["--device".to_owned(), device.to_string()]);
     }
+    if let Some(package) = device_app_package {
+        args.extend([
+            "--device-app-package".to_owned(),
+            package.display().to_string(),
+        ]);
+    }
+    args
 }
 
 /// The handler of the settings window's commands.
@@ -166,8 +181,7 @@ pub async fn watch_status(
         }
     });
     stream_status(
-        status.state.clone(),
-        status.device.clone(),
+        status.inner().clone(),
         |status| on_status.send(status).is_ok(),
         destroyed.notified(),
     )
@@ -175,30 +189,39 @@ pub async fn watch_status(
     Ok(())
 }
 
-/// Calls `send` with the status for the current connection state and Device
-/// info and for each change of either, until `send` returns false, `gone` completes or the
-/// connection is gone.
+/// Calls `send` with the status for the current connection state, Device
+/// info and App update progress and for each change of any of them, until
+/// `send` returns false, `gone` completes or the connection is gone.
 async fn stream_status(
-    mut state: watch::Receiver<ConnectionState>,
-    mut device: watch::Receiver<Option<DeviceInfo>>,
+    mut watch: StatusWatch,
     mut send: impl FnMut(StatusView) -> bool,
     gone: impl Future<Output = ()>,
 ) {
     let mut gone = pin!(gone);
     loop {
-        let current = *state.borrow_and_update();
-        let info = device.borrow_and_update().clone();
-        if !send(StatusView::from_connection(current, info.as_ref())) {
+        let current = *watch.state.borrow_and_update();
+        let info = watch.device.borrow_and_update().clone();
+        let progress = *watch.app_update.borrow_and_update();
+        if !send(StatusView::from_connection(
+            current,
+            info.as_ref(),
+            progress,
+        )) {
             return;
         }
         tokio::select! {
             () = &mut gone => return,
-            changed = state.changed() => {
+            changed = watch.state.changed() => {
                 if changed.is_err() {
                     return;
                 }
             }
-            changed = device.changed() => {
+            changed = watch.device.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            changed = watch.app_update.changed() => {
                 if changed.is_err() {
                     return;
                 }
@@ -218,6 +241,21 @@ mod tests {
     use tokio::sync::oneshot;
     use tray_core::LinkReason;
 
+    /// What a connection shows, with the App update progress kept at `Idle`
+    /// by the returned sender.
+    fn watching(
+        state: watch::Receiver<ConnectionState>,
+        device: watch::Receiver<Option<DeviceInfo>>,
+    ) -> (StatusWatch, watch::Sender<AppUpdateProgress>) {
+        let progress = watch::Sender::new(AppUpdateProgress::Idle);
+        let watch = StatusWatch {
+            state,
+            device,
+            app_update: progress.subscribe(),
+        };
+        (watch, progress)
+    }
+
     fn addr(text: &str) -> SocketAddr {
         text.parse().expect("a socket address")
     }
@@ -225,13 +263,13 @@ mod tests {
     #[test]
     fn the_default_device_adds_no_autostart_arguments() {
         let default = addr("127.0.0.1:7000");
-        assert!(autostart_args(default, default).is_empty());
+        assert!(autostart_args(default, default, None).is_empty());
     }
 
     #[test]
     fn another_device_is_kept_in_the_autostart_arguments() {
         assert_eq!(
-            autostart_args(addr("192.168.7.2:7000"), addr("127.0.0.1:7000")),
+            autostart_args(addr("192.168.7.2:7000"), addr("127.0.0.1:7000"), None),
             ["--device", "192.168.7.2:7000"]
         );
     }
@@ -241,10 +279,10 @@ mod tests {
         let (sender, receiver) = watch::channel(ConnectionState::NoLink);
         let (_info, info_receiver) = watch::channel(None);
         let (_keep, gone) = oneshot::channel::<()>();
+        let (watch, _progress) = watching(receiver, info_receiver);
         let seen = RefCell::new(Vec::new());
         let streaming = stream_status(
-            receiver,
-            info_receiver,
+            watch,
             |status| {
                 seen.borrow_mut().push(status.connection);
                 true
@@ -289,10 +327,10 @@ mod tests {
         let (state_sender, state) = watch::channel(ConnectionState::Connected);
         let (device_sender, device) = watch::channel(Some(info(None)));
         let (_keep, gone) = oneshot::channel::<()>();
+        let (watch, _progress) = watching(state, device);
         let seen = RefCell::new(Vec::new());
         let streaming = stream_status(
-            state,
-            device,
+            watch,
             |status| {
                 seen.borrow_mut()
                     .push((status.connection, status.device.app_version));
@@ -319,15 +357,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_streams_a_failed_app_update_when_it_is_reported() {
+        use protocol::SoftwareVersion;
+        use tray_core::app_update::UpdateFailure;
+        let (_state_sender, state) = watch::channel(ConnectionState::Connected);
+        let (_device_sender, device) = watch::channel(None);
+        let (watch, progress) = watching(state, device);
+        let (_keep, gone) = oneshot::channel::<()>();
+        let seen = RefCell::new(Vec::new());
+        let streaming = stream_status(
+            watch,
+            |status| {
+                seen.borrow_mut().push(status.device.app_update);
+                true
+            },
+            async {
+                gone.await.ok();
+            },
+        );
+        let changing = async {
+            tokio::task::yield_now().await;
+            progress.send_replace(AppUpdateProgress::Failed {
+                version: SoftwareVersion::new(0, 3, 0),
+                kept: Some(SoftwareVersion::new(0, 2, 0)),
+                reason: UpdateFailure::RolledBack(protocol::RollbackReason::Crashed),
+            });
+            tokio::task::yield_now().await;
+            drop(progress);
+        };
+        tokio::join!(streaming, changing);
+        assert_eq!(
+            *seen.borrow(),
+            [
+                None,
+                Some("App update to 0.3.0 failed, kept 0.2.0".to_owned())
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn status_stops_when_the_window_is_gone() {
         // The sender stays alive: only the window being gone ends the stream.
         let (_sender, receiver) = watch::channel(ConnectionState::Connected);
         let (_info, info_receiver) = watch::channel(None);
         let (window_gone, gone) = oneshot::channel::<()>();
+        let (watch, _progress) = watching(receiver, info_receiver);
         let sent = RefCell::new(0);
         let streaming = stream_status(
-            receiver,
-            info_receiver,
+            watch,
             |_| {
                 *sent.borrow_mut() += 1;
                 true
@@ -348,10 +425,10 @@ mod tests {
     async fn status_stops_when_sending_fails() {
         let (_sender, receiver) = watch::channel(ConnectionState::Connected);
         let (_info, info_receiver) = watch::channel(None);
+        let (watch, _progress) = watching(receiver, info_receiver);
         let mut calls = 0;
         stream_status(
-            receiver,
-            info_receiver,
+            watch,
             |_| {
                 calls += 1;
                 false

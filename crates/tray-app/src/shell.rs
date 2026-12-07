@@ -7,8 +7,9 @@ use crate::commands::{self, StatusWatch};
 use crate::diagnostics::DiagnosticsSource;
 use crate::forwarding::{Stopped, forward_to_device};
 use crate::settings_store::SettingsStore;
-use crate::{connection_icon, logging, settings_window};
+use crate::{bundled_app, connection_icon, logging, settings_window};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Duration;
 use tauri::async_runtime::{self, JoinHandle};
 use tauri::image::Image;
@@ -16,8 +17,9 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{App, AppHandle, Manager, RunEvent};
 use tokio::sync::{oneshot, watch};
-use tray_core::ConnectionState;
+use tray_core::app_update::AppUpdateProgress;
 use tray_core::settings::SettingsFile;
+use tray_core::{Connection, ConnectionState};
 
 const SETTINGS: &str = "settings";
 const QUIT: &str = "quit";
@@ -45,11 +47,23 @@ pub enum ShellError {
 /// The tray icon follows the connection to the Device. When forwarding stops
 /// before Quit, the icon shows No link and the tooltip says why: the Tray app
 /// has no window, and a release build no console.
-pub fn run(device: SocketAddr, default_device: SocketAddr) -> Result<i32, ShellError> {
+///
+/// `device_app_package` is the Device app package `--device-app-package` names
+/// (`None`: the one next to the executable, if there is one; without a
+/// package no App update is sent).
+pub fn run(
+    device: SocketAddr,
+    default_device: SocketAddr,
+    device_app_package: Option<&Path>,
+) -> Result<i32, ShellError> {
     let app = tauri::Builder::default()
         .plugin(
             tauri_plugin_autostart::Builder::new()
-                .args(commands::autostart_args(device, default_device))
+                .args(commands::autostart_args(
+                    device,
+                    default_device,
+                    device_app_package,
+                ))
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
@@ -64,10 +78,13 @@ pub fn run(device: SocketAddr, default_device: SocketAddr) -> Result<i32, ShellE
     // once the app is built.
     let settings_file = SettingsFile::new(app.path().app_config_dir()?.join("settings.json"));
     let (store, connection) = SettingsStore::open(settings_file, device);
+    let connection = with_bundled_app(connection, device_app_package);
     let state = connection.state();
+    let app_update = connection.app_update();
     app.manage(StatusWatch {
         state: state.clone(),
         device: connection.device_info(),
+        app_update: app_update.clone(),
     });
     app.manage(DiagnosticsSource {
         device: connection.log_requester(),
@@ -81,8 +98,12 @@ pub fn run(device: SocketAddr, default_device: SocketAddr) -> Result<i32, ShellE
         .ok_or(ShellError::NoAppIcon)?;
     let first = *state.borrow();
     let tray_icon = add_tray_icon(&app, &app_icon, first)?;
-    let showing_state =
-        async_runtime::spawn(show_state(state, tray_icon.clone(), app_icon.clone()));
+    let showing_state = async_runtime::spawn(show_state(
+        state,
+        app_update,
+        tray_icon.clone(),
+        app_icon.clone(),
+    ));
     let (quit, quit_requested) = oneshot::channel::<()>();
     let forwarding = async_runtime::spawn(forward_to_device(connection, quit_requested));
     let shown = async_runtime::spawn(show_when_stopped(
@@ -113,6 +134,18 @@ pub fn run(device: SocketAddr, default_device: SocketAddr) -> Result<i32, ShellE
     Ok(exit_code)
 }
 
+/// `connection` that sends the Device app package it finds ([`bundled_app`])
+/// to a Device that runs another Device app; unchanged, with a line in the
+/// log, when there is none.
+fn with_bundled_app(connection: Connection, given: Option<&Path>) -> Connection {
+    let executable = std::env::current_exe().ok();
+    let path = bundled_app::path(given, executable.as_deref());
+    match bundled_app::load(path.as_deref()) {
+        Some(bundled) => connection.with_device_app(bundled),
+        None => connection,
+    }
+}
+
 fn add_tray_icon(
     app: &App,
     app_icon: &Image<'_>,
@@ -123,7 +156,7 @@ fn add_tray_icon(
     let menu = Menu::with_items(app, &[&settings, &quit])?;
     TrayIconBuilder::with_id("tiny-thing")
         .icon(state_icon(app_icon, state))
-        .tooltip(connection_icon::tooltip(state))
+        .tooltip(connection_icon::tooltip(state, AppUpdateProgress::Idle))
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app: &AppHandle, event| match event.id().as_ref() {
@@ -140,22 +173,35 @@ fn state_icon(app_icon: &Image<'_>, state: ConnectionState) -> Image<'static> {
     Image::new_owned(pixels, app_icon.width(), app_icon.height())
 }
 
-/// Shows each state of the connection in the tray icon and its tooltip,
-/// until the connection is gone.
+/// Shows each state of the connection in the tray icon and its tooltip, and
+/// how far an App update has got in the tooltip, until the connection is
+/// gone.
 async fn show_state(
     mut state: watch::Receiver<ConnectionState>,
+    mut app_update: watch::Receiver<AppUpdateProgress>,
     tray_icon: TrayIcon,
     app_icon: Image<'static>,
 ) {
+    let mut shown_icon = None;
     loop {
         let current = *state.borrow_and_update();
-        if let Err(error) = tray_icon.set_icon(Some(state_icon(&app_icon, current))) {
-            tracing::warn!(%error, "cannot show the connection state in the tray icon");
+        let progress = *app_update.borrow_and_update();
+        // Only the connection changes the icon; the progress changes often.
+        if shown_icon != Some(current) {
+            shown_icon = Some(current);
+            if let Err(error) = tray_icon.set_icon(Some(state_icon(&app_icon, current))) {
+                tracing::warn!(%error, "cannot show the connection state in the tray icon");
+            }
         }
-        if let Err(error) = tray_icon.set_tooltip(Some(connection_icon::tooltip(current))) {
+        if let Err(error) = tray_icon.set_tooltip(Some(connection_icon::tooltip(current, progress)))
+        {
             tracing::warn!(%error, "cannot show the connection state in the tooltip");
         }
-        if state.changed().await.is_err() {
+        let ended = tokio::select! {
+            changed = state.changed() => changed.is_err(),
+            changed = app_update.changed() => changed.is_err(),
+        };
+        if ended {
             return;
         }
     }

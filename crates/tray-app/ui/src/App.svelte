@@ -148,6 +148,10 @@
         <dt>{label}</dt>
         <dd class:unknown={!value}>{value ?? 'Not reported'}</dd>
       {/each}
+      {#if status?.device.appUpdate}
+        <dt>App update</dt>
+        <dd>{status.device.appUpdate}</dd>
+      {/if}
     </dl>
   </section>
 

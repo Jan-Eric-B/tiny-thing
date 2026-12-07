@@ -5,6 +5,8 @@
 // A release build starts without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod bundled_app;
 #[cfg(all(windows, test))]
 mod command_names;
 #[cfg(windows)]
@@ -52,6 +54,12 @@ struct Args {
     /// always present, instead of the real Device. `--device` wins.
     #[arg(long)]
     simulator: bool,
+
+    /// The Device app package (`app-package pack`) to send to the Device when
+    /// the Device runs another Device app, instead of `device-app.ttapp` next
+    /// to this program. Without a package there, no App update is sent.
+    #[arg(long, value_name = "PATH")]
+    device_app_package: Option<std::path::PathBuf>,
 }
 
 #[cfg(windows)]
@@ -91,7 +99,11 @@ fn main() -> ExitCode {
     // Logging starts inside `shell::run`, once the app's log folder is known.
     let args = Args::parse();
 
-    match shell::run(args.device(), default_device()) {
+    match shell::run(
+        args.device(),
+        default_device(),
+        args.device_app_package.as_deref(),
+    ) {
         Ok(code) => {
             tracing::info!(code, "Tray app quit");
             u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
@@ -150,8 +162,40 @@ mod tests {
     fn the_simulator_is_kept_in_the_autostart_arguments() {
         // The default is the real Device, so the Simulator has to be spelled out.
         assert_eq!(
-            commands::autostart_args(device(&["--simulator"]), default_device()),
+            commands::autostart_args(device(&["--simulator"]), default_device(), None),
             ["--device", "127.0.0.1:47800"]
+        );
+    }
+
+    fn device_app_package(arguments: &[&str]) -> Option<std::path::PathBuf> {
+        Args::try_parse_from(std::iter::once("tray-app").chain(arguments.iter().copied()))
+            .expect("arguments that parse")
+            .device_app_package
+    }
+
+    #[test]
+    fn by_default_no_device_app_package_is_named() {
+        // The file next to the program is looked for instead (`bundled_app`).
+        assert_eq!(device_app_package(&[]), None);
+    }
+
+    #[test]
+    fn a_device_app_package_can_be_named() {
+        assert_eq!(
+            device_app_package(&["--device-app-package", "D:/builds/device-app.ttapp"]),
+            Some(std::path::PathBuf::from("D:/builds/device-app.ttapp"))
+        );
+    }
+
+    #[test]
+    fn a_named_device_app_package_is_kept_in_the_autostart_arguments() {
+        assert_eq!(
+            commands::autostart_args(
+                default_device(),
+                default_device(),
+                Some(std::path::Path::new("D:/builds/device-app.ttapp"))
+            ),
+            ["--device-app-package", "D:/builds/device-app.ttapp"]
         );
     }
 }

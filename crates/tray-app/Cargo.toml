@@ -11,6 +11,9 @@ publish.workspace = true
 # the workspace builds there without Tauri's system libraries (webkit2gtk and
 # friends). The Linux and macOS adapters (v2) lift this gate.
 [target.'cfg(windows)'.dependencies]
+# Only the package error type: telling a missing Device app package from a
+# damaged one. Reading and sending it is the Tray core's.
+app-package.workspace = true
 clap.workspace = true
 protocol.workspace = true
 serde.workspace = true
