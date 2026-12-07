@@ -4,13 +4,13 @@
 
 **Blocked by:** 12
 
-**Status:** in-progress
+**Status:** done
 
-- [ ] Device app package format with a signature over its content
-- [ ] Seam 2 tests (fake file system and fake process supervision): valid package installed and started; package with a bad signature or truncated content refused and the current Device app kept; new Device app crashing on start leads to rollback and a report to the Tray app
-- [ ] Seam 1 test: a version mismatch in the Handshake triggers exactly one App update
-- [ ] Progress of the App update visible in the tray icon tooltip
-- [ ] Verified on the real Device, including a deliberately crashing build
+- [x] Device app package format with a signature over its content
+- [x] Seam 2 tests (fake file system and fake process supervision): valid package installed and started; package with a bad signature or truncated content refused and the current Device app kept; new Device app crashing on start leads to rollback and a report to the Tray app
+- [x] Seam 1 test: a version mismatch in the Handshake triggers exactly one App update
+- [x] Progress of the App update visible in the tray icon tooltip
+- [x] Verified on the real Device, including a deliberately crashing build
 
 ## Comments
 
@@ -33,6 +33,7 @@
   - **Reset to the built-in app** (also resets the remembered failures): `ssh tinything 'systemctl stop tinything-app tinything-daemon && find /opt/tinything -mindepth 1 -delete && systemctl start tinything-daemon tinything-app'`, then `ls -a /opt/tinything` shows the fresh `versions staging state` again once the daemon is up. A Flash does the same (it writes an empty app partition). For step 3 on its own (crash package on top of the built-in app) reset first; the rollback then goes to the built-in copy and the `/proc/.../exe` link is `/usr/lib/tinything/device-app` again.
   - **If it goes wrong:** the Device stays reachable over ssh throughout (the daemon is not touched). A Device app that will not come back: reset as above. Tray log: `%LOCALAPPDATA%\io.github.jan-eric-b.tiny-thing\logs`.
   - Not covered by these packages: a crash after connecting (reason "crashed", at once) and a hang; Seam 2 tests cover both.
+- 2026-12-07, P8 passed on the real Device (image from 2026-12-07 13:54, Tray app from main at 724a81f): 1. the good package installed, the new app drew its first frame within a second and was kept after 30 s (`current` -> `versions/c386b08648368ec0`); 2. the same package again sent nothing; 3. the crash package was installed, never connected and was rolled back after exactly 60 s, the bad version deleted, Settings "App update to 0.1.0 failed (never showed up), kept 0.1.0"; 4. the crash package again sent nothing. Found on the way: no toast for a failed App update (as designed: tooltip and Settings only), screen noise left after the rollback (ticket 29), two Tray apps taking the connection from each other (ticket 27). Closed.
 
 ## Plan (2026-12-06, planner Opus high, read-only)
 
