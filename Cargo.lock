@@ -7768,6 +7768,7 @@ dependencies = [
  "app-package",
  "clap",
  "image",
+ "os-package",
  "protocol",
  "serde",
  "serde_json",

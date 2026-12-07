@@ -15,6 +15,9 @@ publish.workspace = true
 # damaged one. Reading and sending it is the Tray core's.
 app-package.workspace = true
 clap.workspace = true
+# Only the package error type: telling a missing TinyThing OS package from a
+# damaged one. Reading and sending it is the Tray core's.
+os-package.workspace = true
 protocol.workspace = true
 serde.workspace = true
 # The release manifest of a pending update (the self-update sidecar).

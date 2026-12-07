@@ -2,10 +2,11 @@
 //! commands. Pure, so they are tested without a window.
 
 use crate::guidance_words::{GuidanceView, not_seen_hint};
-use protocol::{BrightnessError, MinutesError, RefusedReason, RollbackReason};
+use protocol::{BrightnessError, FallbackReason, MinutesError, RefusedReason, RollbackReason};
 use serde::{Deserialize, Serialize};
 use tray_core::app_update::{AppUpdateProgress, UpdateFailure};
 use tray_core::guidance::Guidance;
+use tray_core::os_update::{OsUpdateFailure, OsUpdateProgress};
 use tray_core::settings::{
     Brightness, DeviceSettings, DimDelay, DimWhenIdle, ScreenOff, ScreenOffDelay,
 };
@@ -68,6 +69,10 @@ pub struct DeviceInfoView {
     /// 0.3.0 failed (crashed), kept 0.2.0"); `None` when there is nothing to
     /// say.
     pub app_update: Option<String>,
+    /// What to say about the last OS update when it failed ("OS update to
+    /// 0.3.0 failed (did not start three times), kept 0.2.0"); `None` when
+    /// there is nothing to say.
+    pub os_update: Option<String>,
 }
 
 /// Everything the settings window shows about the Device, live.
@@ -94,6 +99,7 @@ impl From<&DeviceInfo> for DeviceInfoView {
             os_version: info.status.update.os.map(|os| os.version.to_string()),
             slot: info.status.update.slot.map(|slot| slot.to_string()),
             app_update: None,
+            os_update: None,
         }
     }
 }
@@ -129,28 +135,68 @@ fn failure_words(reason: UpdateFailure) -> &'static str {
             RollbackReason::Interrupted => "interrupted",
             RollbackReason::Unknown(_) => "unknown reason",
         },
-        UpdateFailure::Refused(reason) => match reason {
-            RefusedReason::Malformed => "not a valid package",
-            RefusedReason::UntrustedKey => "signing key not trusted",
-            RefusedReason::BadSignature => "bad signature",
-            RefusedReason::WrongTarget => "built for another kind of Device",
-            RefusedReason::LocalProtocol => "Device app and Device daemon do not match",
-            RefusedReason::TooLarge => "too large",
-            RefusedReason::Damaged => "damaged",
-            RefusedReason::FailedBefore => "rolled back before",
-            RefusedReason::Busy => "Device busy",
-            RefusedReason::OutOfOrder => "sent out of order",
-            RefusedReason::Storage => "Device could not store it",
-            RefusedReason::Unsupported => "not supported",
-            RefusedReason::Unknown(_) => "unknown reason",
+        UpdateFailure::Refused(reason) => refusal_words(reason),
+    }
+}
+
+/// Why the Device refused a package, in plain English.
+fn refusal_words(reason: RefusedReason) -> &'static str {
+    match reason {
+        RefusedReason::Malformed => "not a valid package",
+        RefusedReason::UntrustedKey => "signing key not trusted",
+        RefusedReason::BadSignature => "bad signature",
+        RefusedReason::WrongTarget => "built for another kind of Device",
+        RefusedReason::LocalProtocol => "Device app and Device daemon do not match",
+        RefusedReason::TooLarge => "too large",
+        RefusedReason::Damaged => "damaged",
+        RefusedReason::FailedBefore => "rolled back before",
+        RefusedReason::Busy => "Device busy",
+        RefusedReason::OutOfOrder => "sent out of order",
+        RefusedReason::Storage => "Device could not store it",
+        RefusedReason::Unsupported => "not supported",
+        RefusedReason::Unknown(_) => "unknown reason",
+    }
+}
+
+/// The Device info line about the OS update `progress`: only a failed one
+/// has something to say, in the shape of [`app_update_line`].
+fn os_update_line(progress: OsUpdateProgress) -> Option<String> {
+    let OsUpdateProgress::Failed {
+        version,
+        kept,
+        reason,
+    } = progress
+    else {
+        return None;
+    };
+    let why = os_failure_words(reason);
+    Some(match kept {
+        Some(kept) => format!("OS update to {version} failed ({why}), kept {kept}"),
+        None => format!("OS update to {version} failed ({why})"),
+    })
+}
+
+/// Why an OS update failed, in plain English: the two ways the new Slot gave
+/// up as the user sees them, a refusal as for an App update.
+fn os_failure_words(reason: OsUpdateFailure) -> &'static str {
+    match reason {
+        OsUpdateFailure::FellBack(reason) => match reason {
+            FallbackReason::NeverConfirmed => "did not start three times",
+            FallbackReason::AppUnhealthy => "the Device app did not run on it",
+            FallbackReason::BootEnvReset => "boot environment was reset",
+            FallbackReason::Unknown(_) => "unknown reason",
         },
+        // The words for a TinyThing OS, not for a Device app.
+        OsUpdateFailure::Refused(RefusedReason::FailedBefore) => "fell back before",
+        OsUpdateFailure::Refused(reason) => refusal_words(reason),
     }
 }
 
 impl StatusView {
     /// The status while the connection is in `state`, the Device has
     /// reported `device` (`None` without a session: nothing is known then)
-    /// and the App update is at `progress` (not shown without a link).
+    /// and the App update is at `progress` and the OS update at `os_progress`
+    /// (neither shown without a link).
     /// `car_thing` is the plugged-in Car Thing, settled; the status carries
     /// the guidance it calls for, and without one and without a link it hints
     /// at a Car Thing that is not seen.
@@ -158,11 +204,13 @@ impl StatusView {
         state: ConnectionState,
         device: Option<&DeviceInfo>,
         progress: AppUpdateProgress,
+        os_progress: OsUpdateProgress,
         car_thing: Option<CarThing>,
     ) -> Self {
         let mut device = device.map(DeviceInfoView::from).unwrap_or_default();
         if state != ConnectionState::NoLink {
             device.app_update = app_update_line(progress);
+            device.os_update = os_update_line(os_progress);
         }
         Self {
             connection: state.into(),
@@ -304,9 +352,12 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use protocol::{ProtocolVersion, RefusedReason, RollbackReason, SoftwareVersion};
+    use protocol::{
+        FallbackReason, ProtocolVersion, RefusedReason, RollbackReason, SoftwareVersion,
+    };
     use tray_core::LinkReason;
     use tray_core::app_update::UpdateFailure;
+    use tray_core::os_update::OsUpdateFailure;
 
     fn with_brightness(percent: u8) -> SettingsView {
         SettingsView {
@@ -337,12 +388,13 @@ mod tests {
             ConnectionState::Connected,
             None,
             AppUpdateProgress::Idle,
+            OsUpdateProgress::Idle,
             None,
         ))
         .expect("a status serializes");
         assert_eq!(
             json,
-            r#"{"connection":"connected","device":{"daemonVersion":null,"appVersion":null,"osVersion":null,"slot":null,"appUpdate":null},"guidance":null,"notSeenHint":null}"#
+            r#"{"connection":"connected","device":{"daemonVersion":null,"appVersion":null,"osVersion":null,"slot":null,"appUpdate":null,"osUpdate":null},"guidance":null,"notSeenHint":null}"#
         );
     }
 
@@ -489,6 +541,10 @@ mod tests {
             status: DeviceStatus {
                 app_version: Some(SoftwareVersion::new(0, 3, 2)),
                 update: protocol::UpdateStatus {
+                    os: Some(protocol::OsIdentity {
+                        version: SoftwareVersion::new(0, 1, 5),
+                        sha256: None,
+                    }),
                     slot: Some(Slot::B),
                     ..protocol::UpdateStatus::default()
                 },
@@ -498,12 +554,13 @@ mod tests {
             ConnectionState::Connected,
             Some(&info),
             AppUpdateProgress::Idle,
+            OsUpdateProgress::Idle,
             None,
         );
         assert_eq!(status.connection, ConnectionView::Connected);
         assert_eq!(status.device.daemon_version.as_deref(), Some("0.3.1"));
         assert_eq!(status.device.app_version.as_deref(), Some("0.3.2"));
-        assert_eq!(status.device.os_version, None);
+        assert_eq!(status.device.os_version.as_deref(), Some("0.1.5"));
         assert_eq!(status.device.slot.as_deref(), Some("B"));
         assert_eq!(status.device.app_update, None);
     }
@@ -514,6 +571,7 @@ mod tests {
             ConnectionState::NoLink,
             None,
             AppUpdateProgress::Idle,
+            OsUpdateProgress::Idle,
             Some(CarThing::RecoveryMode),
         );
         assert_eq!(status.guidance, Some(GuidanceView::from(Guidance::Flash)));
@@ -527,6 +585,7 @@ mod tests {
             ConnectionState::NoLink,
             None,
             AppUpdateProgress::Idle,
+            OsUpdateProgress::Idle,
             None,
         );
         assert_eq!(status.guidance, None);
@@ -541,6 +600,7 @@ mod tests {
                 ConnectionState::NoLink,
                 None,
                 AppUpdateProgress::Idle,
+                OsUpdateProgress::Idle,
                 Some(car_thing),
             );
             assert_eq!(status.guidance, None, "{car_thing:?}");
@@ -554,7 +614,13 @@ mod tests {
             ConnectionState::Link(LinkReason::Attempting),
             ConnectionState::Connected,
         ] {
-            let status = StatusView::from_connection(state, None, AppUpdateProgress::Idle, None);
+            let status = StatusView::from_connection(
+                state,
+                None,
+                AppUpdateProgress::Idle,
+                OsUpdateProgress::Idle,
+                None,
+            );
             assert_eq!(status.not_seen_hint, None, "{state:?}");
         }
     }
@@ -568,7 +634,7 @@ mod tests {
     }
 
     fn app_update_shown(state: ConnectionState, progress: AppUpdateProgress) -> Option<String> {
-        StatusView::from_connection(state, None, progress, None)
+        StatusView::from_connection(state, None, progress, OsUpdateProgress::Idle, None)
             .device
             .app_update
     }
@@ -707,6 +773,166 @@ mod tests {
         assert_eq!(
             app_update_shown(ConnectionState::NoLink, failed(None)),
             None
+        );
+    }
+
+    fn os_failed(kept: Option<SoftwareVersion>, reason: OsUpdateFailure) -> OsUpdateProgress {
+        OsUpdateProgress::Failed {
+            version: SoftwareVersion::new(0, 3, 0),
+            kept,
+            reason,
+        }
+    }
+
+    fn os_update_shown(state: ConnectionState, progress: OsUpdateProgress) -> Option<String> {
+        StatusView::from_connection(state, None, AppUpdateProgress::Idle, progress, None)
+            .device
+            .os_update
+    }
+
+    #[test]
+    fn a_failed_os_update_says_which_tinything_os_was_kept() {
+        let fell_back = OsUpdateFailure::FellBack(FallbackReason::NeverConfirmed);
+        assert_eq!(
+            os_update_shown(
+                ConnectionState::Connected,
+                os_failed(Some(SoftwareVersion::new(0, 2, 0)), fell_back)
+            )
+            .as_deref(),
+            Some("OS update to 0.3.0 failed (did not start three times), kept 0.2.0")
+        );
+        assert_eq!(
+            os_update_shown(ConnectionState::Connected, os_failed(None, fell_back)).as_deref(),
+            Some("OS update to 0.3.0 failed (did not start three times)")
+        );
+    }
+
+    #[test]
+    fn every_reason_an_os_update_fails_reads_as_plain_words() {
+        for (reason, words) in [
+            (
+                OsUpdateFailure::FellBack(FallbackReason::NeverConfirmed),
+                "did not start three times",
+            ),
+            (
+                OsUpdateFailure::FellBack(FallbackReason::AppUnhealthy),
+                "the Device app did not run on it",
+            ),
+            (
+                OsUpdateFailure::FellBack(FallbackReason::BootEnvReset),
+                "boot environment was reset",
+            ),
+            (
+                OsUpdateFailure::FellBack(FallbackReason::Unknown(99)),
+                "unknown reason",
+            ),
+            (
+                OsUpdateFailure::Refused(RefusedReason::Malformed),
+                "not a valid package",
+            ),
+            (
+                OsUpdateFailure::Refused(RefusedReason::UntrustedKey),
+                "signing key not trusted",
+            ),
+            (
+                OsUpdateFailure::Refused(RefusedReason::BadSignature),
+                "bad signature",
+            ),
+            (
+                OsUpdateFailure::Refused(RefusedReason::WrongTarget),
+                "built for another kind of Device",
+            ),
+            (
+                OsUpdateFailure::Refused(RefusedReason::TooLarge),
+                "too large",
+            ),
+            (OsUpdateFailure::Refused(RefusedReason::Damaged), "damaged"),
+            (
+                OsUpdateFailure::Refused(RefusedReason::FailedBefore),
+                "fell back before",
+            ),
+            (OsUpdateFailure::Refused(RefusedReason::Busy), "Device busy"),
+            (
+                OsUpdateFailure::Refused(RefusedReason::OutOfOrder),
+                "sent out of order",
+            ),
+            (
+                OsUpdateFailure::Refused(RefusedReason::Storage),
+                "Device could not store it",
+            ),
+            (
+                OsUpdateFailure::Refused(RefusedReason::Unsupported),
+                "not supported",
+            ),
+            (
+                OsUpdateFailure::Refused(RefusedReason::Unknown(99)),
+                "unknown reason",
+            ),
+        ] {
+            assert_eq!(
+                os_update_shown(
+                    ConnectionState::Connected,
+                    os_failed(Some(SoftwareVersion::new(0, 2, 0)), reason)
+                ),
+                Some(format!("OS update to 0.3.0 failed ({words}), kept 0.2.0")),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_os_update_that_did_not_fail_has_no_line() {
+        let version = SoftwareVersion::new(0, 3, 0);
+        for progress in [
+            OsUpdateProgress::Idle,
+            OsUpdateProgress::Waiting { version },
+            OsUpdateProgress::Sending {
+                version,
+                percent: protocol::Percent::MIN,
+            },
+            OsUpdateProgress::Installing { version },
+            OsUpdateProgress::Restarting { version },
+            OsUpdateProgress::Checking { version },
+            OsUpdateProgress::Done { version },
+        ] {
+            assert_eq!(
+                os_update_shown(ConnectionState::Connected, progress),
+                None,
+                "{progress:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_os_update_shows_over_the_update_channel_but_not_without_a_link() {
+        let fell_back = os_failed(
+            None,
+            OsUpdateFailure::FellBack(FallbackReason::AppUnhealthy),
+        );
+        let update_channel = ConnectionState::Link(LinkReason::UpdateChannel {
+            device_protocol: ProtocolVersion(99),
+            device_version: SoftwareVersion::new(9, 0, 0),
+        });
+        assert!(os_update_shown(update_channel, fell_back).is_some());
+        assert_eq!(os_update_shown(ConnectionState::NoLink, fell_back), None);
+    }
+
+    #[test]
+    fn app_and_os_update_lines_are_independent() {
+        let status = StatusView::from_connection(
+            ConnectionState::Connected,
+            None,
+            failed(None),
+            os_failed(None, OsUpdateFailure::Refused(RefusedReason::Damaged)),
+            None,
+        );
+        assert_eq!(
+            status.device.app_update.as_deref(),
+            Some("App update to 0.3.0 failed (crashed)")
+        );
+        assert_eq!(
+            status.device.os_update.as_deref(),
+            Some("OS update to 0.3.0 failed (damaged)")
         );
     }
 }

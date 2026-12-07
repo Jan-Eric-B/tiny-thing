@@ -219,6 +219,10 @@
         <dt>App update</dt>
         <dd>{status.device.appUpdate}</dd>
       {/if}
+      {#if status?.device.osUpdate}
+        <dt>OS update</dt>
+        <dd>{status.device.osUpdate}</dd>
+      {/if}
     </dl>
   </section>
 

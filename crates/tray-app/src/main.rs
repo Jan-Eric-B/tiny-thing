@@ -7,6 +7,8 @@
 
 #[cfg(windows)]
 mod bundled_app;
+#[cfg(windows)]
+mod bundled_os;
 #[cfg(all(windows, test))]
 mod command_names;
 #[cfg(windows)]
@@ -68,6 +70,13 @@ struct Args {
     /// to this program. Without a package there, no App update is sent.
     #[arg(long, value_name = "PATH")]
     device_app_package: Option<std::path::PathBuf>,
+
+    /// The TinyThing OS package (`release-tool`) to send to the Device when
+    /// it runs an older TinyThing OS or, for this package, the same version
+    /// with another hash, instead of `tinything-os.ttos` next to this
+    /// program. Without a package there, no OS update is sent.
+    #[arg(long, value_name = "PATH")]
+    os_package: Option<std::path::PathBuf>,
 }
 
 #[cfg(windows)]
@@ -111,6 +120,7 @@ fn main() -> ExitCode {
         args.device(),
         default_device(),
         args.device_app_package.as_deref(),
+        args.os_package.as_deref(),
     ) {
         Ok(code) => {
             tracing::info!(code, "Tray app quit");
@@ -170,7 +180,7 @@ mod tests {
     fn the_simulator_is_kept_in_the_autostart_arguments() {
         // The default is the real Device, so the Simulator has to be spelled out.
         assert_eq!(
-            commands::autostart_args(device(&["--simulator"]), default_device(), None),
+            commands::autostart_args(device(&["--simulator"]), default_device(), None, None),
             ["--device", "127.0.0.1:47800"]
         );
     }
@@ -201,10 +211,50 @@ mod tests {
             commands::autostart_args(
                 default_device(),
                 default_device(),
-                Some(std::path::Path::new("D:/builds/device-app.ttapp"))
+                Some(std::path::Path::new("D:/builds/device-app.ttapp")),
+                None
             ),
             ["--device-app-package", r"D:\builds\device-app.ttapp"]
         );
+    }
+
+    fn os_package(arguments: &[&str]) -> Option<std::path::PathBuf> {
+        Args::try_parse_from(std::iter::once("tray-app").chain(arguments.iter().copied()))
+            .expect("arguments that parse")
+            .os_package
+    }
+
+    #[test]
+    fn by_default_no_os_package_is_named() {
+        // The file next to the program is looked for instead (`bundled_os`).
+        assert_eq!(os_package(&[]), None);
+    }
+
+    #[test]
+    fn an_os_package_can_be_named() {
+        assert_eq!(
+            os_package(&["--os-package", "D:/builds/tinything-os.ttos"]),
+            Some(std::path::PathBuf::from("D:/builds/tinything-os.ttos"))
+        );
+    }
+
+    #[test]
+    fn a_named_os_package_is_kept_in_the_autostart_arguments() {
+        assert_eq!(
+            commands::autostart_args(
+                default_device(),
+                default_device(),
+                None,
+                Some(std::path::Path::new("D:/builds/tinything-os.ttos"))
+            ),
+            ["--os-package", r"D:\builds\tinything-os.ttos"]
+        );
+    }
+
+    #[test]
+    fn the_two_packages_are_named_independently() {
+        assert_eq!(device_app_package(&["--os-package", "os.ttos"]), None);
+        assert_eq!(os_package(&["--device-app-package", "app.ttapp"]), None);
     }
 }
 

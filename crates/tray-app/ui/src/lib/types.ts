@@ -12,6 +12,8 @@ export interface DeviceInfo {
   slot: string | null;
   /** What to say about the last App update when it failed ("App update to 0.3.0 failed, kept 0.2.0"); null when nothing. */
   appUpdate: string | null;
+  /** What to say about the last OS update when it failed ("OS update to 0.3.0 failed (did not start three times), kept 0.2.0"); null when nothing. */
+  osUpdate: string | null;
 }
 
 /** One numbered step of a guidance; `code` is a command or address to select and copy. */

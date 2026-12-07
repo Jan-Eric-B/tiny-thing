@@ -4,6 +4,7 @@
 use crate::guidance_words;
 use tray_core::app_update::AppUpdateProgress;
 use tray_core::guidance::GuidanceKind;
+use tray_core::os_update::OsUpdateProgress;
 use tray_core::{ConnectionState, LinkReason};
 
 /// How much of its opacity the icon keeps in No link, in 256ths.
@@ -12,25 +13,48 @@ const NO_LINK_OPACITY: u16 = 96;
 /// What every tooltip starts with.
 const APP_NAME: &str = "TinyThing";
 
-/// The tooltip for `state` and the App update `progress`: an App update under
+/// The tooltip for `state` and the App update `progress` and OS update
+/// `os_progress`. A Device that restarts into a new TinyThing OS shows that
+/// in any state (the link drops while it reboots). Otherwise an update under
 /// way shows in place of the state, except without a link (the progress may
-/// be a moment behind a connection that just ended).
-pub fn tooltip(state: ConnectionState, progress: AppUpdateProgress) -> String {
-    let shown = match (state, progress) {
-        (ConnectionState::NoLink, _) => "No link to Device".to_owned(),
-        (_, AppUpdateProgress::Sending { version, percent }) => {
+/// be a moment behind a connection that just ended); one that only waits
+/// shows after a Device app on its way (they are sent one at a time, and the
+/// OS waits while a Device app goes ahead).
+pub fn tooltip(
+    state: ConnectionState,
+    progress: AppUpdateProgress,
+    os_progress: OsUpdateProgress,
+) -> String {
+    let shown = match (state, progress, os_progress) {
+        (_, _, OsUpdateProgress::Restarting { version }) => {
+            format!("Restarting Device for TinyThing OS {version}")
+        }
+        (ConnectionState::NoLink, _, _) => "No link to Device".to_owned(),
+        (_, _, OsUpdateProgress::Sending { version, percent }) => {
+            format!("Updating TinyThing OS to {version} ({} %)", percent.get())
+        }
+        (_, _, OsUpdateProgress::Installing { version }) => {
+            format!("Installing TinyThing OS {version}")
+        }
+        (_, _, OsUpdateProgress::Checking { version }) => {
+            format!("Checking TinyThing OS {version}")
+        }
+        (_, AppUpdateProgress::Sending { version, percent }, _) => {
             format!("Updating Device app to {version} ({} %)", percent.get())
         }
-        (_, AppUpdateProgress::Checking { .. }) => "Checking new Device app".to_owned(),
-        (ConnectionState::Link(LinkReason::Attempting), _) => {
+        (_, AppUpdateProgress::Checking { .. }, _) => "Checking new Device app".to_owned(),
+        (_, _, OsUpdateProgress::Waiting { version }) => {
+            format!("TinyThing OS {version} waits until nothing plays")
+        }
+        (ConnectionState::Link(LinkReason::Attempting), _, _) => {
             "Link, connecting to Device".to_owned()
         }
         // No session will start (the Device runs another protocol version);
         // only a Device update gets through.
-        (ConnectionState::Link(LinkReason::UpdateChannel { .. }), _) => {
+        (ConnectionState::Link(LinkReason::UpdateChannel { .. }), _, _) => {
             "Link, Device runs another version".to_owned()
         }
-        (ConnectionState::Connected, _) => "Connected to Device".to_owned(),
+        (ConnectionState::Connected, _, _) => "Connected to Device".to_owned(),
     };
     format!("{APP_NAME}: {shown}")
 }
@@ -89,8 +113,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use protocol::{Percent, ProtocolVersion, RollbackReason, SoftwareVersion};
+    use protocol::{FallbackReason, Percent, ProtocolVersion, RollbackReason, SoftwareVersion};
     use tray_core::app_update::UpdateFailure;
+    use tray_core::os_update::OsUpdateFailure;
 
     /// A teal pixel, a dark gray one and a transparent red one.
     const PIXELS: [u8; 12] = [0, 160, 150, 255, 40, 40, 40, 255, 255, 0, 0, 0];
@@ -101,6 +126,10 @@ mod tests {
 
     fn is_gray([r, g, b, _]: [u8; 4]) -> bool {
         r == g && g == b
+    }
+
+    fn app_tooltip(state: ConnectionState, progress: AppUpdateProgress) -> String {
+        tooltip(state, progress, OsUpdateProgress::Idle)
     }
 
     #[test]
@@ -142,15 +171,15 @@ mod tests {
     fn each_state_has_a_tooltip_of_its_own_in_the_glossary_terms() {
         let idle = AppUpdateProgress::Idle;
         assert_eq!(
-            tooltip(ConnectionState::NoLink, idle),
+            app_tooltip(ConnectionState::NoLink, idle),
             "TinyThing: No link to Device"
         );
         assert_eq!(
-            tooltip(ConnectionState::Link(LinkReason::Attempting), idle),
+            app_tooltip(ConnectionState::Link(LinkReason::Attempting), idle),
             "TinyThing: Link, connecting to Device"
         );
         assert_eq!(
-            tooltip(ConnectionState::Connected, idle),
+            app_tooltip(ConnectionState::Connected, idle),
             "TinyThing: Connected to Device"
         );
     }
@@ -164,7 +193,7 @@ mod tests {
             device_version: SoftwareVersion::new(9, 0, 0),
         });
         assert_eq!(
-            tooltip(state, AppUpdateProgress::Idle),
+            app_tooltip(state, AppUpdateProgress::Idle),
             "TinyThing: Link, Device runs another version"
         );
     }
@@ -176,7 +205,7 @@ mod tests {
             percent: Percent::new(45).unwrap(),
         };
         assert_eq!(
-            tooltip(ConnectionState::Connected, sending),
+            app_tooltip(ConnectionState::Connected, sending),
             "TinyThing: Updating Device app to 0.3.0 (45 %)"
         );
     }
@@ -187,7 +216,7 @@ mod tests {
             version: SoftwareVersion::new(0, 3, 0),
         };
         assert_eq!(
-            tooltip(ConnectionState::Connected, checking),
+            app_tooltip(ConnectionState::Connected, checking),
             "TinyThing: Checking new Device app"
         );
     }
@@ -202,7 +231,7 @@ mod tests {
             device_version: SoftwareVersion::new(9, 0, 0),
         });
         assert_eq!(
-            tooltip(update_channel, checking),
+            app_tooltip(update_channel, checking),
             "TinyThing: Checking new Device app"
         );
     }
@@ -219,7 +248,7 @@ mod tests {
         };
         for progress in [done, failed] {
             assert_eq!(
-                tooltip(ConnectionState::Connected, progress),
+                app_tooltip(ConnectionState::Connected, progress),
                 "TinyThing: Connected to Device"
             );
         }
@@ -232,7 +261,7 @@ mod tests {
             version: SoftwareVersion::new(0, 3, 0),
         };
         assert_eq!(
-            tooltip(ConnectionState::NoLink, checking),
+            app_tooltip(ConnectionState::NoLink, checking),
             "TinyThing: No link to Device"
         );
     }
@@ -247,14 +276,14 @@ mod tests {
 
     #[test]
     fn a_tooltip_without_guidance_is_left_as_it_is() {
-        let shown = tooltip(ConnectionState::Connected, AppUpdateProgress::Idle);
+        let shown = app_tooltip(ConnectionState::Connected, AppUpdateProgress::Idle);
         assert_eq!(with_guidance(shown.clone(), None), shown);
     }
 
     #[test]
     fn guidance_adds_a_line_that_points_to_the_settings() {
         let shown = with_guidance(
-            tooltip(ConnectionState::NoLink, AppUpdateProgress::Idle),
+            app_tooltip(ConnectionState::NoLink, AppUpdateProgress::Idle),
             Some(GuidanceKind::Flash),
         );
         assert_eq!(
@@ -263,7 +292,7 @@ mod tests {
 Car Thing in recovery mode: open Settings to flash it"
         );
         let shown = with_guidance(
-            tooltip(ConnectionState::NoLink, AppUpdateProgress::Idle),
+            app_tooltip(ConnectionState::NoLink, AppUpdateProgress::Idle),
             Some(GuidanceKind::EnterRecoveryMode),
         );
         assert_eq!(
@@ -285,13 +314,152 @@ Car Thing found: open Settings to put it into recovery mode"
             ConnectionState::Link(LinkReason::Attempting),
             ConnectionState::Connected,
         ];
+        let os_updates = [
+            OsUpdateProgress::Idle,
+            OsUpdateProgress::Waiting { version: versions },
+            OsUpdateProgress::Sending {
+                version: versions,
+                percent: Percent::new(100).unwrap(),
+            },
+            OsUpdateProgress::Installing { version: versions },
+            OsUpdateProgress::Restarting { version: versions },
+            OsUpdateProgress::Checking { version: versions },
+        ];
         for state in states {
             for progress in [AppUpdateProgress::Idle, updating] {
-                for kind in [GuidanceKind::EnterRecoveryMode, GuidanceKind::Flash] {
-                    let shown = with_guidance(tooltip(state, progress), Some(kind));
-                    assert!(shown.encode_utf16().count() <= 127, "{shown}");
+                for os in os_updates {
+                    for kind in [GuidanceKind::EnterRecoveryMode, GuidanceKind::Flash] {
+                        let shown = with_guidance(tooltip(state, progress, os), Some(kind));
+                        assert!(shown.encode_utf16().count() <= 127, "{shown}");
+                    }
                 }
             }
         }
+    }
+
+    fn os_tooltip(state: ConnectionState, os: OsUpdateProgress) -> String {
+        tooltip(state, AppUpdateProgress::Idle, os)
+    }
+
+    const OS: SoftwareVersion = SoftwareVersion::new(0, 3, 0);
+
+    #[test]
+    fn an_os_update_being_sent_shows_its_version_and_percentage() {
+        let sending = OsUpdateProgress::Sending {
+            version: OS,
+            percent: Percent::new(45).unwrap(),
+        };
+        assert_eq!(
+            os_tooltip(ConnectionState::Connected, sending),
+            "TinyThing: Updating TinyThing OS to 0.3.0 (45 %)"
+        );
+    }
+
+    #[test]
+    fn an_os_update_the_device_installs_says_so() {
+        assert_eq!(
+            os_tooltip(
+                ConnectionState::Connected,
+                OsUpdateProgress::Installing { version: OS }
+            ),
+            "TinyThing: Installing TinyThing OS 0.3.0"
+        );
+    }
+
+    #[test]
+    fn an_os_update_that_waits_for_the_music_to_stop_says_so() {
+        assert_eq!(
+            os_tooltip(
+                ConnectionState::Connected,
+                OsUpdateProgress::Waiting { version: OS }
+            ),
+            "TinyThing: TinyThing OS 0.3.0 waits until nothing plays"
+        );
+    }
+
+    #[test]
+    fn a_tinything_os_on_trial_is_being_checked() {
+        assert_eq!(
+            os_tooltip(
+                ConnectionState::Connected,
+                OsUpdateProgress::Checking { version: OS }
+            ),
+            "TinyThing: Checking TinyThing OS 0.3.0"
+        );
+    }
+
+    #[test]
+    fn a_device_that_restarts_for_a_tinything_os_shows_that_instead_of_the_link_state() {
+        // The link drops while the Device reboots: No link is not news then.
+        let restarting = OsUpdateProgress::Restarting { version: OS };
+        let update_channel = ConnectionState::Link(LinkReason::UpdateChannel {
+            device_protocol: ProtocolVersion(99),
+            device_version: SoftwareVersion::new(9, 0, 0),
+        });
+        for state in [
+            ConnectionState::NoLink,
+            ConnectionState::Link(LinkReason::Attempting),
+            update_channel,
+            ConnectionState::Connected,
+        ] {
+            assert_eq!(
+                os_tooltip(state, restarting),
+                "TinyThing: Restarting Device for TinyThing OS 0.3.0",
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_other_os_update_stages_leave_no_link_to_the_state() {
+        let stages = [
+            OsUpdateProgress::Waiting { version: OS },
+            OsUpdateProgress::Sending {
+                version: OS,
+                percent: Percent::MIN,
+            },
+            OsUpdateProgress::Installing { version: OS },
+            OsUpdateProgress::Checking { version: OS },
+        ];
+        for stage in stages {
+            assert_eq!(
+                os_tooltip(ConnectionState::NoLink, stage),
+                "TinyThing: No link to Device",
+                "{stage:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_os_update_that_is_over_or_failed_leaves_the_tooltip_to_the_state() {
+        let done = OsUpdateProgress::Done { version: OS };
+        let failed = OsUpdateProgress::Failed {
+            version: OS,
+            kept: Some(SoftwareVersion::new(0, 2, 0)),
+            reason: OsUpdateFailure::FellBack(FallbackReason::NeverConfirmed),
+        };
+        for progress in [OsUpdateProgress::Idle, done, failed] {
+            assert_eq!(
+                os_tooltip(ConnectionState::Connected, progress),
+                "TinyThing: Connected to Device"
+            );
+        }
+    }
+
+    #[test]
+    fn a_device_app_on_its_way_shows_before_an_os_update_that_waits() {
+        // The OS waits for the music to stop while a due Device app goes ahead.
+        let sending = AppUpdateProgress::Sending {
+            version: SoftwareVersion::new(0, 4, 0),
+            percent: Percent::new(10).unwrap(),
+        };
+        assert_eq!(
+            tooltip(
+                ConnectionState::Connected,
+                sending,
+                OsUpdateProgress::Waiting { version: OS }
+            ),
+            "TinyThing: Updating Device app to 0.4.0 (10 %)"
+        );
     }
 }

@@ -21,17 +21,20 @@ use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{Notify, oneshot, watch};
 use tray_core::app_update::AppUpdateProgress;
 use tray_core::diagnostics::default_archive_name;
+use tray_core::os_update::OsUpdateProgress;
 use tray_core::usb::CarThing;
 use tray_core::{ConnectionState, DeviceInfo};
 
 /// What the settings window shows live: the state of the connection to the
-/// Device, what the Device reported about itself, how far the App update has
-/// got and what the plugged-in Car Thing calls for, for [`watch_status`].
+/// Device, what the Device reported about itself, how far the App update and
+/// the OS update have got and what the plugged-in Car Thing calls for, for
+/// [`watch_status`].
 #[derive(Debug, Clone)]
 pub struct StatusWatch {
     pub state: watch::Receiver<ConnectionState>,
     pub device: watch::Receiver<Option<DeviceInfo>>,
     pub app_update: watch::Receiver<AppUpdateProgress>,
+    pub os_update: watch::Receiver<OsUpdateProgress>,
     /// The plugged-in Car Thing, settled ([`tray_core::guidance::GuidanceWatch`]).
     pub car_thing: watch::Receiver<Option<CarThing>>,
 }
@@ -54,32 +57,35 @@ impl Serialize for CommandError {
 
 /// The arguments the Tray app is started with at login: `--device` when the
 /// Tray app runs with a Device address other than the default, and
-/// `--device-app-package` when it was given a Device app package, so the
-/// autostart entry keeps them.
+/// `--device-app-package` and `--os-package` when it was given a Device app
+/// package or a TinyThing OS package, so the autostart entry keeps them.
 ///
 /// The autostart entry is one command line (the autostart plugin joins the
 /// arguments with spaces, unquoted), which Windows splits again when it starts
 /// the Tray app at login, in another folder than this one. So an argument
-/// that holds whitespace comes quoted ([`quote_argument`]) and the package
-/// path comes absolute.
+/// that holds whitespace comes quoted ([`quote_argument`]) and a package path
+/// comes absolute.
 pub fn autostart_args(
     device: SocketAddr,
     default_device: SocketAddr,
     device_app_package: Option<&Path>,
+    os_package: Option<&Path>,
 ) -> Vec<String> {
     let mut args = Vec::new();
     if device != default_device {
         args.extend(["--device".to_owned(), device.to_string()]);
     }
-    if let Some(package) = device_app_package {
-        let package = std::path::absolute(package).unwrap_or_else(|error| {
-            tracing::warn!(%error, package = %package.display(), "cannot make the Device app package path absolute for autostart");
-            package.to_path_buf()
-        });
-        args.extend([
-            "--device-app-package".to_owned(),
-            package.display().to_string(),
-        ]);
+    for (option, package) in [
+        ("--device-app-package", device_app_package),
+        ("--os-package", os_package),
+    ] {
+        if let Some(package) = package {
+            let package = std::path::absolute(package).unwrap_or_else(|error| {
+                tracing::warn!(%error, option, package = %package.display(), "cannot make the package path absolute for autostart");
+                package.to_path_buf()
+            });
+            args.extend([option.to_owned(), package.display().to_string()]);
+        }
     }
     args.iter().map(|arg| quote_argument(arg)).collect()
 }
@@ -291,8 +297,8 @@ pub fn destroyed(window: &WebviewWindow) -> impl Future<Output = ()> + use<> {
 }
 
 /// Calls `send` with the status for the current connection state, Device
-/// info, App update progress and plugged-in Car Thing and for each change of
-/// it, until `send` returns false, `gone` completes or the connection is
+/// info, App and OS update progress and plugged-in Car Thing and for each
+/// change of it, until `send` returns false, `gone` completes or the connection is
 /// gone. The Car Thing no longer being followed ends nothing: the rest goes
 /// on with the last one seen.
 async fn stream_status(
@@ -307,8 +313,10 @@ async fn stream_status(
         let current = *watch.state.borrow_and_update();
         let info = watch.device.borrow_and_update().clone();
         let progress = *watch.app_update.borrow_and_update();
+        let os_progress = *watch.os_update.borrow_and_update();
         let car_thing = *watch.car_thing.borrow_and_update();
-        let status = StatusView::from_connection(current, info.as_ref(), progress, car_thing);
+        let status =
+            StatusView::from_connection(current, info.as_ref(), progress, os_progress, car_thing);
         // Much changes that the window does not show (the percentage of an
         // App update, say): it hears of what it can show.
         if last.as_ref() != Some(&status) {
@@ -334,6 +342,11 @@ async fn stream_status(
                     return;
                 }
             }
+            changed = watch.os_update.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
             changed = watch.car_thing.changed(), if car_thing_followed => {
                 car_thing_followed = changed.is_ok();
             }
@@ -351,10 +364,11 @@ mod tests {
     use std::cell::RefCell;
     use tokio::sync::oneshot;
     use tray_core::LinkReason;
+    use tray_core::os_update::OsUpdateProgress;
 
-    /// What a connection shows, with the App update progress kept at `Idle`
-    /// and no Car Thing by the returned senders (the progress sender must
-    /// stay alive: a stream ends when it is gone).
+    /// What a connection shows, with the App and OS update progress kept at
+    /// `Idle` and no Car Thing by the returned senders (the senders must stay
+    /// alive: a stream ends when one is gone).
     fn watching(
         state: watch::Receiver<ConnectionState>,
         device: watch::Receiver<Option<DeviceInfo>>,
@@ -362,16 +376,19 @@ mod tests {
         StatusWatch,
         watch::Sender<AppUpdateProgress>,
         watch::Sender<Option<CarThing>>,
+        watch::Sender<OsUpdateProgress>,
     ) {
         let progress = watch::Sender::new(AppUpdateProgress::Idle);
         let car_thing = watch::Sender::new(None);
+        let os_update = watch::Sender::new(OsUpdateProgress::Idle);
         let watch = StatusWatch {
             state,
             device,
             app_update: progress.subscribe(),
+            os_update: os_update.subscribe(),
             car_thing: car_thing.subscribe(),
         };
-        (watch, progress, car_thing)
+        (watch, progress, car_thing, os_update)
     }
 
     fn addr(text: &str) -> SocketAddr {
@@ -381,13 +398,13 @@ mod tests {
     #[test]
     fn the_default_device_adds_no_autostart_arguments() {
         let default = addr("127.0.0.1:7000");
-        assert!(autostart_args(default, default, None).is_empty());
+        assert!(autostart_args(default, default, None, None).is_empty());
     }
 
     #[test]
     fn another_device_is_kept_in_the_autostart_arguments() {
         assert_eq!(
-            autostart_args(addr("192.168.7.2:7000"), addr("127.0.0.1:7000"), None),
+            autostart_args(addr("192.168.7.2:7000"), addr("127.0.0.1:7000"), None, None),
             ["--device", "192.168.7.2:7000"]
         );
     }
@@ -400,6 +417,7 @@ mod tests {
             addr("127.0.0.1:7000"),
             addr("127.0.0.1:7000"),
             Some(Path::new(r"D:\my builds\device app.ttapp")),
+            None,
         );
         assert_eq!(
             args,
@@ -414,10 +432,50 @@ mod tests {
             addr("127.0.0.1:7000"),
             addr("127.0.0.1:7000"),
             Some(Path::new(r"builds\app.ttapp")),
+            None,
         );
         let package = Path::new(&args[1]);
         assert!(package.is_absolute(), "{package:?}");
         assert!(package.ends_with(r"builds\app.ttapp"), "{package:?}");
+    }
+
+    #[test]
+    fn a_named_os_package_is_kept_absolute_and_quoted_in_the_autostart_arguments() {
+        let default = addr("127.0.0.1:7000");
+        let args = autostart_args(
+            default,
+            default,
+            None,
+            Some(Path::new(r"os builds\tinything-os.ttos")),
+        );
+        assert_eq!(args[0], "--os-package");
+        assert!(args[1].starts_with('"'), "{args:?}");
+        let package = args[1].trim_matches('"');
+        assert!(Path::new(package).is_absolute(), "{package:?}");
+        assert!(
+            package.ends_with(r"os builds\tinything-os.ttos"),
+            "{package:?}"
+        );
+        assert_eq!(args.len(), 2);
+    }
+
+    #[test]
+    fn both_packages_are_kept_in_the_autostart_arguments() {
+        let default = addr("127.0.0.1:7000");
+        assert_eq!(
+            autostart_args(
+                default,
+                default,
+                Some(Path::new(r"D:\a.ttapp")),
+                Some(Path::new(r"D:\b.ttos"))
+            ),
+            [
+                "--device-app-package",
+                r"D:\a.ttapp",
+                "--os-package",
+                r"D:\b.ttos"
+            ]
+        );
     }
 
     #[test]
@@ -443,7 +501,7 @@ mod tests {
         let (sender, receiver) = watch::channel(ConnectionState::NoLink);
         let (_info, info_receiver) = watch::channel(None);
         let (_keep, gone) = oneshot::channel::<()>();
-        let (watch, _progress, _car_thing) = watching(receiver, info_receiver);
+        let (watch, _progress, _car_thing, _os_update) = watching(receiver, info_receiver);
         let seen = RefCell::new(Vec::new());
         let streaming = stream_status(
             watch,
@@ -491,7 +549,7 @@ mod tests {
         let (state_sender, state) = watch::channel(ConnectionState::Connected);
         let (device_sender, device) = watch::channel(Some(info(None)));
         let (_keep, gone) = oneshot::channel::<()>();
-        let (watch, _progress, _car_thing) = watching(state, device);
+        let (watch, _progress, _car_thing, _os_update) = watching(state, device);
         let seen = RefCell::new(Vec::new());
         let streaming = stream_status(
             watch,
@@ -526,7 +584,7 @@ mod tests {
         use tray_core::app_update::UpdateFailure;
         let (_state_sender, state) = watch::channel(ConnectionState::Connected);
         let (_device_sender, device) = watch::channel(None);
-        let (watch, progress, _car_thing) = watching(state, device);
+        let (watch, progress, _car_thing, _os_update) = watching(state, device);
         let (_keep, gone) = oneshot::channel::<()>();
         let seen = RefCell::new(Vec::new());
         let streaming = stream_status(
@@ -560,11 +618,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_streams_a_failed_os_update_when_it_is_reported() {
+        use protocol::{FallbackReason, SoftwareVersion};
+        use tray_core::os_update::OsUpdateFailure;
+        let (_state_sender, state) = watch::channel(ConnectionState::Connected);
+        let (_device_sender, device) = watch::channel(None);
+        let (watch, _progress, _car_thing, os_update) = watching(state, device);
+        let (_keep, gone) = oneshot::channel::<()>();
+        let seen = RefCell::new(Vec::new());
+        let streaming = stream_status(
+            watch,
+            |status| {
+                seen.borrow_mut().push(status.device.os_update);
+                true
+            },
+            async {
+                gone.await.ok();
+            },
+        );
+        let changing = async {
+            tokio::task::yield_now().await;
+            os_update.send_replace(OsUpdateProgress::Failed {
+                version: SoftwareVersion::new(0, 3, 0),
+                kept: Some(SoftwareVersion::new(0, 2, 0)),
+                reason: OsUpdateFailure::FellBack(FallbackReason::NeverConfirmed),
+            });
+            tokio::task::yield_now().await;
+            drop(os_update);
+        };
+        tokio::join!(streaming, changing);
+        assert_eq!(
+            *seen.borrow(),
+            [
+                None,
+                Some(
+                    "OS update to 0.3.0 failed (did not start three times), kept 0.2.0".to_owned()
+                )
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn status_skips_changes_that_leave_what_the_window_shows_as_it_is() {
         use protocol::{Percent, SoftwareVersion};
         let (_state_sender, state) = watch::channel(ConnectionState::Connected);
         let (_device_sender, device) = watch::channel(None);
-        let (watch, progress, _car_thing) = watching(state, device);
+        let (watch, progress, _car_thing, _os_update) = watching(state, device);
         let (_keep, gone) = oneshot::channel::<()>();
         let seen = RefCell::new(0);
         let streaming = stream_status(
@@ -601,7 +700,7 @@ mod tests {
         use tray_core::usb::OldFirmware;
         let (state_sender, state) = watch::channel(ConnectionState::Link(LinkReason::Attempting));
         let (_device_sender, device) = watch::channel(None);
-        let (watch, _progress, car_thing) = watching(state, device);
+        let (watch, _progress, car_thing, _os_update) = watching(state, device);
         let (_keep, gone) = oneshot::channel::<()>();
         let seen = RefCell::new(Vec::new());
         let streaming = stream_status(
@@ -647,7 +746,7 @@ mod tests {
         use tray_core::usb::OldFirmware;
         let (state_sender, state) = watch::channel(ConnectionState::Link(LinkReason::Attempting));
         let (_device_sender, device) = watch::channel(None);
-        let (watch, _progress, car_thing) = watching(state, device);
+        let (watch, _progress, car_thing, _os_update) = watching(state, device);
         car_thing.send_replace(Some(CarThing::OldFirmware(OldFirmware::ThingLabs)));
         let (_keep, gone) = oneshot::channel::<()>();
         let seen = RefCell::new(0);
@@ -675,7 +774,7 @@ mod tests {
     async fn status_survives_the_car_thing_no_longer_being_followed() {
         let (state_sender, state) = watch::channel(ConnectionState::NoLink);
         let (_device_sender, device) = watch::channel(None);
-        let (watch, _progress, car_thing) = watching(state, device);
+        let (watch, _progress, car_thing, _os_update) = watching(state, device);
         car_thing.send_replace(Some(CarThing::RecoveryMode));
         let (_keep, gone) = oneshot::channel::<()>();
         let seen = RefCell::new(Vec::new());
@@ -718,7 +817,7 @@ mod tests {
         let (_sender, receiver) = watch::channel(ConnectionState::Connected);
         let (_info, info_receiver) = watch::channel(None);
         let (window_gone, gone) = oneshot::channel::<()>();
-        let (watch, _progress, _car_thing) = watching(receiver, info_receiver);
+        let (watch, _progress, _car_thing, _os_update) = watching(receiver, info_receiver);
         let sent = RefCell::new(0);
         let streaming = stream_status(
             watch,
@@ -742,7 +841,7 @@ mod tests {
     async fn status_stops_when_sending_fails() {
         let (_sender, receiver) = watch::channel(ConnectionState::Connected);
         let (_info, info_receiver) = watch::channel(None);
-        let (watch, _progress, _car_thing) = watching(receiver, info_receiver);
+        let (watch, _progress, _car_thing, _os_update) = watching(receiver, info_receiver);
         let mut calls = 0;
         stream_status(
             watch,
