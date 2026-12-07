@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/device-crash", "crates/tray-core", "crates/tray-app", "crates/device-daemon", "crates/device-watchdog", "crates/device-app", "crates/test-support", "crates/app-package", "crates/package-signing", "crates/os-package"]
+members = ["crates/protocol", "crates/device-crash", "crates/tray-core", "crates/tray-app", "crates/device-daemon", "crates/device-watchdog", "crates/device-app", "crates/test-support", "crates/app-package", "crates/package-signing", "crates/os-package", "crates/release-tool"]
 
 [workspace.package]
 version = "0.1.0"

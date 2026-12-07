@@ -1,0 +1,18 @@
+[package]
+name = "release-tool"
+description = "Cuts a release: bumps the workspace version, moves the CHANGELOG's Unreleased section into the version's, and extracts a version's release notes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

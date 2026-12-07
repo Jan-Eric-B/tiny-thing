@@ -1,0 +1,127 @@
+//! Cuts a release. See the `release-tool` binary for the commands.
+
+mod cargo_toml;
+mod changelog;
+mod version;
+
+pub use cargo_toml::{set_workspace_version, workspace_repository, workspace_version};
+pub use changelog::{Section, body, cut};
+pub use version::{Date, Version};
+
+/// Why a release command cannot go on. The message is what the command prints.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("`{0}` is not a version: expected X.Y.Z (digits only, no leading zeros, no suffix)")]
+    BadVersion(String),
+    #[error("`{0}` is not a release tag: expected vX.Y.Z")]
+    BadTag(String),
+    #[error("`{0}` is not a date: expected YYYY-MM-DD")]
+    BadDate(String),
+    #[error("the CHANGELOG has no `## [{0}]` section")]
+    NoSection(String),
+    #[error("the CHANGELOG's `## [{0}]` section is empty")]
+    EmptySection(String),
+    #[error("the CHANGELOG's Unreleased section is empty: nothing to release")]
+    EmptyUnreleased,
+    #[error("{version} is not newer than the latest release in the CHANGELOG, {latest}")]
+    NotNewer { version: Version, latest: Version },
+    #[error("the tag {tag} does not match the workspace version {workspace} in Cargo.toml")]
+    TagMismatch { tag: String, workspace: Version },
+    #[error("Cargo.toml has no `{0}` in its [workspace.package] table")]
+    NoWorkspaceField(&'static str),
+}
+
+/// Checks that `tag` (`vX.Y.Z`) is the workspace version and that the
+/// CHANGELOG has a non-empty section for it: what a release workflow checks
+/// before it builds anything. Returns the version.
+pub fn check_tag(tag: &str, cargo_toml: &str, changelog: &str) -> Result<Version, Error> {
+    let version = Version::from_tag(tag)?;
+    let workspace = workspace_version(cargo_toml)?;
+    if version != workspace {
+        return Err(Error::TagMismatch {
+            tag: tag.to_owned(),
+            workspace,
+        });
+    }
+    body(changelog, Section::Release(version))?;
+    Ok(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOML: &str = "[workspace.package]
+version = \"0.2.0\"
+";
+    const CHANGELOG: &str = "# Changelog
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-07
+
+- Two.
+
+## [0.1.0] - 2026-10-01
+
+- One.
+";
+
+    #[test]
+    fn the_tag_of_the_workspace_version_with_a_section_passes() {
+        assert_eq!(
+            check_tag("v0.2.0", TOML, CHANGELOG),
+            Ok(Version {
+                major: 0,
+                minor: 2,
+                patch: 0
+            })
+        );
+    }
+
+    #[test]
+    fn a_tag_that_is_not_the_workspace_version_fails() {
+        let error = check_tag("v0.1.0", TOML, CHANGELOG).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the tag v0.1.0 does not match the workspace version 0.2.0 in Cargo.toml"
+        );
+    }
+
+    #[test]
+    fn a_tag_that_is_not_a_version_tag_fails() {
+        assert_eq!(
+            check_tag("0.2.0", TOML, CHANGELOG),
+            Err(Error::BadTag("0.2.0".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_tag_without_a_changelog_section_fails() {
+        let changelog = CHANGELOG.replace(
+            "## [0.2.0] - 2026-12-07
+
+- Two.
+
+",
+            "",
+        );
+        assert_eq!(
+            check_tag("v0.2.0", TOML, &changelog),
+            Err(Error::NoSection("0.2.0".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_tag_with_an_empty_changelog_section_fails() {
+        let changelog = CHANGELOG.replace(
+            "- Two.
+
+", "",
+        );
+        assert_eq!(
+            check_tag("v0.2.0", TOML, &changelog),
+            Err(Error::EmptySection("0.2.0".to_owned()))
+        );
+    }
+}
