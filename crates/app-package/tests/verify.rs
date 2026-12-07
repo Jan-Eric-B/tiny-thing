@@ -5,8 +5,8 @@
 #![allow(clippy::unwrap_used)]
 
 use app_package::{
-    AppInfo, MAX_PAYLOAD_LEN, Manifest, Package, SignedManifest, SigningKey, TrustedKeys, Verifier,
-    VerifyError,
+    AppInfo, MAX_PAYLOAD_LEN, Manifest, Package, SignatureError, SignedManifest, SigningKey,
+    StreamError, TrustedKeys, Verifier, VerifyError,
 };
 use protocol::local::LocalProtocolVersion;
 use protocol::{Sha256Hash, SoftwareVersion};
@@ -44,7 +44,7 @@ fn begin_trusting(key: &SigningKey, package: &Package) -> Result<Verifier, Verif
 fn a_package_signed_with_a_trusted_key_verifies() {
     let key = dev_key();
     let mut file = Vec::new();
-    Package::build(payload(), info(), &key)
+    app_package::build(payload(), info(), &key)
         .write_to(&mut file)
         .unwrap();
 
@@ -62,20 +62,23 @@ fn a_package_signed_with_a_trusted_key_verifies() {
 #[test]
 fn a_flipped_payload_byte_is_a_hash_mismatch() {
     let key = dev_key();
-    let package = Package::build(payload(), info(), &key);
+    let package = app_package::build(payload(), info(), &key);
     let mut altered = package.payload().to_vec();
     altered[1234] ^= 0x01;
 
     let mut verifier = begin_trusting(&key, &package).unwrap();
     feed(&mut verifier, &altered);
 
-    assert_eq!(verifier.finish(), Err(VerifyError::HashMismatch));
+    assert_eq!(
+        verifier.finish(),
+        Err(VerifyError::Stream(StreamError::HashMismatch))
+    );
 }
 
 #[test]
 fn a_payload_that_ends_early_is_refused_at_end() {
     let key = dev_key();
-    let package = Package::build(payload(), info(), &key);
+    let package = app_package::build(payload(), info(), &key);
     let short = &package.payload()[..package.payload().len() - 1];
 
     let mut verifier = begin_trusting(&key, &package).unwrap();
@@ -83,34 +86,34 @@ fn a_payload_that_ends_early_is_refused_at_end() {
 
     assert_eq!(
         verifier.finish(),
-        Err(VerifyError::Length {
+        Err(VerifyError::Stream(StreamError::Length {
             expected: 270_000,
             received: 269_999,
-        })
+        }))
     );
 }
 
 #[test]
 fn a_payload_longer_than_announced_is_refused_as_it_arrives() {
     let key = dev_key();
-    let package = Package::build(payload(), info(), &key);
+    let package = app_package::build(payload(), info(), &key);
 
     let mut verifier = begin_trusting(&key, &package).unwrap();
     feed(&mut verifier, package.payload());
 
     assert_eq!(
         verifier.update(b"!"),
-        Err(VerifyError::Length {
+        Err(VerifyError::Stream(StreamError::Length {
             expected: 270_000,
             received: 270_001,
-        })
+        }))
     );
 }
 
 #[test]
 fn an_edited_manifest_has_a_bad_signature() {
     let key = dev_key();
-    let package = Package::build(payload(), info(), &key);
+    let package = app_package::build(payload(), info(), &key);
     let mut head = package.signed_manifest().to_bytes();
     // After magic (8) and manifest length (4): the version's major, minor
     // and patch, one byte each. Turn 0.3.0 into 0.9.0.
@@ -122,17 +125,17 @@ fn an_edited_manifest_has_a_bad_signature() {
 
     assert_eq!(
         Verifier::begin(&edited, &trusted).err(),
-        Some(VerifyError::BadSignature)
+        Some(VerifyError::Signature(SignatureError::BadSignature))
     );
 }
 
 #[test]
 fn a_package_signed_with_a_foreign_key_is_untrusted() {
-    let package = Package::build(payload(), info(), &SigningKey::from_bytes(&[9; 32]));
+    let package = app_package::build(payload(), info(), &SigningKey::from_bytes(&[9; 32]));
 
     assert_eq!(
         begin_trusting(&dev_key(), &package).err(),
-        Some(VerifyError::UntrustedKey)
+        Some(VerifyError::Signature(SignatureError::UntrustedKey))
     );
 }
 
@@ -160,11 +163,11 @@ fn a_payload_over_the_cap_is_refused_at_begin() {
 
 #[test]
 fn without_trusted_keys_every_package_is_refused() {
-    let package = Package::build(payload(), info(), &dev_key());
+    let package = app_package::build(payload(), info(), &dev_key());
 
     assert_eq!(
         Verifier::begin(package.signed_manifest(), &TrustedKeys::none()).err(),
-        Some(VerifyError::NoTrustedKeys)
+        Some(VerifyError::Signature(SignatureError::NoTrustedKeys))
     );
 }
 
@@ -187,10 +190,10 @@ fn package_announcing(payload_len: u64, payload: &[u8]) -> Package {
 /// error a Device gives for the same package, whatever is wrong with it.
 #[test]
 fn a_sender_checks_the_payload_as_a_device_does() {
-    let intact = Package::build(payload(), info(), &dev_key());
+    let intact = app_package::build(payload(), info(), &dev_key());
     let mut flipped = payload();
     flipped[0] ^= 1;
-    let mut damaged = Package::build(payload(), info(), &dev_key())
+    let mut damaged = app_package::build(payload(), info(), &dev_key())
         .payload()
         .to_vec();
     damaged.truncate(damaged.len() - 1);

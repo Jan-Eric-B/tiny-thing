@@ -50,7 +50,7 @@ device-binaries from="":
   ls -l "{{bin_dir}}"
 
 # Sign a built Device app into an App update package (ticket 13): the dev key by default, which only dev images trust. Runs the packer from crates/app-package on this machine, no cross-compiling.
-app-package version=workspace_version elf=("../target/" + device_target + "/release/device-app") out=("../target/app-update/device-app-" + workspace_version + ".ttapp") key="../keys/dev/app-update.key":
+app-package version=workspace_version elf=("../target/" + device_target + "/release/device-app") out=("../target/app-update/device-app-" + workspace_version + ".ttapp") key="../keys/dev/device-update.key":
   #!/usr/bin/env bash
   set -euo pipefail
   file -b "{{elf}}" | grep -q 'ELF 64-bit LSB.*ARM aarch64.*statically linked' \
@@ -62,7 +62,7 @@ app-package version=workspace_version elf=("../target/" + device_target + "/rele
   sha256sum "{{out}}"
 
 # Sign the boot and root images of a built TinyThing OS into an OS update package (ticket 14): the dev key by default, which only dev images trust. Pass the boot partition's FAT image and the squashfs from the deploy folder. Runs the packer from crates/os-package on this machine, no cross-compiling.
-os-package boot root version=workspace_version out=("../target/os-update/tinything-os-" + workspace_version + ".ttos") key="../keys/dev/app-update.key":
+os-package boot root version=workspace_version out=("../target/os-update/tinything-os-" + workspace_version + ".ttos") key="../keys/dev/device-update.key":
   #!/usr/bin/env bash
   set -euo pipefail
   mkdir -p "$(dirname "{{out}}")"

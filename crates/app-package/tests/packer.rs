@@ -24,13 +24,13 @@ fn keygen_then_pack_gives_a_package_the_new_key_verifies() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("device-app"), b"\x7fELF stand-in").unwrap();
 
-    let keygen = packer(&["keygen", "app-update"], dir.path());
+    let keygen = packer(&["keygen", "device-update"], dir.path());
     assert!(keygen.status.success(), "{keygen:?}");
     let pack = packer(
         &[
             "pack",
             "--key",
-            "app-update.key",
+            "device-update.key",
             "--version",
             "0.3.0",
             "device-app",
@@ -58,7 +58,7 @@ fn pack_refuses_a_file_that_is_not_an_elf_binary() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("notes.txt"), b"hello").unwrap();
     assert!(
-        packer(&["keygen", "app-update"], dir.path())
+        packer(&["keygen", "device-update"], dir.path())
             .status
             .success()
     );
@@ -67,7 +67,7 @@ fn pack_refuses_a_file_that_is_not_an_elf_binary() {
         &[
             "pack",
             "--key",
-            "app-update.key",
+            "device-update.key",
             "--version",
             "0.3.0",
             "--local-protocol",
@@ -92,7 +92,7 @@ fn pack_refuses_a_version_that_is_not_major_minor_patch() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("device-app"), b"ELF stand-in").unwrap();
     assert!(
-        packer(&["keygen", "app-update"], dir.path())
+        packer(&["keygen", "device-update"], dir.path())
             .status
             .success()
     );
@@ -102,7 +102,7 @@ fn pack_refuses_a_version_that_is_not_major_minor_patch() {
             &[
                 "pack",
                 "--key",
-                "app-update.key",
+                "device-update.key",
                 "--version",
                 version,
                 "device-app",

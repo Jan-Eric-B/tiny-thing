@@ -113,7 +113,7 @@ mod tests {
             target: "aarch64-unknown-linux-musl".to_owned(),
             local_protocol: protocol::local::LOCAL_PROTOCOL_VERSION,
         };
-        Package::build(b"program".to_vec(), info, &SigningKey::from_bytes(&[7; 32]))
+        app_package::build(b"program".to_vec(), info, &SigningKey::from_bytes(&[7; 32]))
     }
 
     #[test]

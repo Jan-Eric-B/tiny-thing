@@ -42,7 +42,7 @@ fn package(len: usize) -> Package {
         target: "aarch64-unknown-linux-musl".to_owned(),
         local_protocol: protocol::local::LOCAL_PROTOCOL_VERSION,
     };
-    Package::build(payload, info, &SigningKey::from_bytes(&[7; 32]))
+    app_package::build(payload, info, &SigningKey::from_bytes(&[7; 32]))
 }
 
 fn running(identity: PackageIdentity) -> UpdateStatus {

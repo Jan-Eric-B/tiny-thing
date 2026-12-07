@@ -1,7 +1,9 @@
-//! The packer: makes signed OS update packages. Keys are the App update
-//! keys (`app-package keygen`): one key signs both kinds of package.
+//! The packer: makes Device update keys and signed OS update packages. One
+//! Device update key signs both kinds of package, so `keygen` here and
+//! `app-package keygen` make the same kind of key.
 //!
 //! ```text
+//! os-package keygen <stem>     writes <stem>.key and <stem>.pub
 //! os-package pack --key <file> --version <v> --boot <file> --root <file> -o <out>
 //! ```
 
@@ -9,11 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use os_package::{OsPackage, read_signing_key};
+use os_package::{OsPackage, read_signing_key, write_key_pair};
 use protocol::SoftwareVersion;
 
 #[derive(Parser)]
-#[command(about = "Makes signed OS update packages")]
+#[command(about = "Makes Device update keys and signed OS update packages")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -21,6 +23,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Makes a new Device update key pair: <stem>.key (secret) and
+    /// <stem>.pub. Never replaces existing files.
+    Keygen { stem: PathBuf },
     /// Packs the boot and root images of a TinyThing OS into a signed
     /// package.
     Pack {
@@ -55,16 +60,36 @@ fn main() -> ExitCode {
 }
 
 fn run(command: Command) -> Result<(), String> {
-    let Command::Pack {
-        key,
-        version,
-        boot,
-        root,
-        output,
-    } = command;
-    let key = read_signing_key(&key).map_err(|error| error.to_string())?;
-    let boot_image = read_image(&boot)?;
-    let root_image = read_image(&root)?;
+    match command {
+        Command::Keygen { stem } => {
+            write_key_pair(&stem).map_err(|error| error.to_string())?;
+            println!(
+                "wrote {} and {}",
+                stem.with_extension("key").display(),
+                stem.with_extension("pub").display()
+            );
+            Ok(())
+        }
+        Command::Pack {
+            key,
+            version,
+            boot,
+            root,
+            output,
+        } => pack(&key, version, &boot, &root, &output),
+    }
+}
+
+fn pack(
+    key: &Path,
+    version: SoftwareVersion,
+    boot: &Path,
+    root: &Path,
+    output: &Path,
+) -> Result<(), String> {
+    let key = read_signing_key(key).map_err(|error| error.to_string())?;
+    let boot_image = read_image(boot)?;
+    let root_image = read_image(root)?;
     if boot_image.get(510..512) != Some(&[0x55, 0xaa]) {
         return Err(format!(
             "{}: not a FAT image (no boot sector signature)",
@@ -74,9 +99,12 @@ fn run(command: Command) -> Result<(), String> {
     if !root_image.starts_with(b"hsqs") {
         return Err(format!("{}: not a squashfs image", root.display()));
     }
-    let package = OsPackage::build(version, &boot_image, &root_image, &key)
+    let package = os_package::build(version, &boot_image, &root_image, &key)
         .map_err(|error| error.to_string())?;
-    write_package(&package, &output).map_err(|error| format!("{}: {error}", output.display()))?;
+    // What a Device would refuse (an image larger than its partition) is
+    // refused here.
+    package.check_payload().map_err(|error| error.to_string())?;
+    write_package(&package, output).map_err(|error| format!("{}: {error}", output.display()))?;
     println!(
         "wrote {} (boot {} of {} bytes, root {} bytes)",
         output.display(),

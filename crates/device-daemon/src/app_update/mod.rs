@@ -373,10 +373,9 @@ fn identity_of(manifest: &Manifest) -> PackageIdentity {
 
 fn refused_for(error: &VerifyError) -> RefusedReason {
     match error {
-        VerifyError::NoTrustedKeys | VerifyError::UntrustedKey => RefusedReason::UntrustedKey,
-        VerifyError::BadSignature => RefusedReason::BadSignature,
+        VerifyError::Signature(error) => (*error).into(),
         VerifyError::TooLarge { .. } => RefusedReason::TooLarge,
-        VerifyError::Length { .. } | VerifyError::HashMismatch => RefusedReason::Damaged,
+        VerifyError::Stream(error) => (*error).into(),
     }
 }
 

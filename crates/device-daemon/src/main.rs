@@ -59,7 +59,7 @@ struct Args {
     #[arg(long, default_value = "/usr/lib/tinything/device-app")]
     builtin_app: PathBuf,
 
-    /// Folder of the App update keys to trust: every `*.pub` file in it.
+    /// Folder of the Device update keys to trust: every `*.pub` file in it.
     /// Without it, or with no key in it, every App update is refused.
     #[arg(long)]
     update_keys: Option<PathBuf>,
@@ -85,7 +85,7 @@ impl Args {
         let app_dir = self.app_dir.as_ref()?;
         let trusted_keys = match &self.update_keys {
             Some(folder) => TrustedKeys::load(folder).unwrap_or_else(|error| {
-                tracing::error!(%error, "cannot read the App update keys; trusting none");
+                tracing::error!(%error, "cannot read the Device update keys; trusting none");
                 TrustedKeys::none()
             }),
             None => TrustedKeys::none(),

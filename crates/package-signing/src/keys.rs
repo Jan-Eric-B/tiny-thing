@@ -1,4 +1,4 @@
-//! Update keys as files.
+//! Device update keys as files: one key signs App and OS packages alike.
 //!
 //! Both halves of a key pair are text files holding one line: the key's 32
 //! bytes as 64 lowercase hex digits. The secret half is `<name>.key` (the

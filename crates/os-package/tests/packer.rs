@@ -1,4 +1,4 @@
-//! The packer binary: `os-package pack`.
+//! The packer binary: `os-package keygen` and `os-package pack`.
 
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
@@ -18,13 +18,13 @@ fn packer(args: &[&str], dir: &Path) -> Output {
         .unwrap()
 }
 
-/// A folder with an update key (made as App update keys are: the same key
-/// file signs both kinds), a boot image of 8 blocks that is a FAT image as
-/// far as the packer can tell and has data in its first two, and a root
-/// image that is a squashfs as far as it can tell.
+/// A folder with a Device update key made by the packer, a boot image of 8
+/// blocks that is a FAT image as far as the packer can tell and has data in
+/// its first two, and a root image that is a squashfs as far as it can tell.
 fn folder() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    app_package::write_key_pair(&dir.path().join("app-update")).unwrap();
+    let keygen = packer(&["keygen", "device-update"], dir.path());
+    assert!(keygen.status.success(), "{keygen:?}");
     let mut boot = vec![0; 8 * 4096];
     boot[510] = 0x55;
     boot[511] = 0xaa;
@@ -39,7 +39,7 @@ fn pack(dir: &Path, version: &str, boot: &str, root: &str) -> Output {
         &[
             "pack",
             "--key",
-            "app-update.key",
+            "device-update.key",
             "--version",
             version,
             "--boot",
@@ -63,11 +63,8 @@ fn pack_gives_a_package_the_update_key_verifies() {
     let package =
         OsPackage::read_from(fs::File::open(dir.path().join("out.ttos")).unwrap()).unwrap();
     let trusted = TrustedKeys::load(dir.path()).unwrap();
-    let sizes = PartitionSizes {
-        boot: 64 << 20,
-        root: 516 << 20,
-    };
-    let mut verifier = OsVerifier::begin(package.signed_manifest(), &trusted, sizes).unwrap();
+    let mut verifier =
+        OsVerifier::begin(package.signed_manifest(), &trusted, PartitionSizes::DEVICE).unwrap();
     verifier.update(package.payload()).unwrap();
     let manifest = verifier.finish().unwrap();
     assert_eq!(manifest.version, SoftwareVersion::new(0, 4, 0));
@@ -75,7 +72,7 @@ fn pack_gives_a_package_the_update_key_verifies() {
     // Trimmed after the second block.
     assert_eq!(manifest.boot.len, 2 * 4096);
     assert_eq!(manifest.root.len, 20);
-    assert_eq!(package.root(), b"hsqs a stand-in root");
+    assert!(package.payload().ends_with(b"hsqs a stand-in root"));
 }
 
 #[test]

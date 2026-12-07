@@ -1,4 +1,4 @@
-//! The packer: makes App update keys and signed Device app packages.
+//! The packer: makes Device update keys and signed Device app packages.
 //!
 //! ```text
 //! app-package keygen <stem>     writes <stem>.key and <stem>.pub
@@ -14,7 +14,7 @@ use protocol::SoftwareVersion;
 use protocol::local::{LOCAL_PROTOCOL_VERSION, LocalProtocolVersion};
 
 #[derive(Parser)]
-#[command(about = "Makes App update keys and signed Device app packages")]
+#[command(about = "Makes Device update keys and signed Device app packages")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -22,8 +22,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Makes a new key pair: <stem>.key (secret) and <stem>.pub. Never
-    /// replaces existing files.
+    /// Makes a new Device update key pair: <stem>.key (secret) and
+    /// <stem>.pub. Never replaces existing files.
     Keygen { stem: PathBuf },
     /// Packs a Device app binary into a signed package.
     Pack {
@@ -95,7 +95,7 @@ fn run(command: Command) -> Result<(), String> {
                 target,
                 local_protocol: LocalProtocolVersion(local_protocol),
             };
-            let package = Package::build(payload, info, &key);
+            let package = app_package::build(payload, info, &key);
             write_package(&package, &output)
                 .map_err(|error| format!("{}: {error}", output.display()))?;
             println!("wrote {}", output.display());

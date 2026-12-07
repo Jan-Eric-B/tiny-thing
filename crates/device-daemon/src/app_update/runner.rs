@@ -412,7 +412,7 @@ mod tests {
     use super::*;
     use crate::app_update::layout::{Faults, Loaded};
     use crate::app_update::{AppDir, AppUpdateConfig};
-    use app_package::{AppInfo, Package, SigningKey, TrustedKeys};
+    use app_package::{AppInfo, SigningKey, TrustedKeys};
     use protocol::local::LOCAL_PROTOCOL_VERSION;
     use protocol::{DeviceStatus, SoftwareVersion};
     use std::io;
@@ -471,7 +471,7 @@ mod tests {
         std::fs::write(&builtin, b"the built-in Device app").unwrap();
         let dir = AppDir::new(folder.path().join("opt"), builtin);
         let program = b"the new Device app";
-        let package = Package::build(
+        let package = app_package::build(
             program.to_vec(),
             AppInfo {
                 version: SoftwareVersion::new(0, 3, 0),

@@ -28,7 +28,8 @@ fast_image_resize = "6.2.0"
 # Slint's font library, only to choose how it reaches fontconfig (device-app).
 fontique = { version = "0.12.0", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
-# Random seed of a new update key (app-package keygen, via package-signing).
+# Random seed of a new Device update key (the packers' keygen, via
+# package-signing).
 getrandom = "0.4.3"
 i-slint-backend-testing = "1.19.0"
 # Decodes the Artwork a Media session supplies; the formats Windows players

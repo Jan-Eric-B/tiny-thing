@@ -255,7 +255,7 @@ async fn an_os_update_is_refused_as_unsupported() {
 async fn a_device_daemon_without_app_updates_refuses_them_as_unsupported() {
     let _still = keep_clock_still();
     let daemon = start_device_daemon().await;
-    let package = Package::build(
+    let package = app_package::build(
         NEW_APP.to_vec(),
         AppInfo {
             version: NEW,
@@ -425,7 +425,7 @@ fn the_watchdog_heartbeat_keeps_beating_while_a_large_package_arrives() {
         updates.opened().await;
         // About the size of the Device app without its fonts.
         let program: Vec<u8> = (0..13_000_000_u32).map(|n| (n % 251) as u8).collect();
-        let package = Package::build(
+        let package = app_package::build(
             program,
             AppInfo {
                 version: NEW,

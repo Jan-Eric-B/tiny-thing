@@ -13,7 +13,7 @@ fn package() -> Package {
         target: "aarch64-unknown-linux-musl".into(),
         local_protocol: LocalProtocolVersion(1),
     };
-    Package::build(b"abc".to_vec(), info, &SigningKey::from_bytes(&[7; 32]))
+    app_package::build(b"abc".to_vec(), info, &SigningKey::from_bytes(&[7; 32]))
 }
 
 fn file(package: &Package) -> Vec<u8> {

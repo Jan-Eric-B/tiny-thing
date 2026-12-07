@@ -165,7 +165,7 @@ fn package_with(
     target: &str,
     local_protocol: LocalProtocolVersion,
 ) -> Package {
-    Package::build(
+    app_package::build(
         program.to_vec(),
         AppInfo {
             version: NEW,

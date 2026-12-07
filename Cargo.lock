@@ -4867,8 +4867,11 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
+ "postcard",
  "protocol",
+ "serde",
  "sha2 0.11.1",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

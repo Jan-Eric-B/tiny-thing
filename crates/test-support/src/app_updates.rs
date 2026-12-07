@@ -317,7 +317,7 @@ impl AppUpdateDaemon {
     /// signed with the trusted key, for the Device's target and local
     /// protocol.
     pub fn package(&self, program: &[u8], version: SoftwareVersion) -> Package {
-        Package::build(
+        app_package::build(
             program.to_vec(),
             AppInfo {
                 version,

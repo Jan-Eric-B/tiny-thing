@@ -216,7 +216,7 @@ async fn the_tray_app_is_served_while_app_updates_get_ready() {
     let app_dir = AppDir::new(folder.path().join("opt"), builtin);
     let supervisor = Arc::new(HeldSupervisor::default());
     let key = SigningKey::from_bytes(&TRUSTED_KEY_SEED);
-    let package = Package::build(
+    let package = app_package::build(
         NEW_APP.to_vec(),
         AppInfo {
             version: NEW,
@@ -239,7 +239,7 @@ async fn the_tray_app_is_served_while_app_updates_get_ready() {
     let mut client = ChannelClient::connect(second.tray_address).await;
     let status = client.status().await;
     assert_eq!(status.installed_app, None);
-    let other = Package::build(
+    let other = app_package::build(
         OTHER_APP.to_vec(),
         AppInfo {
             version: NEW,
@@ -281,7 +281,7 @@ async fn an_app_folder_that_cannot_be_used_refuses_app_updates_and_serves_on() {
     let mut client = ChannelClient::connect(daemon.tray_address).await;
     assert_eq!(client.status().await.installed_app, None);
 
-    let package = Package::build(
+    let package = app_package::build(
         NEW_APP.to_vec(),
         AppInfo {
             version: NEW,

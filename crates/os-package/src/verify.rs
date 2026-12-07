@@ -1,8 +1,10 @@
 //! The check of an incoming OS package (see the crate's docs).
 
-use package_signing::{SignatureError, StreamCheck, StreamError};
+use std::ops::Range;
 
-use crate::{HARDWARE, OsManifest, Part, SignedOsManifest, TrustedKeys};
+use package_signing::{PayloadCheck, SignatureError, StreamCheck, StreamError};
+
+use crate::{HARDWARE, OsManifest, SignedOsManifest, TrustedKeys};
 
 /// Which image of the payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,19 +30,53 @@ pub struct PartitionSizes {
     pub root: u64,
 }
 
-/// Checks one incoming package: the head at Begin, each part as it has
-/// arrived whole, the length and hash of the whole payload at End. Once it
-/// returns an error the package is refused; there is no recovering a
-/// verifier.
+impl PartitionSizes {
+    /// The partitions of a Slot on the Car Thing as TinyThing OS lays them
+    /// out: `boot_<slot>` 64 MiB, `root_<slot>` 516 MiB. A sender checks a
+    /// package against these; a Device daemon passes the sizes it finds.
+    pub const DEVICE: Self = Self {
+        boot: 64 * 1024 * 1024,
+        root: 516 * 1024 * 1024,
+    };
+}
+
+/// A chunk of the payload split at the end of the boot image: the bytes
+/// that go to the boot partition, then those that go to the root partition.
+/// Either may be empty. As an iterator it gives the pieces that are not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pieces<'a> {
+    pub boot: &'a [u8],
+    pub root: &'a [u8],
+}
+
+impl<'a> IntoIterator for Pieces<'a> {
+    type Item = (OsPart, &'a [u8]);
+    type IntoIter = std::iter::Filter<
+        std::array::IntoIter<(OsPart, &'a [u8]), 2>,
+        fn(&(OsPart, &'a [u8])) -> bool,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        [(OsPart::Boot, self.boot), (OsPart::Root, self.root)]
+            .into_iter()
+            .filter(|(_, bytes)| !bytes.is_empty())
+    }
+}
+
+/// Checks one incoming package: the head at Begin, then the payload as it
+/// arrives, attributed to its images: the boot image as soon as it is whole,
+/// the root image at End. Once it returns an error the package is refused;
+/// there is no recovering a verifier.
 #[derive(Debug)]
 pub struct OsVerifier {
     manifest: OsManifest,
-    check: PayloadCheck,
+    boot_partition: u64,
+    check: OsCheck,
 }
 
 impl OsVerifier {
     /// Checks the signed head of a package: its signature against `trusted`
-    /// first, then its hardware, that it agrees with itself, and that each
+    /// first, then its hardware, that neither image is empty, and that each
     /// image fits its partition in `sizes`. Nothing of the payload is needed
     /// yet, so a foreign or oversized package is refused before its first
     /// payload byte.
@@ -49,22 +85,12 @@ impl OsVerifier {
         trusted: &TrustedKeys,
         sizes: PartitionSizes,
     ) -> Result<Self, OsVerifyError> {
-        signed.head.verify(trusted)?;
-        let manifest = signed.manifest.clone();
-        let check = PayloadCheck::new(manifest.clone())?;
-        for (part, image, capacity) in [
-            (OsPart::Boot, manifest.boot, sizes.boot),
-            (OsPart::Root, manifest.root, sizes.root),
-        ] {
-            if image.len > capacity {
-                return Err(OsVerifyError::PartTooLarge {
-                    part,
-                    len: image.len,
-                    capacity,
-                });
-            }
-        }
-        Ok(Self { manifest, check })
+        let manifest = signed.verify(trusted)?.clone();
+        Ok(Self {
+            check: OsCheck::new(&manifest, sizes)?,
+            boot_partition: sizes.boot,
+            manifest,
+        })
     }
 
     /// The manifest, signature checked; the payload is checked as it
@@ -74,124 +100,128 @@ impl OsVerifier {
         &self.manifest
     }
 
-    /// The next part of the payload. A payload that runs past its announced
-    /// length is refused here, as soon as it does, and so is a boot or root
-    /// image with the wrong hash, as soon as it has arrived whole.
-    pub fn update(&mut self, chunk: &[u8]) -> Result<(), OsVerifyError> {
-        self.check.update(chunk)
+    /// The stretch of the boot partition after the boot image, in bytes
+    /// from its start: the Device daemon fills it with zeros before it
+    /// switches Slots, and its read-back finds only zeros there (the
+    /// format's contract, see the crate's docs). Empty when the image fills
+    /// the partition.
+    #[must_use]
+    pub fn boot_tail(&self) -> Range<u64> {
+        // Begin made sure the image fits the partition.
+        self.manifest.boot.len..self.boot_partition
     }
 
-    /// The end of the payload: checks its length and hash, and hands back the
-    /// manifest it now matches.
+    /// The next part of the payload, split into the bytes for the boot
+    /// partition and those for the root partition. A payload that runs past
+    /// its announced length is refused here, as soon as it does, and so is a
+    /// boot image with the wrong hash, as soon as it has arrived whole.
+    pub fn update<'a>(&mut self, chunk: &'a [u8]) -> Result<Pieces<'a>, OsVerifyError> {
+        self.check.receive(chunk)
+    }
+
+    /// The end of the payload: checks that both images are whole and the
+    /// root image's hash, and hands back the manifest the payload now
+    /// matches.
     pub fn finish(self) -> Result<OsManifest, OsVerifyError> {
         self.check.finish()?;
         Ok(self.manifest)
     }
 }
 
-/// Whether `payload` is what `manifest` states, the check the Device makes
-/// of the payload and the sender repeats before it sends.
-pub(crate) fn check_payload(manifest: &OsManifest, payload: &[u8]) -> Result<(), OsVerifyError> {
-    let mut check = PayloadCheck::new(manifest.clone())?;
-    check.update(payload)?;
-    check.finish()
-}
-
-/// The check of a payload against its manifest: the manifest names the
-/// hardware and agrees with itself, the payload does not run past its length,
-/// the boot image and then the root image have their length and hash as soon
-/// as they are whole, and at the end the payload has its length and hash.
+/// The check of a payload against its manifest, shared by the Device (the
+/// [`OsVerifier`], as the payload arrives) and the sender
+/// (`OsPackage::check_payload`, before it sends): the manifest names the
+/// hardware and two images that are not empty and fit their partitions; the
+/// boot image has its length and hash as soon as it is whole, the root
+/// image at the end, and the payload does not run past the root image.
 #[derive(Debug)]
-struct PayloadCheck {
-    /// The whole payload.
-    payload: StreamCheck,
-    /// The image being received; none once both are whole.
+pub struct OsCheck {
+    /// The boot image's check until it is whole, then none.
     boot: Option<StreamCheck>,
-    root: Option<StreamCheck>,
+    root: StreamCheck,
 }
 
-impl PayloadCheck {
-    fn new(manifest: OsManifest) -> Result<Self, OsVerifyError> {
+impl OsCheck {
+    pub(crate) fn new(manifest: &OsManifest, sizes: PartitionSizes) -> Result<Self, OsVerifyError> {
         if manifest.hardware != HARDWARE {
             return Err(OsVerifyError::WrongHardware {
-                found: manifest.hardware,
+                found: manifest.hardware.clone(),
             });
         }
-        let Part { len: boot, .. } = manifest.boot;
-        let Part { len: root, .. } = manifest.root;
-        if boot == 0 || root == 0 || boot.checked_add(root) != Some(manifest.payload_len) {
-            return Err(OsVerifyError::InconsistentManifest);
+        let images = [
+            (OsPart::Boot, manifest.boot, sizes.boot),
+            (OsPart::Root, manifest.root, sizes.root),
+        ];
+        for (part, image, _) in images {
+            if image.len == 0 {
+                return Err(OsVerifyError::EmptyPart { part });
+            }
+        }
+        for (part, image, capacity) in images {
+            if image.len > capacity {
+                return Err(OsVerifyError::PartTooLarge {
+                    part,
+                    len: image.len,
+                    capacity,
+                });
+            }
         }
         Ok(Self {
-            payload: StreamCheck::new(manifest.payload_len, manifest.payload_sha256),
-            boot: Some(StreamCheck::new(boot, manifest.boot.sha256)),
-            root: Some(StreamCheck::new(root, manifest.root.sha256)),
+            boot: Some(StreamCheck::new(manifest.boot.len, manifest.boot.sha256)),
+            root: StreamCheck::new(manifest.root.len, manifest.root.sha256),
         })
     }
 
+    fn receive<'a>(&mut self, chunk: &'a [u8]) -> Result<Pieces<'a>, OsVerifyError> {
+        // While the boot image is not whole, a chunk is the boot image's up
+        // to the end of it.
+        let boot_len = self.boot.as_ref().map_or(0, |boot| {
+            usize::try_from(boot.remaining()).map_or(chunk.len(), |left| left.min(chunk.len()))
+        });
+        let (boot, root) = chunk.split_at(boot_len);
+        if let Some(check) = &mut self.boot {
+            check.update(boot).map_err(part_error(OsPart::Boot))?;
+        }
+        if let Some(whole) = self.boot.take_if(|check| check.remaining() == 0) {
+            whole.finish().map_err(part_error(OsPart::Boot))?;
+        }
+        // Empty unless the boot image is whole.
+        self.root.update(root).map_err(part_error(OsPart::Root))?;
+        Ok(Pieces { boot, root })
+    }
+}
+
+impl PayloadCheck for OsCheck {
+    type Error = OsVerifyError;
+
     fn update(&mut self, chunk: &[u8]) -> Result<(), OsVerifyError> {
-        self.payload.update(chunk)?;
-        let mut rest = chunk;
-        if let Some(boot) = &mut self.boot {
-            let (own, after) = rest.split_at(rest.len().min(to_usize(boot.remaining())));
-            boot.update(own)?;
-            rest = after;
-            if boot.remaining() == 0 {
-                finish_part(self.boot.take(), OsPart::Boot)?;
-            }
-        }
-        // The boot image is whole, or the chunk ended inside it.
-        if self.boot.is_none()
-            && let Some(root) = &mut self.root
-        {
-            root.update(rest)?;
-            if root.remaining() == 0 {
-                finish_part(self.root.take(), OsPart::Root)?;
-            }
-        }
-        Ok(())
+        self.receive(chunk).map(drop)
     }
 
     fn finish(self) -> Result<(), OsVerifyError> {
-        Ok(self.payload.finish()?)
+        if let Some(boot) = self.boot {
+            boot.finish().map_err(part_error(OsPart::Boot))?;
+        }
+        self.root.finish().map_err(part_error(OsPart::Root))
     }
 }
 
-/// `usize` of a length that is at most the size of a chunk.
-fn to_usize(len: u64) -> usize {
-    usize::try_from(len).unwrap_or(usize::MAX)
-}
-
-fn finish_part(check: Option<StreamCheck>, part: OsPart) -> Result<(), OsVerifyError> {
-    check
-        .map_or(Ok(()), StreamCheck::finish)
-        .map_err(|error| match error {
-            StreamError::HashMismatch => OsVerifyError::PartHashMismatch { part },
-            // A part is finished only when it has its length.
-            StreamError::Length { expected, received } => {
-                OsVerifyError::Length { expected, received }
-            }
-        })
+fn part_error(part: OsPart) -> impl Fn(StreamError) -> OsVerifyError {
+    move |error| OsVerifyError::Stream { part, error }
 }
 
 /// Why an OS update package is refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OsVerifyError {
-    /// The Device trusts no update key at all, so it takes no update.
-    #[error("this Device trusts no update key")]
-    NoTrustedKeys,
-    /// Signed by a key this Device does not trust.
-    #[error("the package is signed with a key this Device does not trust")]
-    UntrustedKey,
-    /// The signature does not match the manifest.
-    #[error("the package signature does not match its manifest")]
-    BadSignature,
+    /// The head's signature is not accepted.
+    #[error(transparent)]
+    Signature(#[from] SignatureError),
     /// The package is for other hardware than the Device.
     #[error("the package is for {found:?}, not for {HARDWARE:?}")]
     WrongHardware { found: String },
-    /// An image of nothing, or lengths that do not add up to the payload.
-    #[error("the package manifest does not agree with itself")]
-    InconsistentManifest,
+    /// An image of nothing: no OS boots from it.
+    #[error("the package's {part} image is empty")]
+    EmptyPart { part: OsPart },
     /// An image longer than the partition it is written to.
     #[error("the {part} image is {len} bytes, its partition holds {capacity}")]
     PartTooLarge {
@@ -199,33 +229,13 @@ pub enum OsVerifyError {
         len: u64,
         capacity: u64,
     },
-    /// The payload ended early (at End) or ran past its length (as it
-    /// arrived).
-    #[error("the payload is {received} bytes, the manifest says {expected}")]
-    Length { expected: u64, received: u64 },
-    /// The boot or root image does not match its hash in the manifest.
-    #[error("the {part} image does not match the hash in the manifest")]
-    PartHashMismatch { part: OsPart },
-    /// Each image matches its hash, the payload as a whole does not.
-    #[error("the payload does not match the hash in the manifest")]
-    HashMismatch,
-}
-
-impl From<SignatureError> for OsVerifyError {
-    fn from(error: SignatureError) -> Self {
-        match error {
-            SignatureError::NoTrustedKeys => Self::NoTrustedKeys,
-            SignatureError::UntrustedKey => Self::UntrustedKey,
-            SignatureError::BadSignature => Self::BadSignature,
-        }
-    }
-}
-
-impl From<StreamError> for OsVerifyError {
-    fn from(error: StreamError) -> Self {
-        match error {
-            StreamError::Length { expected, received } => Self::Length { expected, received },
-            StreamError::HashMismatch => Self::HashMismatch,
-        }
-    }
+    /// An image ended early (at End), ran past its length (the root image,
+    /// as it arrived) or has another hash. The part tells the Device daemon
+    /// which partition holds bytes it must not use.
+    #[error("the {part} image has {error}")]
+    Stream {
+        part: OsPart,
+        #[source]
+        error: StreamError,
+    },
 }

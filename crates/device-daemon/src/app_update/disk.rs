@@ -284,7 +284,7 @@ mod tests {
     const NEW: &[u8] = b"the new Device app";
 
     fn package(program: &[u8]) -> Package {
-        Package::build(
+        app_package::build(
             program.to_vec(),
             AppInfo {
                 version: SoftwareVersion::new(0, 1, 0),
