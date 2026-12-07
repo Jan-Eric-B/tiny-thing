@@ -8,6 +8,13 @@ use serde::Serialize;
 use tray_core::guidance::{FLASHTHING_VERSION, FLASHTHING_WINDOWS_SHA256, Guidance, GuidanceKind};
 use tray_core::usb::OldFirmware;
 
+/// The page of Zadig, the tool that binds the WinUSB driver.
+///
+/// The form with the closing slash is the one the webview reports for a
+/// clicked link and the one the capability allows: its scope compares the
+/// text of the URL.
+const ZADIG_URL: &str = "https://zadig.akeo.ie/";
+
 /// The name of the flashthing-cli download for Windows.
 const FLASHTHING_WINDOWS_EXE: &str = "flashthing-cli-windows-x86_64.exe";
 
@@ -19,13 +26,17 @@ pub enum GuidanceKindView {
     Flash,
 }
 
-/// One step of a guidance: what to do, and a command or address to copy for
-/// it, shown as text to select (there is no clipboard).
+/// One step of a guidance: what to do, a command or address to copy for it,
+/// shown as text to select (there is no clipboard), or a web page to open in
+/// the browser. The settings window's capability allows opening only the
+/// pages named in it (capabilities/settings.json): a new link needs an entry
+/// there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StepView {
     pub text: String,
     pub code: Option<String>,
+    pub link: Option<String>,
 }
 
 /// The words of a guidance: a title, paragraphs before the numbered steps,
@@ -44,6 +55,7 @@ fn step(text: &str) -> StepView {
     StepView {
         text: text.to_owned(),
         code: None,
+        link: None,
     }
 }
 
@@ -51,6 +63,15 @@ fn step_with_code(text: &str, code: &str) -> StepView {
     StepView {
         text: text.to_owned(),
         code: Some(code.to_owned()),
+        link: None,
+    }
+}
+
+fn step_with_link(text: &str, url: &str) -> StepView {
+    StepView {
+        text: text.to_owned(),
+        code: None,
+        link: Some(url.to_owned()),
     }
 }
 
@@ -116,7 +137,11 @@ fn flash_view() -> GuidanceView {
                 "Check the download in PowerShell, in its folder. The command prints True when the file is the right one; do not go on if it prints False:",
                 &format!("(Get-FileHash .\\{FLASHTHING_WINDOWS_EXE}).Hash -eq '{FLASHTHING_WINDOWS_SHA256}'"),
             ),
-            step("Once per computer, bind the WinUSB driver to the Car Thing with Zadig (zadig.akeo.ie): run it as administrator, choose Options > List All Devices, pick the entry with the USB ID 1B8E C003, choose WinUSB as the driver and click Replace Driver (or Install Driver)."),
+            step_with_link(
+                "Once per computer, the Car Thing needs the WinUSB driver, which the free tool Zadig binds to it. Download Zadig from its page:",
+                ZADIG_URL,
+            ),
+            step("Run Zadig as administrator and choose Options > List All Devices. Choose GX-CHIP in the list: that is the Car Thing in recovery mode. Check that the USB ID fields below the list show 1B8E and C003. Set the driver to WinUSB and click Replace Driver (or Install Driver when no driver is installed yet)."),
             step_with_code(
                 "Flash it in PowerShell, in the folder of the tool, while the Car Thing is still in recovery mode. Put the path of the TinyThing OS image zip in place of <image zip>, inside the quotes. Do not touch the cable until it ends:",
                 &format!(".\\{FLASHTHING_WINDOWS_EXE} '<image zip>'"),
@@ -125,7 +150,7 @@ fn flash_view() -> GuidanceView {
             step("Unplug the Car Thing and plug it in again normally, without holding any button. It then connects by itself."),
         ],
         notes: vec![
-            "If the tool stops with a device-not-found or access error after the Car Thing restarted during the Flash, Windows lists the Car Thing again without the WinUSB driver. Open Zadig again, choose Options > List All Devices, pick the entry whose USB ID starts with 1B8E and whose driver is not WinUSB, and bind WinUSB to it as before. Then put the Car Thing into recovery mode again (unplug it, hold buttons 1 and 4 while you plug the cable in, let go after a few seconds) and run the Flash command again.".to_owned(),
+            "If the tool stops with a device-not-found or access error after the Car Thing restarted during the Flash, Windows lists the Car Thing again without the WinUSB driver. Run Zadig as administrator again and choose Options > List All Devices. Choose GX-CHIP in the list, check that the USB ID fields show 1B8E and C003 and that the driver is not WinUSB yet, and bind WinUSB to it as before. Then put the Car Thing into recovery mode again (unplug it, hold buttons 1 and 4 while you plug the cable in, let go after a few seconds) and run the Flash command again.".to_owned(),
         ],
     }
 }
@@ -260,21 +285,46 @@ mod tests {
             &format!("/releases/download/v{FLASHTHING_VERSION}/flashthing-cli-windows-x86_64.exe"),
         );
         let check = step_with(&view, FLASHTHING_WINDOWS_SHA256);
-        let driver = step_with(&view, "Zadig");
+        let zadig = step_with(&view, "Zadig");
+        let driver = step_with(&view, "GX-CHIP");
         let flash = step_with(&view, "'<image zip>'");
         let result = step_with(&view, "done!");
         let replug = step_with(&view, "plug it in again");
         assert!(download < check, "{words}");
-        assert!(check < driver, "{words}");
+        assert!(check < zadig, "{words}");
+        assert!(zadig < driver, "{words}");
         assert!(driver < flash, "{words}");
         assert!(flash < result, "{words}");
         assert!(result < replug, "{words}");
-        assert!(view.steps[driver].text.contains("WinUSB"), "{words}");
-        assert!(view.steps[driver].text.contains("1B8E C003"), "{words}");
+        let driver_text = &view.steps[driver].text;
+        assert!(driver_text.contains("as administrator"), "{words}");
+        assert!(
+            driver_text.contains("Options > List All Devices"),
+            "{words}"
+        );
+        assert!(driver_text.contains("USB ID fields"), "{words}");
+        assert!(
+            driver_text.contains("1B8E") && driver_text.contains("C003"),
+            "{words}"
+        );
+        assert!(driver_text.contains("WinUSB"), "{words}");
+        assert!(driver_text.contains("Replace Driver"), "{words}");
+        assert!(driver_text.contains("Install Driver"), "{words}");
         assert!(
             view.steps[result].text.contains("exits with code 0"),
             "{words}"
         );
+    }
+
+    #[test]
+    fn the_zadig_step_links_the_zadig_page_and_the_list_names_the_car_thing_gx_chip() {
+        let view = flash();
+        let zadig = &view.steps[step_with(&view, "Zadig")];
+        assert_eq!(zadig.link.as_deref(), Some("https://zadig.akeo.ie/"));
+        // Zadig's list has no USB ID: the entry is found by its name.
+        let driver = &view.steps[step_with(&view, "GX-CHIP")];
+        assert!(!driver.text.contains("entry with the USB ID"));
+        assert!(view.steps.iter().filter(|step| step.link.is_some()).count() == 1);
     }
 
     #[test]
@@ -304,6 +354,13 @@ mod tests {
     fn a_driver_lost_after_a_restart_is_bound_again_before_the_command_runs_again() {
         let notes = flash().notes.join("\n");
         let zadig = notes.find("Zadig").unwrap();
+        let gx_chip = notes.find("GX-CHIP").unwrap();
+        assert!(zadig < gx_chip, "{notes}");
+        assert!(notes.contains("1B8E and C003"), "{notes}");
+        assert!(
+            gx_chip < notes.find("recovery mode again").unwrap(),
+            "{notes}"
+        );
         let recovery_mode = notes.find("recovery mode again").unwrap();
         let again = notes.find("run the Flash command again").unwrap();
         assert!(zadig < recovery_mode && recovery_mode < again, "{notes}");
@@ -353,6 +410,9 @@ mod tests {
         assert!(json["text"].is_array());
         assert!(json["steps"][0]["text"].is_string());
         assert!(json["steps"][0]["code"].is_null());
+        assert!(json["steps"][0]["link"].is_null());
+        let flash_json = serde_json::to_value(flash()).unwrap();
+        assert_eq!(flash_json["steps"][2]["link"], "https://zadig.akeo.ie/");
         assert!(json["notes"].is_array());
         assert_eq!(serde_json::to_value(flash()).unwrap()["kind"], "flash");
     }

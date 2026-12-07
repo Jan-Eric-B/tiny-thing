@@ -34,6 +34,10 @@ tauri-plugin-autostart = "2.7.0"
 # only) is held back in Cargo.lock: 6.6.0 is newer than two weeks, so zbus,
 # zbus_macros and zbus_utils are at 6.5.0, 6.5.0 and 6.1.0.
 tauri-plugin-notification = "2.8.1"
+# Opens two fixed https links (the Zadig page, the TinyThing releases page)
+# from the settings window in the default browser: the capability grants
+# opening only those URLs and nothing else of the plugin.
+tauri-plugin-opener = "2.7.3"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true

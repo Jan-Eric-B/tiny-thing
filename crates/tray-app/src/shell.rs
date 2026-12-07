@@ -93,6 +93,9 @@ pub fn run(
         // ([`TauriNotifier`]); no capability gives the settings window the
         // plugin's own commands.
         .plugin(tauri_plugin_notification::init())
+        // Opens a link of the settings window in the browser: the capability
+        // allows only the pages the settings window links to.
+        .plugin(tauri_plugin_opener::init())
         .invoke_handler(commands::handler())
         .build(context)?;
     // The log files are in the app's log folder, which Tauri knows only once

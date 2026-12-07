@@ -885,7 +885,9 @@ mod tests {
             .as_array()
             .expect("the capability's permissions")
             .iter()
-            .map(|permission| permission.as_str().expect("a permission name"))
+            // The opener's permission is an object with a scope of URLs, not
+            // a command of this app: `the_settings_window_opens_only_its_two_pages` checks it.
+            .filter_map(|permission| permission.as_str())
             .collect();
         granted.sort_unstable();
         let mut expected: Vec<String> = COMMANDS
@@ -897,5 +899,46 @@ mod tests {
             granted, expected,
             "the capability and command_names.rs differ"
         );
+    }
+
+    /// The only thing the settings window may open in the browser: the pages
+    /// it links to (Zadig in the Flash guidance, the releases page in the
+    /// updates section). The webview reports a clicked link in its
+    /// normalized form, which is the text the scope compares.
+    #[test]
+    fn the_settings_window_opens_only_its_two_pages() {
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/settings.json"))
+                .expect("the capability is JSON");
+        let openers: Vec<&serde_json::Value> = capability["permissions"]
+            .as_array()
+            .expect("the capability's permissions")
+            .iter()
+            .filter(|permission| !permission.is_string())
+            .collect();
+        assert_eq!(openers.len(), 1, "{openers:?}");
+        assert_eq!(openers[0]["identifier"], "opener:allow-open-url");
+        assert_eq!(
+            openers[0]["allow"],
+            serde_json::json!([
+                { "url": "https://zadig.akeo.ie/" },
+                { "url": "https://github.com/Jan-Eric-B/tiny-thing/releases" }
+            ])
+        );
+        // The Flash guidance links only to a page that is allowed.
+        let flash = crate::guidance_words::GuidanceView::from(
+            tray_core::guidance::Guidance::for_car_thing(tray_core::usb::CarThing::RecoveryMode)
+                .expect("recovery mode calls for guidance"),
+        );
+        for link in flash.steps.iter().filter_map(|step| step.link.as_deref()) {
+            assert!(
+                openers[0]["allow"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["url"] == link),
+                "{link} is not allowed"
+            );
+        }
     }
 }

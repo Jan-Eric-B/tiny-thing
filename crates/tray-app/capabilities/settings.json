@@ -1,13 +1,20 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "settings",
-  "description": "The settings window may call the Tray app's own settings commands and nothing else.",
+  "description": "The settings window may call the Tray app's own settings commands and open its two fixed web pages (the Zadig page, the releases page) in the browser, and nothing else.",
   "windows": ["settings"],
   "permissions": [
     "allow-autostart",
     "allow-check-now",
     "allow-check-updates",
     "allow-install-now",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://zadig.akeo.ie/" },
+        { "url": "https://github.com/Jan-Eric-B/tiny-thing/releases" }
+      ]
+    },
     "allow-save-diagnostics",
     "allow-set-autostart",
     "allow-set-check-updates",

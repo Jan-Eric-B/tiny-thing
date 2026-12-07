@@ -14,7 +14,7 @@
     watchSelfUpdate,
     watchStatus,
   } from './lib/api';
-  import { canCheckNow, selfUpdateLine } from './lib/selfUpdate';
+  import { canCheckNow, RELEASES_PAGE, RELEASES_URL, selfUpdateLine, UNAVAILABLE_LEAD } from './lib/selfUpdate';
   import {
     BRIGHTNESS,
     DIM_DELAY_MINUTES,
@@ -209,6 +209,9 @@
       {#each guidance.steps as step, index (index)}
         <li>
           {step.text}
+          {#if step.link}
+            <a href={step.link} target="_blank" rel="noopener noreferrer">{step.link}</a>
+          {/if}
           {#if step.code}
             <pre><code>{step.code}</code></pre>
           {/if}
@@ -281,7 +284,9 @@
         <dd>{selfUpdate.running}</dd>
       </dl>
       {#if selfUpdate.state.kind === 'unavailable'}
-        <p class="state">{selfUpdateLine(selfUpdate.state)}</p>
+        <p class="state">
+          {UNAVAILABLE_LEAD}<a href={RELEASES_URL} target="_blank" rel="noopener noreferrer">{RELEASES_PAGE}</a>.
+        </p>
       {:else}
         <label class="check">
           <input
