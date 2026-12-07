@@ -3,8 +3,8 @@
 
 use app_package::{Package, PackageError};
 use protocol::{
-    AppUpdateState, MAX_UPDATE_CHUNK, OsUpdateState, PackageHead, Percent, RefusedReason,
-    RollbackReason, Sha256Hash, SoftwareVersion, TooLong, UpdateChunk, UpdatePart, UpdateStatus,
+    AppUpdateState, MAX_UPDATE_CHUNK, OsUpdateState, PackageHead, PackageIdentity, Percent,
+    RefusedReason, RollbackReason, SoftwareVersion, TooLong, UpdateChunk, UpdatePart, UpdateStatus,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -274,14 +274,6 @@ impl Drop for UpdateRun {
     }
 }
 
-/// Which Device app a package carries: its version and the hash of the
-/// program, the payload of the package.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PackageIdentity {
-    pub version: SoftwareVersion,
-    pub sha256: Sha256Hash,
-}
-
 /// What to do about the Device app, from what the Device daemon reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -294,11 +286,8 @@ pub enum Action {
 /// Whether the Device gets the `bundled` Device app, from the Device's
 /// `status`: when the Device app it runs has another hash (a downgrade too,
 /// ADR-0009), no Device update is under way, and the bundled one has not
-/// failed there before.
-///
-/// The status names a failed Device app by its version only, so a rollback
-/// counts as the bundled one's when the versions match; a refusal as
-/// `FailedBefore` names none and always counts.
+/// failed there before: no rollback or refusal as `FailedBefore` names its
+/// hash.
 pub fn decide(bundled: Option<&PackageIdentity>, status: &UpdateStatus) -> Action {
     let (Some(bundled), Some(installed)) = (bundled, status.installed_app) else {
         return Action::Nothing;
@@ -307,10 +296,11 @@ pub fn decide(bundled: Option<&PackageIdentity>, status: &UpdateStatus) -> Actio
         return Action::Nothing;
     }
     match status.app_update {
-        AppUpdateState::RolledBack { version, .. } if version == bundled.version => Action::Nothing,
+        AppUpdateState::RolledBack { app, .. } if app.sha256 == bundled.sha256 => Action::Nothing,
         AppUpdateState::Refused {
             reason: RefusedReason::FailedBefore,
-        } => Action::Nothing,
+            app: Some(app),
+        } if app.sha256 == bundled.sha256 => Action::Nothing,
         _ => Action::Send,
     }
 }
@@ -354,8 +344,8 @@ pub enum UpdateFailure {
 
 /// The progress the Device's `status` shows when nothing is being sent, for
 /// the `bundled` Device app; `sent` tells whether this Tray app has sent it.
-/// A refusal counts as this Tray app's when it sent the package, and always
-/// as `FailedBefore` (the bundled one's, as [`decide`] takes it).
+/// A refusal counts as this Tray app's when it sent the package, and as
+/// `FailedBefore` when it names the bundled hash (as [`decide`] takes it).
 fn shown(bundled: &PackageIdentity, status: &UpdateStatus, sent: bool) -> AppUpdateProgress {
     let kept = status.installed_app.map(|installed| installed.version);
     let runs_bundled = status
@@ -367,7 +357,9 @@ fn shown(bundled: &PackageIdentity, status: &UpdateStatus, sent: bool) -> AppUpd
         reason,
     };
     match status.app_update {
-        AppUpdateState::Trial { version } => AppUpdateProgress::Checking { version },
+        AppUpdateState::Trial { app } => AppUpdateProgress::Checking {
+            version: app.version,
+        },
         // Still checking what arrived.
         AppUpdateState::Receiving if sent => AppUpdateProgress::Sending {
             version: bundled.version,
@@ -382,10 +374,14 @@ fn shown(bundled: &PackageIdentity, status: &UpdateStatus, sent: bool) -> AppUpd
                 AppUpdateProgress::Idle
             }
         }
-        AppUpdateState::RolledBack { version, reason } if version == bundled.version => {
+        AppUpdateState::RolledBack { app, reason } if app.sha256 == bundled.sha256 => {
             failed(UpdateFailure::RolledBack(reason))
         }
-        AppUpdateState::Refused { reason } if sent || reason == RefusedReason::FailedBefore => {
+        AppUpdateState::Refused { reason, app }
+            if sent
+                || (reason == RefusedReason::FailedBefore
+                    && app.is_some_and(|app| app.sha256 == bundled.sha256)) =>
+        {
             failed(UpdateFailure::Refused(reason))
         }
         _ => AppUpdateProgress::Idle,
@@ -407,24 +403,26 @@ fn under_way(status: &UpdateStatus) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::AppIdentity;
+    use protocol::Sha256Hash;
 
     const OLD: SoftwareVersion = SoftwareVersion::new(0, 1, 0);
     const NEW: SoftwareVersion = SoftwareVersion::new(0, 2, 0);
 
-    fn bundled(version: SoftwareVersion, hash: u8) -> PackageIdentity {
+    /// The Device app `version` whose hash is all `hash` bytes.
+    fn app(version: SoftwareVersion, hash: u8) -> PackageIdentity {
         PackageIdentity {
             version,
             sha256: Sha256Hash([hash; 32]),
         }
     }
 
+    fn bundled(version: SoftwareVersion, hash: u8) -> PackageIdentity {
+        app(version, hash)
+    }
+
     fn running(version: SoftwareVersion, hash: u8) -> UpdateStatus {
         UpdateStatus {
-            installed_app: Some(AppIdentity {
-                version,
-                sha256: Sha256Hash([hash; 32]),
-            }),
+            installed_app: Some(app(version, hash)),
             ..UpdateStatus::default()
         }
     }
@@ -478,13 +476,19 @@ mod tests {
     fn nothing_while_a_device_update_is_under_way() {
         let busy = [
             (AppUpdateState::Receiving, OsUpdateState::Idle),
-            (AppUpdateState::Trial { version: NEW }, OsUpdateState::Idle),
+            (
+                AppUpdateState::Trial { app: app(NEW, 2) },
+                OsUpdateState::Idle,
+            ),
             (AppUpdateState::Idle, OsUpdateState::Receiving),
             (
                 AppUpdateState::Idle,
-                OsUpdateState::Installed { version: NEW },
+                OsUpdateState::Installed { os: app(NEW, 9) },
             ),
-            (AppUpdateState::Idle, OsUpdateState::Trial { version: NEW }),
+            (
+                AppUpdateState::Idle,
+                OsUpdateState::Trial { os: app(NEW, 9) },
+            ),
         ];
         for (app_update, os_update) in busy {
             let status = UpdateStatus {
@@ -504,7 +508,7 @@ mod tests {
     fn a_bundled_device_app_that_was_rolled_back_is_not_sent_again() {
         let status = UpdateStatus {
             app_update: AppUpdateState::RolledBack {
-                version: NEW,
+                app: app(NEW, 2),
                 reason: RollbackReason::Crashed,
             },
             ..running(OLD, 1)
@@ -516,7 +520,7 @@ mod tests {
     fn another_device_app_that_was_rolled_back_does_not_stop_the_bundled_one() {
         let status = UpdateStatus {
             app_update: AppUpdateState::RolledBack {
-                version: OLD,
+                app: app(OLD, 3),
                 reason: RollbackReason::Crashed,
             },
             ..running(OLD, 1)
@@ -529,6 +533,7 @@ mod tests {
         let status = UpdateStatus {
             app_update: AppUpdateState::Refused {
                 reason: RefusedReason::FailedBefore,
+                app: Some(app(NEW, 2)),
             },
             ..running(OLD, 1)
         };
@@ -540,6 +545,7 @@ mod tests {
         let status = UpdateStatus {
             app_update: AppUpdateState::Refused {
                 reason: RefusedReason::Storage,
+                app: Some(app(NEW, 2)),
             },
             ..running(OLD, 1)
         };
@@ -549,7 +555,7 @@ mod tests {
     #[test]
     fn a_device_app_on_trial_is_being_checked() {
         let status = UpdateStatus {
-            app_update: AppUpdateState::Trial { version: NEW },
+            app_update: AppUpdateState::Trial { app: app(NEW, 2) },
             ..running(NEW, 2)
         };
         assert_eq!(
@@ -578,7 +584,7 @@ mod tests {
     fn a_rolled_back_bundled_device_app_failed_and_the_previous_one_is_kept() {
         let status = UpdateStatus {
             app_update: AppUpdateState::RolledBack {
-                version: NEW,
+                app: app(NEW, 2),
                 reason: RollbackReason::Crashed,
             },
             ..running(OLD, 1)
@@ -598,6 +604,7 @@ mod tests {
         let status = UpdateStatus {
             app_update: AppUpdateState::Refused {
                 reason: RefusedReason::Damaged,
+                app: Some(app(NEW, 2)),
             },
             ..running(OLD, 1)
         };
@@ -616,6 +623,7 @@ mod tests {
         let status = UpdateStatus {
             app_update: AppUpdateState::Refused {
                 reason: RefusedReason::Damaged,
+                app: Some(app(OLD, 3)),
             },
             ..running(OLD, 1)
         };
@@ -630,6 +638,7 @@ mod tests {
         let status = UpdateStatus {
             app_update: AppUpdateState::Refused {
                 reason: RefusedReason::FailedBefore,
+                app: Some(app(NEW, 2)),
             },
             ..running(OLD, 1)
         };

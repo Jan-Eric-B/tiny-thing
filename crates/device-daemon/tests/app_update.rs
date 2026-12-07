@@ -13,8 +13,8 @@ use device_daemon::{AppUpdateConfig, AppUpdates, DaemonConfig, DeviceDaemon};
 use device_watchdog::{Notify, Supervisor};
 use protocol::local::{LOCAL_PROTOCOL_VERSION, LocalProtocolVersion};
 use protocol::{
-    AppIdentity, AppUpdateState, DeviceMessage, DeviceUpdateMessage, Exchanged, Handshake,
-    MAX_UPDATE_CHUNK, MessageReader, MessageWriter, OsUpdateState, PROTOCOL_VERSION, PackageHead,
+    AppUpdateState, DeviceMessage, DeviceUpdateMessage, Exchanged, Handshake, MAX_UPDATE_CHUNK,
+    MessageReader, MessageWriter, OsUpdateState, PROTOCOL_VERSION, PackageHead, PackageIdentity,
     ProtocolVersion, RefusedReason, RollbackReason, Sha256Hash, SoftwareVersion, TrayMessage,
     TrayUpdateMessage, UPDATE_CHANNEL_VERSION, UpdateChunk, UpdatePart, UpdateStatus,
 };
@@ -128,8 +128,8 @@ fn idle(status: &UpdateStatus) -> bool {
     status.app_update == AppUpdateState::Idle
 }
 
-fn identity(package: &Package) -> AppIdentity {
-    AppIdentity {
+fn identity(package: &Package) -> PackageIdentity {
+    PackageIdentity {
         version: package.manifest().version,
         sha256: package.manifest().payload_sha256,
     }
@@ -164,9 +164,9 @@ fn refused(status: &UpdateStatus) -> bool {
     matches!(status.app_update, AppUpdateState::Refused { .. })
 }
 
-fn builtin_identity() -> AppIdentity {
+fn builtin_identity() -> PackageIdentity {
     use sha2::{Digest, Sha256};
-    AppIdentity {
+    PackageIdentity {
         version: device_daemon::DEVICE_DAEMON_VERSION,
         sha256: Sha256Hash(Sha256::digest(BUILTIN_APP).into()),
     }
@@ -248,7 +248,12 @@ async fn a_valid_package_is_installed_started_on_trial_and_then_kept() {
     client.send_package(&package).await;
 
     let on_trial = client.status_where(trial).await;
-    assert_eq!(on_trial.app_update, AppUpdateState::Trial { version: NEW });
+    assert_eq!(
+        on_trial.app_update,
+        AppUpdateState::Trial {
+            app: identity(&package)
+        }
+    );
     assert_eq!(on_trial.installed_app, Some(identity(&package)));
     assert_eq!(daemon.supervisor().restarts(), 1);
     assert_eq!(current_program(&daemon), NEW_APP);
@@ -284,7 +289,8 @@ async fn a_package_with_a_bad_signature_is_refused_and_nothing_changes() {
     assert_eq!(
         status.app_update,
         AppUpdateState::Refused {
-            reason: RefusedReason::BadSignature
+            reason: RefusedReason::BadSignature,
+            app: None,
         }
     );
     assert_eq!(snapshot(daemon.app_dir().root()), before);
@@ -312,7 +318,8 @@ async fn a_package_that_ends_early_is_refused_as_damaged_and_nothing_changes() {
     assert_eq!(
         status.app_update,
         AppUpdateState::Refused {
-            reason: RefusedReason::Damaged
+            reason: RefusedReason::Damaged,
+            app: Some(identity(&package)),
         }
     );
     wait_until(|| staged_files(&daemon) == 0).await;
@@ -325,10 +332,12 @@ async fn packages_the_device_cannot_use_are_refused_before_their_payload() {
     let daemon = start_device_daemon_with_app_updates().await;
     let trusted = daemon.signing_key().clone();
     let foreign = SigningKey::from_bytes(&[9; 32]);
+    // The package is named once its signature is checked.
     let cases = [
         (
             package_with(&foreign, NEW_APP, DEVICE_TARGET, LOCAL_PROTOCOL_VERSION),
             RefusedReason::UntrustedKey,
+            false,
         ),
         (
             package_with(
@@ -338,6 +347,7 @@ async fn packages_the_device_cannot_use_are_refused_before_their_payload() {
                 LOCAL_PROTOCOL_VERSION,
             ),
             RefusedReason::WrongTarget,
+            true,
         ),
         (
             package_with(
@@ -347,16 +357,23 @@ async fn packages_the_device_cannot_use_are_refused_before_their_payload() {
                 LocalProtocolVersion(LOCAL_PROTOCOL_VERSION.0 + 1),
             ),
             RefusedReason::LocalProtocol,
+            true,
         ),
     ];
     let mut client = ChannelClient::connect(daemon.tray_address()).await;
     client.status().await;
 
-    for (package, reason) in cases {
+    for (package, reason, named) in cases {
         client.send(begin(&package)).await;
         let status = client.status_where(refused).await;
         // Each case's reason differs from the one before, so each is news.
-        assert_eq!(status.app_update, AppUpdateState::Refused { reason });
+        assert_eq!(
+            status.app_update,
+            AppUpdateState::Refused {
+                reason,
+                app: named.then(|| identity(&package)),
+            }
+        );
     }
     client
         .send(UpdatePart::BeginApp(
@@ -366,7 +383,8 @@ async fn packages_the_device_cannot_use_are_refused_before_their_payload() {
     assert_eq!(
         client.status_where(refused).await.app_update,
         AppUpdateState::Refused {
-            reason: RefusedReason::Malformed
+            reason: RefusedReason::Malformed,
+            app: None,
         }
     );
     assert_eq!(staged_files(&daemon), 0);
@@ -383,7 +401,8 @@ async fn a_chunk_without_a_begin_is_out_of_order() {
     assert_eq!(
         client.status_where(refused).await.app_update,
         AppUpdateState::Refused {
-            reason: RefusedReason::OutOfOrder
+            reason: RefusedReason::OutOfOrder,
+            app: None,
         }
     );
 }
@@ -427,7 +446,7 @@ async fn a_device_app_that_crashes_on_start_is_rolled_back_and_never_taken_again
     assert_eq!(
         status.app_update,
         AppUpdateState::RolledBack {
-            version: NEW,
+            app: identity(&package),
             reason: RollbackReason::Crashed
         }
     );
@@ -446,7 +465,8 @@ async fn a_device_app_that_crashes_on_start_is_rolled_back_and_never_taken_again
     assert_eq!(
         client.status_where(refused).await.app_update,
         AppUpdateState::Refused {
-            reason: RefusedReason::FailedBefore
+            reason: RefusedReason::FailedBefore,
+            app: Some(identity(&package)),
         }
     );
 }
@@ -476,7 +496,8 @@ async fn a_rollback_goes_back_to_the_device_app_before_and_survives_a_restart() 
     assert_eq!(
         client.status_where(refused).await.app_update,
         AppUpdateState::Refused {
-            reason: RefusedReason::FailedBefore
+            reason: RefusedReason::FailedBefore,
+            app: Some(identity(&other)),
         }
     );
 }
@@ -500,7 +521,7 @@ async fn a_device_app_that_hangs_is_rolled_back_at_60_seconds() {
     assert_eq!(
         status.app_update,
         AppUpdateState::RolledBack {
-            version: NEW,
+            app: identity(&package),
             reason: RollbackReason::NeverHealthy
         }
     );
@@ -529,7 +550,7 @@ async fn a_device_app_that_never_draws_is_rolled_back() {
             .await
             .app_update,
         AppUpdateState::RolledBack {
-            version: NEW,
+            app: identity(&package),
             reason: RollbackReason::NeverHealthy
         }
     );
@@ -579,7 +600,7 @@ async fn the_third_interruption_of_a_trial_rolls_it_back() {
     assert_eq!(
         status.app_update,
         AppUpdateState::RolledBack {
-            version: NEW,
+            app: identity(&package),
             reason: RollbackReason::Interrupted
         }
     );
@@ -596,12 +617,14 @@ async fn a_begin_during_a_trial_is_refused_as_busy() {
     client.send_package(&daemon.package(NEW_APP, NEW)).await;
     client.status_where(trial).await;
 
-    client.send(begin(&daemon.package(OTHER_APP, NEW))).await;
+    let other = daemon.package(OTHER_APP, NEW);
+    client.send(begin(&other)).await;
 
     assert_eq!(
         client.status_where(refused).await.app_update,
         AppUpdateState::Refused {
-            reason: RefusedReason::Busy
+            reason: RefusedReason::Busy,
+            app: Some(identity(&other)),
         }
     );
     assert_eq!(current_program(&daemon), NEW_APP);
@@ -625,7 +648,8 @@ async fn an_os_update_is_refused_as_unsupported() {
     assert_eq!(
         status.os_update,
         OsUpdateState::Refused {
-            reason: RefusedReason::Unsupported
+            reason: RefusedReason::Unsupported,
+            os: None,
         }
     );
     // Its parts are not taken for an App update's.
@@ -653,7 +677,8 @@ async fn a_device_daemon_without_app_updates_refuses_them_as_unsupported() {
     assert_eq!(
         client.status_where(refused).await.app_update,
         AppUpdateState::Refused {
-            reason: RefusedReason::Unsupported
+            reason: RefusedReason::Unsupported,
+            app: None,
         }
     );
 }

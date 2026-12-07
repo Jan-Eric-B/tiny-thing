@@ -16,7 +16,7 @@
 //! the same relative path.
 
 use app_package::Manifest;
-use protocol::{AppIdentity, AppUpdateState, RollbackReason, Sha256Hash};
+use protocol::{AppUpdateState, PackageIdentity, RollbackReason, Sha256Hash};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -47,14 +47,14 @@ pub(crate) struct UpdateState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TrialRecord {
-    pub(crate) app: AppIdentity,
+    pub(crate) app: PackageIdentity,
     /// How often the Device daemon stopped (restart, reboot) during it.
     pub(crate) interruptions: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FailedApp {
-    pub(crate) app: AppIdentity,
+    pub(crate) app: PackageIdentity,
     pub(crate) reason: RollbackReason,
     /// The newest Crash report of the Device app when it was rolled back.
     pub(crate) crash_report: Option<String>,
@@ -205,10 +205,10 @@ impl AppDir {
     }
 
     /// Which Device app the version folder `name` holds.
-    pub(crate) fn identity(&self, name: &str) -> io::Result<AppIdentity> {
+    pub(crate) fn identity(&self, name: &str) -> io::Result<PackageIdentity> {
         let bytes = fs::read(self.version(name).join(MANIFEST))?;
         let manifest: Manifest = postcard::from_bytes(&bytes).map_err(io::Error::other)?;
-        Ok(AppIdentity {
+        Ok(PackageIdentity {
             version: manifest.version,
             sha256: manifest.payload_sha256,
         })

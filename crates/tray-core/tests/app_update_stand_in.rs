@@ -10,9 +10,9 @@
 
 use app_package::{AppInfo, Package, SigningKey};
 use protocol::{
-    AppIdentity, AppUpdateState, DeviceMessage, DeviceSettings, DeviceStatus, DeviceUpdateMessage,
-    Handshake, MessageReader, MessageWriter, PROTOCOL_VERSION, ProtocolVersion, RefusedReason,
-    RollbackReason, Sha256Hash, SoftwareVersion, TrayMessage, TrayUpdateMessage,
+    AppUpdateState, DeviceMessage, DeviceSettings, DeviceStatus, DeviceUpdateMessage, Handshake,
+    MessageReader, MessageWriter, PROTOCOL_VERSION, PackageIdentity, ProtocolVersion,
+    RefusedReason, RollbackReason, Sha256Hash, SoftwareVersion, TrayMessage, TrayUpdateMessage,
     UPDATE_CHANNEL_VERSION, UpdatePart, UpdateStatus,
 };
 use std::net::SocketAddr;
@@ -45,22 +45,22 @@ fn package(len: usize) -> Package {
     Package::build(payload, info, &SigningKey::from_bytes(&[7; 32]))
 }
 
-fn running(identity: AppIdentity) -> UpdateStatus {
+fn running(identity: PackageIdentity) -> UpdateStatus {
     UpdateStatus {
         installed_app: Some(identity),
         ..UpdateStatus::default()
     }
 }
 
-fn old_app() -> AppIdentity {
-    AppIdentity {
+fn old_app() -> PackageIdentity {
+    PackageIdentity {
         version: OLD,
         sha256: Sha256Hash([1; 32]),
     }
 }
 
-fn app_of(package: &Package) -> AppIdentity {
-    AppIdentity {
+fn app_of(package: &Package) -> PackageIdentity {
+    PackageIdentity {
         version: package.manifest().version,
         sha256: package.manifest().payload_sha256,
     }
@@ -314,6 +314,7 @@ async fn a_device_app_that_differs_gets_the_bundled_one_once() {
     device.report(UpdateStatus {
         app_update: AppUpdateState::Refused {
             reason: RefusedReason::Storage,
+            app: Some(app_of(&package)),
         },
         ..running(old_app())
     });
@@ -371,7 +372,9 @@ async fn the_progress_follows_the_update_to_done_and_a_reconnect_sends_nothing()
     device.one_update().await;
 
     device.report(UpdateStatus {
-        app_update: AppUpdateState::Trial { version: NEW },
+        app_update: AppUpdateState::Trial {
+            app: app_of(&package),
+        },
         ..running(app_of(&package))
     });
     progress_where(&mut progress, "Checking", |progress| {
@@ -416,7 +419,7 @@ async fn a_bundled_device_app_reported_rolled_back_is_not_sent_and_shows_failed(
     let package = package(1024);
     let status = UpdateStatus {
         app_update: AppUpdateState::RolledBack {
-            version: NEW,
+            app: app_of(&package),
             reason: RollbackReason::Crashed,
         },
         ..running(old_app())
@@ -461,6 +464,7 @@ async fn a_refusal_while_sending_stops_the_chunks() {
     device.report(UpdateStatus {
         app_update: AppUpdateState::Refused {
             reason: RefusedReason::UntrustedKey,
+            app: None,
         },
         ..running(old_app())
     });
@@ -491,6 +495,7 @@ async fn a_package_the_device_refused_is_not_sent_again_after_a_reconnect() {
     device.report(UpdateStatus {
         app_update: AppUpdateState::Refused {
             reason: RefusedReason::UntrustedKey,
+            app: None,
         },
         ..running(old_app())
     });

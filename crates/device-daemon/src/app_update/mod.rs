@@ -33,7 +33,7 @@ use device_crash::CrashDir;
 use layout::{FailedApp, Link, TrialRecord, UpdateState};
 use protocol::local::LOCAL_PROTOCOL_VERSION;
 use protocol::{
-    AppIdentity, AppUpdateState, DeviceStatus, RefusedReason, RollbackReason, UpdateStatus,
+    AppUpdateState, DeviceStatus, PackageIdentity, RefusedReason, RollbackReason, UpdateStatus,
 };
 use std::io;
 use std::path::PathBuf;
@@ -98,7 +98,7 @@ struct Inner {
     shared: Mutex<Shared>,
     commands: mpsc::UnboundedSender<Command>,
     /// For [`AppUpdates::run`]: the commands, and a trial to resume.
-    pending: Mutex<Option<(mpsc::UnboundedReceiver<Command>, Option<AppIdentity>)>>,
+    pending: Mutex<Option<(mpsc::UnboundedReceiver<Command>, Option<PackageIdentity>)>>,
 }
 
 #[derive(Debug)]
@@ -108,7 +108,7 @@ struct Shared {
     busy: bool,
     /// Counts Begins, so an abandoned transfer resets only its own status.
     generation: u64,
-    builtin: Option<AppIdentity>,
+    builtin: Option<PackageIdentity>,
 }
 
 #[derive(Debug)]
@@ -133,9 +133,9 @@ pub(crate) struct Begun {
 /// What [`open`](AppUpdates::open) found and did on the disk.
 struct Opened {
     state: UpdateState,
-    builtin: Option<AppIdentity>,
-    installed: Option<AppIdentity>,
-    resume: Option<AppIdentity>,
+    builtin: Option<PackageIdentity>,
+    installed: Option<PackageIdentity>,
+    resume: Option<PackageIdentity>,
     restart: bool,
 }
 
@@ -152,9 +152,7 @@ impl AppUpdates {
             restart(&config.supervisor).await;
         }
         let app_update = match (&opened.resume, opened.state.outcome) {
-            (Some(app), _) => AppUpdateState::Trial {
-                version: app.version,
-            },
+            (Some(app), _) => AppUpdateState::Trial { app: *app },
             (None, outcome) => outcome,
         };
         tracing::info!(
@@ -212,35 +210,50 @@ impl AppUpdates {
         });
     }
 
-    pub(crate) fn refuse(&self, reason: RefusedReason) {
-        tracing::warn!(?reason, "App update refused");
-        self.set_status(|status| status.app_update = AppUpdateState::Refused { reason });
+    /// Reports a refusal of the package `app` (`None` when its head's
+    /// signature was not checked). Always notifies, also when the status
+    /// was the same refusal already.
+    pub(crate) fn refuse(&self, reason: RefusedReason, app: Option<PackageIdentity>) {
+        tracing::warn!(?reason, ?app, "App update refused");
+        self.inner.status.send_modify(|status| {
+            status.update.app_update = AppUpdateState::Refused { reason, app };
+        });
     }
 
     /// Checks the head of a package at its Begin: everything that can be
-    /// known before the payload. On success the status is Receiving.
-    pub(crate) fn begin(&self, head: &[u8]) -> Result<Begun, RefusedReason> {
+    /// known before the payload. On success the status is Receiving; a
+    /// refusal names the package once its signature is checked.
+    pub(crate) fn begin(
+        &self,
+        head: &[u8],
+    ) -> Result<Begun, (RefusedReason, Option<PackageIdentity>)> {
         let mut shared = self.shared();
-        if shared.busy {
-            return Err(RefusedReason::Busy);
-        }
         let signed = SignedManifest::from_bytes(head).map_err(|error| {
             tracing::info!(%error, "not a Device app package head");
-            refused_for_format(&error)
+            (refused_for_format(&error), None)
         })?;
-        let verifier = Verifier::begin(&signed, &self.inner.config.trusted_keys)
-            .map_err(|error| refused_for(&error))?;
+        let verifier =
+            Verifier::begin(&signed, &self.inner.config.trusted_keys).map_err(|error| {
+                // Too large is found after the signature is checked.
+                let app = matches!(error, VerifyError::TooLarge { .. })
+                    .then(|| identity_of(signed.manifest()));
+                (refused_for(&error), app)
+            })?;
         let manifest = verifier.manifest();
+        let app = Some(identity_of(manifest));
+        if shared.busy {
+            return Err((RefusedReason::Busy, app));
+        }
         if manifest.target != self.inner.config.target {
             tracing::info!(target = manifest.target, "package for another target");
-            return Err(RefusedReason::WrongTarget);
+            return Err((RefusedReason::WrongTarget, app));
         }
         if manifest.local_protocol != LOCAL_PROTOCOL_VERSION {
             tracing::info!(local_protocol = %manifest.local_protocol, "package for another local protocol");
-            return Err(RefusedReason::LocalProtocol);
+            return Err((RefusedReason::LocalProtocol, app));
         }
         if shared.state.failed_before(manifest.payload_sha256) {
-            return Err(RefusedReason::FailedBefore);
+            return Err((RefusedReason::FailedBefore, app));
         }
         tracing::info!(version = %manifest.version, sha256 = %manifest.payload_sha256, "receiving a Device app");
         shared.generation += 1;
@@ -348,10 +361,7 @@ impl AppUpdates {
     /// Moves `staged` into place, switches to it and starts the Device app
     /// again; the trial that follows, or `None` when nothing was switched.
     async fn install(&self, staged: Staged) -> Option<Trial> {
-        let app = AppIdentity {
-            version: staged.manifest.version,
-            sha256: staged.manifest.payload_sha256,
-        };
+        let app = identity_of(&staged.manifest);
         let installed = self.inner.status.borrow().update.installed_app;
         let dir = self.dir().clone();
         if installed.is_some_and(|installed| installed.sha256 == app.sha256) {
@@ -375,7 +385,7 @@ impl AppUpdates {
             Ok(Err(error)) | Err(error) => {
                 tracing::error!(%error, "cannot install the Device app");
                 self.shared().busy = false;
-                self.refuse(RefusedReason::Storage);
+                self.refuse(RefusedReason::Storage, Some(app));
                 return None;
             }
         };
@@ -386,9 +396,7 @@ impl AppUpdates {
         restart(&self.inner.config.supervisor).await;
         self.set_status(|status| {
             status.installed_app = Some(app);
-            status.app_update = AppUpdateState::Trial {
-                version: app.version,
-            };
+            status.app_update = AppUpdateState::Trial { app };
         });
         Some(trial)
     }
@@ -452,6 +460,14 @@ impl AppUpdates {
             status.installed_app = installed;
             status.app_update = outcome;
         });
+    }
+}
+
+/// Which Device app the package with `manifest` carries.
+fn identity_of(manifest: &Manifest) -> PackageIdentity {
+    PackageIdentity {
+        version: manifest.version,
+        sha256: manifest.payload_sha256,
     }
 }
 
@@ -548,9 +564,9 @@ fn open_blocking(dir: &AppDir, crashes: Option<&CrashDir>) -> io::Result<Opened>
 
 /// The built-in copy's identity: the Device daemon's version (both are built
 /// into the same TinyThing OS from one release) and the program's hash.
-fn builtin_identity(dir: &AppDir) -> Option<AppIdentity> {
+fn builtin_identity(dir: &AppDir) -> Option<PackageIdentity> {
     match layout::hash_file(dir.builtin()) {
-        Ok(sha256) => Some(AppIdentity {
+        Ok(sha256) => Some(PackageIdentity {
             version: DEVICE_DAEMON_VERSION,
             sha256,
         }),
@@ -565,7 +581,7 @@ fn builtin_identity(dir: &AppDir) -> Option<AppIdentity> {
 
 /// The Device app that runs, or would run: the one `current` names, else the
 /// built-in copy.
-fn installed_identity(dir: &AppDir, builtin: Option<AppIdentity>) -> Option<AppIdentity> {
+fn installed_identity(dir: &AppDir, builtin: Option<PackageIdentity>) -> Option<PackageIdentity> {
     match dir.link(Link::Current) {
         Ok(Some(name)) => dir.identity(&name).ok().or(builtin),
         _ => builtin,
@@ -577,10 +593,7 @@ fn installed_identity(dir: &AppDir, builtin: Option<AppIdentity>) -> Option<AppI
 fn install_blocking(dir: &AppDir, state: &mut UpdateState, staged: &Staged) -> io::Result<()> {
     let name = dir.install(&staged.path, &staged.manifest)?;
     state.trial = Some(TrialRecord {
-        app: AppIdentity {
-            version: staged.manifest.version,
-            sha256: staged.manifest.payload_sha256,
-        },
+        app: identity_of(&staged.manifest),
         interruptions: 0,
     });
     state.outcome = AppUpdateState::Idle;
@@ -622,7 +635,7 @@ fn roll_back_blocking(
             });
         }
         state.outcome = AppUpdateState::RolledBack {
-            version: trial.app.version,
+            app: trial.app,
             reason,
         };
     }

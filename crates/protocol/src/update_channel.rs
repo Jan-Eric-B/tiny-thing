@@ -63,6 +63,10 @@ pub enum TrayUpdateMessage {
 
 /// A message from the Device daemon over the update channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a few hundred bytes, sent only when the status changes; a Box would only add an allocation"
+)]
 pub enum DeviceUpdateMessage {
     /// The Device daemon is still there ([`heartbeats`](crate::heartbeats)).
     Heartbeat,
@@ -188,7 +192,7 @@ fn bounded(what: &'static str, bytes: Vec<u8>, max: usize) -> Result<Vec<u8>, To
 pub struct UpdateStatus {
     /// The Device app the Device runs, or would run: the one installed by the
     /// last App update, else the one built into TinyThing OS.
-    pub installed_app: Option<AppIdentity>,
+    pub installed_app: Option<PackageIdentity>,
     /// Where the last App update has got to.
     pub app_update: AppUpdateState,
     /// The TinyThing OS the Device booted.
@@ -199,14 +203,15 @@ pub struct UpdateStatus {
     pub os_update: OsUpdateState,
 }
 
-/// Which Device app a Device has: its version and the hash of the program.
-/// The hash decides whether two Device apps differ (every dev build has the
-/// same version).
+/// Which package a Device update is about, or which Device app a Device has:
+/// its version and the hash of its payload. The hash decides whether two
+/// packages differ (every dev build has the same version), so a failure names
+/// the exact package and not every build of its version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AppIdentity {
+pub struct PackageIdentity {
     pub version: SoftwareVersion,
-    /// The SHA-256 of the Device app program itself, which is the payload of
-    /// its package.
+    /// The SHA-256 of the payload: for a Device app the program itself, for
+    /// TinyThing OS what its package's head states.
     pub sha256: Sha256Hash,
 }
 
@@ -253,7 +258,9 @@ impl fmt::Debug for Sha256Hash {
 }
 
 /// Where the last App update has got to. Kept by the Device daemon across
-/// connections, so the outcome reaches a Tray app that connects later.
+/// connections, so the outcome reaches a Tray app that connects later. Every
+/// state about a particular package names it, so a Tray app can tell whether
+/// it is about the package it bundles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AppUpdateState {
     /// No App update under way; the last one, if any, succeeded.
@@ -261,22 +268,29 @@ pub enum AppUpdateState {
     Idle,
     /// A package is arriving.
     Receiving,
-    /// The new Device app `version` is installed and runs on trial: it is
-    /// kept once it has proven healthy, else the previous one comes back.
-    Trial { version: SoftwareVersion },
+    /// The new Device app `app` is installed and runs on trial: it is kept
+    /// once it has proven healthy, else the previous one comes back.
+    Trial { app: PackageIdentity },
     /// The last package was refused, and the Device app stayed as it was.
-    Refused { reason: RefusedReason },
-    /// The new Device app `version` failed its trial, and the previous one
-    /// runs again. Not tried again automatically.
+    /// `app` names the package once its head's signature was checked; `None`
+    /// before that (the head could not be read or trusted) and for a part
+    /// that came without a Begin.
+    Refused {
+        reason: RefusedReason,
+        app: Option<PackageIdentity>,
+    },
+    /// The new Device app `app` failed its trial, and the previous one runs
+    /// again. Not tried again automatically.
     RolledBack {
-        version: SoftwareVersion,
+        app: PackageIdentity,
         reason: RollbackReason,
     },
 }
 
 /// Where the last OS update has got to. Kept by the Device daemon across
 /// connections and reboots, so the outcome reaches a Tray app that connects
-/// later, also from the Slot the Device fell back to.
+/// later, also from the Slot the Device fell back to. Every state about a
+/// particular package names it, as in [`AppUpdateState`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OsUpdateState {
     /// No OS update under way, and no outcome to report.
@@ -284,19 +298,24 @@ pub enum OsUpdateState {
     Idle,
     /// A package is arriving.
     Receiving,
-    /// TinyThing OS `version` is written into the inactive Slot; the Device
+    /// TinyThing OS `os` is written into the inactive Slot; the Device
     /// reboots into it.
-    Installed { version: SoftwareVersion },
-    /// The Device booted TinyThing OS `version` and has not Confirmed it yet.
-    Trial { version: SoftwareVersion },
-    /// TinyThing OS `version` is Confirmed.
-    Confirmed { version: SoftwareVersion },
-    /// The last package was refused, and the Device stayed as it was.
-    Refused { reason: RefusedReason },
-    /// TinyThing OS `version` was never Confirmed, and the Device booted the
+    Installed { os: PackageIdentity },
+    /// The Device booted TinyThing OS `os` and has not Confirmed it yet.
+    Trial { os: PackageIdentity },
+    /// TinyThing OS `os` is Confirmed.
+    Confirmed { os: PackageIdentity },
+    /// The last package was refused, and the Device stayed as it was. `os`
+    /// names the package once its head's signature was checked, as in
+    /// [`AppUpdateState::Refused`].
+    Refused {
+        reason: RefusedReason,
+        os: Option<PackageIdentity>,
+    },
+    /// TinyThing OS `os` was never Confirmed, and the Device booted the
     /// previous Slot again. Not tried again automatically.
     FellBack {
-        version: SoftwareVersion,
+        os: PackageIdentity,
         reason: FallbackReason,
     },
 }

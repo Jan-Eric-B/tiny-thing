@@ -5,7 +5,7 @@
 
 use protocol::local::{AppMessage, DaemonMessage};
 use protocol::{
-    AppIdentity, AppUpdateState, FallbackReason, OsIdentity, OsUpdateState, PackageHead,
+    AppUpdateState, FallbackReason, OsIdentity, OsUpdateState, PackageHead, PackageIdentity,
     RefusedReason, RollbackReason, Sha256Hash, UpdateChunk, UpdatePart, UpdateStatus,
 };
 use protocol::{
@@ -239,7 +239,7 @@ fn device_message_samples() -> Vec<DeviceMessage> {
     samples.push(DeviceMessage::MissingArtwork(ArtworkId(42)));
     samples.push(DeviceMessage::Status(DeviceStatus::default()));
     let known = UpdateStatus {
-        installed_app: Some(AppIdentity {
+        installed_app: Some(PackageIdentity {
             version: SoftwareVersion::new(0, 3, 1),
             sha256: Sha256Hash([0xC3; 32]),
         }),
@@ -250,32 +250,46 @@ fn device_message_samples() -> Vec<DeviceMessage> {
         slot: Some(Slot::B),
         ..UpdateStatus::default()
     };
-    let new = SoftwareVersion::new(0, 4, 0);
+    let new = PackageIdentity {
+        version: SoftwareVersion::new(0, 4, 0),
+        sha256: Sha256Hash([0x4A; 32]),
+    };
     let app_updates = [
         AppUpdateState::Idle,
         AppUpdateState::Receiving,
-        AppUpdateState::Trial { version: new },
+        AppUpdateState::Trial { app: new },
         AppUpdateState::Refused {
             reason: RefusedReason::BadSignature,
+            app: None,
+        },
+        AppUpdateState::Refused {
+            reason: RefusedReason::FailedBefore,
+            app: Some(new),
         },
         AppUpdateState::Refused {
             reason: RefusedReason::Unknown(250),
+            app: None,
         },
         AppUpdateState::RolledBack {
-            version: new,
+            app: new,
             reason: RollbackReason::Crashed,
         },
     ];
     let os_updates = [
         OsUpdateState::Receiving,
-        OsUpdateState::Installed { version: new },
-        OsUpdateState::Trial { version: new },
-        OsUpdateState::Confirmed { version: new },
+        OsUpdateState::Installed { os: new },
+        OsUpdateState::Trial { os: new },
+        OsUpdateState::Confirmed { os: new },
         OsUpdateState::Refused {
             reason: RefusedReason::Unsupported,
+            os: None,
+        },
+        OsUpdateState::Refused {
+            reason: RefusedReason::Damaged,
+            os: Some(new),
         },
         OsUpdateState::FellBack {
-            version: new,
+            os: new,
             reason: FallbackReason::NeverConfirmed,
         },
     ];

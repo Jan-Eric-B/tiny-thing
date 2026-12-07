@@ -7,10 +7,10 @@
 #![allow(clippy::unwrap_used)]
 
 use protocol::{
-    AppIdentity, AppUpdateState, DeviceMessage, DeviceUpdateMessage, Exchanged, FallbackReason,
-    Handshake, HandshakeError, MAX_PACKAGE_HEAD, MAX_UPDATE_CHUNK, MessageReader, MessageWriter,
-    MismatchedPeer, OsIdentity, OsUpdateState, PROTOCOL_VERSION, PackageHead, ProtocolVersion,
-    RefusedReason, RollbackReason, Sha256Hash, Slot, SoftwareVersion, TrayMessage,
+    AppUpdateState, DeviceMessage, DeviceUpdateMessage, Exchanged, FallbackReason, Handshake,
+    HandshakeError, MAX_PACKAGE_HEAD, MAX_UPDATE_CHUNK, MessageReader, MessageWriter,
+    MismatchedPeer, OsIdentity, OsUpdateState, PROTOCOL_VERSION, PackageHead, PackageIdentity,
+    ProtocolVersion, RefusedReason, RollbackReason, Sha256Hash, Slot, SoftwareVersion, TrayMessage,
     TrayUpdateMessage, UPDATE_CHANNEL_VERSION, UpdateChannelVersion, UpdateChunk, UpdatePart,
     UpdateStatus,
 };
@@ -27,6 +27,14 @@ fn byte_string(len: usize) -> Vec<u8> {
 
 fn bytes<T: serde::Serialize>(value: &T) -> Vec<u8> {
     postcard::to_allocvec(value).unwrap()
+}
+
+/// `prefix`, then the 32 raw bytes of a hash of `fill`, then `suffix`.
+fn with_hash(prefix: &[u8], fill: u8, suffix: &[u8]) -> Vec<u8> {
+    let mut encoded = prefix.to_vec();
+    encoded.extend([fill; 32]);
+    encoded.extend_from_slice(suffix);
+    encoded
 }
 
 #[test]
@@ -121,11 +129,12 @@ fn the_device_daemons_update_channel_messages_are_frozen() {
     // os: Some, version 2.0.1, hash Some.
     expected.extend([1, 2, 0, 1, 1]);
     expected.extend([0x22; 32]);
-    // slot: Some(B); os_update: Trial of 2.0.1.
+    // slot: Some(B); os_update: Trial of 2.0.1 with its hash.
     expected.extend([1, 1, 3, 2, 0, 1]);
+    expected.extend([0x22; 32]);
     assert_eq!(
         bytes(&DeviceUpdateMessage::Status(UpdateStatus {
-            installed_app: Some(AppIdentity {
+            installed_app: Some(PackageIdentity {
                 version: SoftwareVersion::new(1, 200, 70_000),
                 sha256: Sha256Hash([0x11; 32]),
             }),
@@ -136,7 +145,10 @@ fn the_device_daemons_update_channel_messages_are_frozen() {
             }),
             slot: Some(Slot::B),
             os_update: OsUpdateState::Trial {
-                version: SoftwareVersion::new(2, 0, 1),
+                os: PackageIdentity {
+                    version: SoftwareVersion::new(2, 0, 1),
+                    sha256: Sha256Hash([0x22; 32]),
+                },
             },
         })),
         expected
@@ -156,51 +168,82 @@ fn a_flashed_os_has_no_package_hash() {
 
 #[test]
 fn every_app_update_state_is_frozen() {
-    let new = SoftwareVersion::new(0, 4, 0);
+    // Version 0.4.0, then the hash as 32 raw bytes.
+    let new = PackageIdentity {
+        version: SoftwareVersion::new(0, 4, 0),
+        sha256: Sha256Hash([0x44; 32]),
+    };
+    assert_eq!(bytes(&new), with_hash(&[0, 4, 0], 0x44, &[]));
     assert_eq!(bytes(&AppUpdateState::Idle), [0]);
     assert_eq!(bytes(&AppUpdateState::Receiving), [1]);
-    assert_eq!(bytes(&AppUpdateState::Trial { version: new }), [2, 0, 4, 0]);
+    assert_eq!(
+        bytes(&AppUpdateState::Trial { app: new }),
+        with_hash(&[2, 0, 4, 0], 0x44, &[])
+    );
+    // The reason's code, then the package: None before the signature.
     assert_eq!(
         bytes(&AppUpdateState::Refused {
-            reason: RefusedReason::Damaged
+            reason: RefusedReason::Damaged,
+            app: None,
         }),
-        [3, 6]
+        [3, 6, 0]
+    );
+    assert_eq!(
+        bytes(&AppUpdateState::Refused {
+            reason: RefusedReason::FailedBefore,
+            app: Some(new),
+        }),
+        with_hash(&[3, 7, 1, 0, 4, 0], 0x44, &[])
     );
     assert_eq!(
         bytes(&AppUpdateState::RolledBack {
-            version: new,
+            app: new,
             reason: RollbackReason::NeverHealthy
         }),
-        [4, 0, 4, 0, 1]
+        with_hash(&[4, 0, 4, 0], 0x44, &[1])
     );
 }
 
 #[test]
 fn every_os_update_state_is_frozen() {
-    let new = SoftwareVersion::new(1, 1, 0);
+    let new = PackageIdentity {
+        version: SoftwareVersion::new(1, 1, 0),
+        sha256: Sha256Hash([0x55; 32]),
+    };
     assert_eq!(bytes(&OsUpdateState::Idle), [0]);
     assert_eq!(bytes(&OsUpdateState::Receiving), [1]);
     assert_eq!(
-        bytes(&OsUpdateState::Installed { version: new }),
-        [2, 1, 1, 0]
+        bytes(&OsUpdateState::Installed { os: new }),
+        with_hash(&[2, 1, 1, 0], 0x55, &[])
     );
-    assert_eq!(bytes(&OsUpdateState::Trial { version: new }), [3, 1, 1, 0]);
     assert_eq!(
-        bytes(&OsUpdateState::Confirmed { version: new }),
-        [4, 1, 1, 0]
+        bytes(&OsUpdateState::Trial { os: new }),
+        with_hash(&[3, 1, 1, 0], 0x55, &[])
+    );
+    assert_eq!(
+        bytes(&OsUpdateState::Confirmed { os: new }),
+        with_hash(&[4, 1, 1, 0], 0x55, &[])
     );
     assert_eq!(
         bytes(&OsUpdateState::Refused {
-            reason: RefusedReason::Unsupported
+            reason: RefusedReason::Unsupported,
+            os: None,
         }),
-        [5, 11]
+        [5, 11, 0]
+    );
+    assert_eq!(
+        bytes(&OsUpdateState::Refused {
+            reason: RefusedReason::FailedBefore,
+            os: Some(new),
+        }),
+        with_hash(&[5, 7, 1, 1, 1, 0], 0x55, &[])
     );
     assert_eq!(
         bytes(&OsUpdateState::FellBack {
-            version: new,
+            os: new,
             reason: FallbackReason::AppUnhealthy
         }),
-        [6, 1, 1, 0, 1]
+        with_hash(&[6, 1, 1, 0], 0x55, &[1])
     );
 }
 
@@ -245,17 +288,24 @@ fn every_reason_keeps_its_code() {
 fn a_reason_from_a_newer_device_is_read_as_unknown() {
     // A newer Device daemon may refuse, roll back or fall back for a reason
     // this side has no name for; the status still reads.
-    let status: UpdateStatus = postcard::from_bytes(&[0, 3, 200, 0, 0, 6, 1, 0, 0, 99]).unwrap();
+    // installed_app None; app_update Refused, code 200, no package; os None;
+    // slot None; os_update FellBack from 1.0.0 with its hash, code 99.
+    let raw = with_hash(&[0, 3, 200, 0, 0, 0, 6, 1, 0, 0], 0x66, &[99]);
+    let status: UpdateStatus = postcard::from_bytes(&raw).unwrap();
     assert_eq!(
         status.app_update,
         AppUpdateState::Refused {
-            reason: RefusedReason::Unknown(200)
+            reason: RefusedReason::Unknown(200),
+            app: None,
         }
     );
     assert_eq!(
         status.os_update,
         OsUpdateState::FellBack {
-            version: SoftwareVersion::new(1, 0, 0),
+            os: PackageIdentity {
+                version: SoftwareVersion::new(1, 0, 0),
+                sha256: Sha256Hash([0x66; 32]),
+            },
             reason: FallbackReason::Unknown(99)
         }
     );

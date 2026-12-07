@@ -2,9 +2,12 @@
 //! arrive (over the update channel or in a session), written to the staging
 //! folder and hashed off the Device daemon's thread.
 
-use super::{AppUpdates, Staged, blocking, remove_staged};
+use super::{AppUpdates, Staged, blocking, identity_of, remove_staged};
 use app_package::{Verifier, VerifyError};
-use protocol::{DeviceStatus, OsUpdateState, PackageHead, RefusedReason, UpdateChunk, UpdatePart};
+use protocol::{
+    AppUpdateState, DeviceStatus, OsUpdateState, PackageHead, PackageIdentity, RefusedReason,
+    UpdateChunk, UpdatePart,
+};
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
@@ -48,37 +51,38 @@ impl UpdateReceiver {
             UpdatePart::BeginOs(_) => {
                 self.transfer = Transfer::Refused;
                 tracing::warn!("OS update refused: not supported yet");
-                self.status.send_if_modified(|status| {
-                    let refused = OsUpdateState::Refused {
+                // Reported anew every time, also when it is the same refusal.
+                self.status.send_modify(|status| {
+                    status.update.os_update = OsUpdateState::Refused {
                         reason: RefusedReason::Unsupported,
+                        os: None,
                     };
-                    let changed = status.update.os_update != refused;
-                    status.update.os_update = refused;
-                    changed
                 });
             }
             UpdatePart::Chunk(chunk) => match &mut self.transfer {
-                Transfer::None => self.refuse(RefusedReason::OutOfOrder),
+                Transfer::None => self.refuse(RefusedReason::OutOfOrder, None),
                 Transfer::Refused => {}
                 Transfer::Receiving(receiving) => {
+                    let app = receiving.app;
                     if let Err(reason) = receiving.write(chunk).await {
-                        self.refuse(reason);
+                        self.refuse(reason, Some(app));
                     }
                 }
             },
             UpdatePart::End => match std::mem::replace(&mut self.transfer, Transfer::None) {
-                Transfer::None => self.refuse(RefusedReason::OutOfOrder),
+                Transfer::None => self.refuse(RefusedReason::OutOfOrder, None),
                 Transfer::Refused => {}
                 Transfer::Receiving(receiving) => {
                     let updates = receiving.updates.clone();
+                    let app = receiving.app;
                     match (*receiving).finish().await {
                         Ok(staged) => {
                             if let Err((staged, reason)) = updates.received(staged) {
                                 let _ = blocking(move || remove_staged(&staged.path)).await;
-                                self.refuse(reason);
+                                self.refuse(reason, Some(app));
                             }
                         }
-                        Err(reason) => self.refuse(reason),
+                        Err(reason) => self.refuse(reason, Some(app)),
                     }
                 }
             },
@@ -87,19 +91,21 @@ impl UpdateReceiver {
 
     async fn begin_app(&mut self, head: PackageHead) {
         let Some(updates) = self.updates.clone() else {
-            self.refuse(RefusedReason::Unsupported);
+            self.refuse(RefusedReason::Unsupported, None);
             return;
         };
         let begun = match updates.begin(head.as_bytes()) {
             Ok(begun) => begun,
-            Err(reason) => {
-                self.refuse(reason);
+            Err((reason, app)) => {
+                self.refuse(reason, app);
                 return;
             }
         };
         let dir = updates.dir().clone();
+        let app = identity_of(begun.verifier.manifest());
         let mut receiving = Receiving {
             updates,
+            app,
             generation: begun.generation,
             path: None,
             file: None,
@@ -114,24 +120,23 @@ impl UpdateReceiver {
             Ok(Err(error)) | Err(error) => {
                 tracing::error!(%error, "cannot stage a Device app");
                 drop(receiving);
-                self.refuse(RefusedReason::Storage);
+                self.refuse(RefusedReason::Storage, Some(app));
             }
         }
     }
 
     /// Refuses the transfer under way (its staged file is removed first) or
-    /// the part that came without one.
-    fn refuse(&mut self, reason: RefusedReason) {
+    /// the part that came without one; `app` names the package once its
+    /// head's signature was checked.
+    fn refuse(&mut self, reason: RefusedReason, app: Option<PackageIdentity>) {
         self.transfer = Transfer::Refused;
         match &self.updates {
-            Some(updates) => updates.refuse(reason),
+            Some(updates) => updates.refuse(reason, app),
             None => {
                 tracing::warn!(?reason, "App update refused");
-                self.status.send_if_modified(|status| {
-                    let refused = protocol::AppUpdateState::Refused { reason };
-                    let changed = status.update.app_update != refused;
-                    status.update.app_update = refused;
-                    changed
+                // Reported anew every time, also when it is the same refusal.
+                self.status.send_modify(|status| {
+                    status.update.app_update = AppUpdateState::Refused { reason, app };
                 });
             }
         }
@@ -142,6 +147,8 @@ impl UpdateReceiver {
 #[derive(Debug)]
 struct Receiving {
     updates: AppUpdates,
+    /// The package arriving, as its checked head names it.
+    app: PackageIdentity,
     generation: u64,
     /// `None` once handed over.
     path: Option<PathBuf>,

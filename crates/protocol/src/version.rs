@@ -29,7 +29,10 @@ pub struct ProtocolVersion(pub u16);
 ///    the Tray app sends App and OS updates; the Device status carries the
 ///    installed Device app and TinyThing OS, the booted Slot and the state of
 ///    both updates; the Device app says when it has drawn its first frame.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(11);
+/// 12: every App and OS update state about a particular package names it by
+///    version and payload hash (a refusal once the head's signature is
+///    checked).
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(12);
 
 impl fmt::Display for ProtocolVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
