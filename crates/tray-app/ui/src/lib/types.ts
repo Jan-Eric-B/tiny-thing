@@ -51,6 +51,31 @@ export interface Status {
  */
 export type SaveOutcome = { kind: 'saved'; path: string; problems: string[] } | { kind: 'cancelled' };
 
+/** Which part of the Tray app's own update failed. */
+export type SelfUpdateStep = 'check' | 'download' | 'install';
+
+/**
+ * Where the Tray app's own update stands (self_update/commands.rs).
+ * `unavailable`: this build does not update itself. `idle`: checks are off
+ * and nothing was asked. `ready.canInstall` is false while a Device update is
+ * being sent.
+ */
+export type SelfUpdateState =
+  | { kind: 'unavailable' }
+  | { kind: 'idle' }
+  | { kind: 'checking' }
+  | { kind: 'upToDate' }
+  | { kind: 'downloading'; version: string; percent: number }
+  | { kind: 'ready'; version: string; canInstall: boolean }
+  | { kind: 'installing'; version: string }
+  | { kind: 'failed'; step: SelfUpdateStep; message: string };
+
+export interface SelfUpdateView {
+  /** The running version of the Tray app. */
+  running: string;
+  state: SelfUpdateState;
+}
+
 export interface DimWhenIdle {
   enabled: boolean;
   afterMinutes: number;

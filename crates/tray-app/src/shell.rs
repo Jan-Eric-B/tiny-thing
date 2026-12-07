@@ -6,7 +6,8 @@
 use crate::commands::{self, StatusWatch};
 use crate::diagnostics::DiagnosticsSource;
 use crate::forwarding::{Stopped, forward_to_device};
-use crate::self_update::{DeviceUpdates, tauri_updater};
+use crate::self_update::menu::{self as update_menu, INSTALL_UPDATE};
+use crate::self_update::{DeviceUpdates, SelfUpdate, tauri_updater};
 use crate::settings_store::SettingsStore;
 use crate::tauri_notifier::TauriNotifier;
 use crate::windows_usb::WindowsUsbDevices;
@@ -238,6 +239,12 @@ fn add_tray_icon(
     let settings = MenuItem::with_id(app, SETTINGS, "Settings...", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, QUIT, "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&settings, &quit])?;
+    // The "Install update" item comes and goes with the Tray app's own update.
+    async_runtime::spawn(update_menu::follow(
+        app.handle().clone(),
+        menu.clone(),
+        app.state::<SelfUpdate>().view(),
+    ));
     TrayIconBuilder::with_id(TRAY_ICON)
         .icon(state_icon(app_icon, state))
         .tooltip(connection_icon::tooltip(
@@ -249,6 +256,11 @@ fn add_tray_icon(
         .show_menu_on_left_click(true)
         .on_menu_event(|app: &AppHandle, event| match event.id().as_ref() {
             SETTINGS => settings_window::open(app),
+            INSTALL_UPDATE => {
+                if let Err(error) = app.state::<SelfUpdate>().install_now() {
+                    tracing::warn!(%error, "cannot install the update");
+                }
+            }
             QUIT => app.exit(0),
             _ => {}
         })

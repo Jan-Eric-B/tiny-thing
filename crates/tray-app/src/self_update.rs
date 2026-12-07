@@ -20,6 +20,7 @@
 /// Registered by their path: `#[tauri::command]`'s helper macros do not
 /// follow a `pub use`.
 pub mod commands;
+pub mod menu;
 mod pending;
 mod service;
 pub mod tauri_updater;
