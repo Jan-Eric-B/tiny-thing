@@ -13,12 +13,16 @@
 //! - `start`: what every start makes of the boot: a reset boot environment,
 //!   a Flash, a reboot still pending, a Begin while the start runs, the boot
 //!   decided while App updates still start, and the status it publishes.
+//! - `power_loss`: a power loss before, during or after every write of the
+//!   boot environment, and every write or history save failing, over whole
+//!   updates of a good and a bad TinyThing OS into either Slot.
 
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
 
 mod busy;
 mod confirm;
+mod power_loss;
 mod refusals;
 mod start;
 mod writing;

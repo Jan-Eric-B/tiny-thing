@@ -10,7 +10,9 @@
 //! [`after_boot`](super::after_boot::after_boot) finishes it, or takes it
 //! back safely, from whatever the boot environment holds: the old variables,
 //! the new ones, or U-Boot's defaults. The crash-point sweep in `sequences`
-//! cuts every write of every step short and checks the end.
+//! cuts every write of every step short and checks the end; the Device
+//! daemon's `os_update` tests (`power_loss`) do it again through the runner,
+//! the transfer and the start themselves.
 //!
 //! The steps, in the order an OS update takes them:
 //!

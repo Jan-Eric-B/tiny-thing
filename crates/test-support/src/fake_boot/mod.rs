@@ -3,6 +3,11 @@
 //! line and the root the Device booted from, and a [`reboot`](FakeBoot::reboot)
 //! that picks the Slot as the Device's U-Boot does (`uboot`, a line-by-line
 //! port of its `do_ab_boot`).
+//!
+//! A test can also cut a write of the boot environment short as a power loss
+//! does ([`FakeBoot::cut_env_write`], [`EnvCut`]): the Device then has no
+//! power, and no write reaches the boot environment until the next
+//! [`reboot`](FakeBoot::reboot).
 
 mod uboot;
 
@@ -15,6 +20,32 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use uboot::Env;
+
+/// How the write of the boot environment a test picked
+/// ([`FakeBoot::cut_env_write`]) ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvCut {
+    /// The power goes just before the write: the old environment stays.
+    PowerLostBefore,
+    /// The power goes during the write: `uboot.env` is left damaged
+    /// ([`FakeBoot::damage_env`]), and U-Boot boots its default environment.
+    Torn,
+    /// The write is done, and the power goes just after it.
+    PowerLostAfter,
+    /// The write fails, writing nothing, and the Device runs on.
+    Fails,
+}
+
+/// What a test runs at every write of the boot environment
+/// ([`FakeBoot::on_env_write`]).
+#[derive(Clone)]
+struct WriteHook(Arc<dyn Fn(usize) + Send + Sync>);
+
+impl std::fmt::Debug for WriteHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriteHook")
+    }
+}
 
 /// The size of each fake `boot_<x>` partition.
 pub const FAKE_BOOT_PARTITION: usize = 64 * 1024;
@@ -45,6 +76,17 @@ struct State {
     writes: usize,
     /// How many writes through [`BootEnv::write`] fail from now on.
     failing_writes: usize,
+    /// How many writes through [`BootEnv::write`] were tried, whatever
+    /// became of them.
+    attempts: usize,
+    /// The attempt to cut short, and how.
+    cut: Option<(usize, EnvCut)>,
+    /// The attempt cut short, once it was.
+    cut_at: Option<usize>,
+    /// The power went: no write reaches the boot environment until the
+    /// next reboot.
+    powered_off: bool,
+    hook: Option<WriteHook>,
 }
 
 impl FakeBoot {
@@ -62,6 +104,11 @@ impl FakeBoot {
                 versions: [FLASHED_VERSION.to_owned(), FLASHED_VERSION.to_owned()],
                 writes: 0,
                 failing_writes: 0,
+                attempts: 0,
+                cut: None,
+                cut_at: None,
+                powered_off: false,
+                hook: None,
             })),
             reads: HoldPoint::default(),
             writes: HoldPoint::default(),
@@ -128,6 +175,57 @@ impl FakeBoot {
         self.state().writes
     }
 
+    /// How many writes through [`BootEnv::write`] have been tried so far,
+    /// also those that failed or were cut short: the number the next one
+    /// gets for [`cut_env_write`](Self::cut_env_write).
+    pub fn env_write_attempts(&self) -> usize {
+        self.state().attempts
+    }
+
+    /// Cuts the write through [`BootEnv::write`] numbered `attempt` (as
+    /// [`env_write_attempts`](Self::env_write_attempts) counts) short as
+    /// `cut` says. A power loss leaves the Device without power: every
+    /// write after it fails, writing nothing, until the next
+    /// [`reboot`](Self::reboot).
+    pub fn cut_env_write(&self, attempt: usize, cut: EnvCut) {
+        let mut state = self.state();
+        state.cut = Some((attempt, cut));
+        state.cut_at = None;
+    }
+
+    /// The write [`cut_env_write`](Self::cut_env_write) picked, once it was
+    /// cut short.
+    pub fn env_write_cut(&self) -> Option<usize> {
+        self.state().cut_at
+    }
+
+    /// The power goes now: every write through [`BootEnv::write`] fails,
+    /// writing nothing, until the next [`reboot`](Self::reboot).
+    pub fn lose_power(&self) {
+        self.state().powered_off = true;
+    }
+
+    /// Whether the power went ([`cut_env_write`](Self::cut_env_write),
+    /// [`lose_power`](Self::lose_power)) and the Device has not been
+    /// rebooted since.
+    pub fn power_lost(&self) -> bool {
+        self.state().powered_off
+    }
+
+    /// Runs `hook` at every write through [`BootEnv::write`], with the
+    /// write's number, before anything else happens to it (after a hold of
+    /// the writes). It runs on the writer's thread.
+    pub fn on_env_write(&self, hook: impl Fn(usize) + Send + Sync + 'static) {
+        self.state().hook = Some(WriteHook(Arc::new(hook)));
+    }
+
+    /// The Slot the next [`reboot`](Self::reboot) boots, as U-Boot picks it
+    /// from the boot environment as it is now; nothing changes.
+    pub fn next_boot(&self) -> Slot {
+        let mut env = self.state().env.clone();
+        uboot::power_on(&mut env)
+    }
+
     /// The booted OS's os-release file.
     pub fn os_release_path(&self) -> PathBuf {
         self.folder.path().join("os-release")
@@ -138,6 +236,7 @@ impl FakeBoot {
     /// mounted root follow.
     pub fn reboot(&self) -> Slot {
         let mut state = self.state();
+        state.powered_off = false;
         let slot = uboot::power_on(&mut state.env);
         state.booted = slot;
         let letter = uboot::letter(slot);
@@ -258,13 +357,48 @@ impl BootEnv for FakeBoot {
 
     fn write(&self, writes: &EnvWrites) -> io::Result<()> {
         self.writes.pass();
+        let (attempt, hook) = {
+            let mut state = self.state();
+            state.attempts += 1;
+            (state.attempts - 1, state.hook.clone())
+        };
+        if let Some(WriteHook(hook)) = hook {
+            hook(attempt);
+        }
         let mut state = self.state();
+        if state.powered_off {
+            return Err(io::Error::other("the Device has no power"));
+        }
+        let cut = match state.cut {
+            Some((at, cut)) if at == attempt => {
+                state.cut = None;
+                state.cut_at = Some(attempt);
+                Some(cut)
+            }
+            _ => None,
+        };
+        match cut {
+            Some(EnvCut::PowerLostBefore) => {
+                state.powered_off = true;
+                return Err(io::Error::other("the power went before the fake fw_setenv"));
+            }
+            Some(EnvCut::Torn) => {
+                state.powered_off = true;
+                state.env = None;
+                return Err(io::Error::other("the power went during the fake fw_setenv"));
+            }
+            Some(EnvCut::Fails) => return Err(io::Error::other("the fake fw_setenv failed")),
+            Some(EnvCut::PowerLostAfter) | None => {}
+        }
         if state.failing_writes > 0 {
             state.failing_writes -= 1;
             return Err(io::Error::other("the fake fw_setenv failed"));
         }
         write_into(&mut state, writes)?;
         state.writes += 1;
+        if cut == Some(EnvCut::PowerLostAfter) {
+            state.powered_off = true;
+        }
         Ok(())
     }
 }
@@ -323,6 +457,49 @@ mod tests {
         );
         assert_eq!(boot.reboot(), Slot::A);
         assert!(boot.read().is_ok());
+    }
+
+    #[test]
+    fn a_write_cut_by_a_power_loss_ends_as_picked_and_no_write_follows_until_a_reboot() {
+        let new = EnvWrites::from([("slot_active", "b")]);
+        for (cut, written) in [
+            (EnvCut::PowerLostBefore, Some("a")),
+            (EnvCut::Torn, None),
+            (EnvCut::PowerLostAfter, Some("b")),
+        ] {
+            let boot = FakeBoot::flashed();
+            boot.set(&[("slot_active", "a")]);
+            boot.cut_env_write(boot.env_write_attempts() + 1, cut);
+            boot.write(&EnvWrites::from([("tt_trial", "")])).unwrap();
+
+            assert_eq!(boot.write(&new).is_ok(), cut == EnvCut::PowerLostAfter);
+
+            assert_eq!(boot.env_write_cut(), Some(1));
+            assert!(boot.power_lost());
+            let env = boot.env().map(|env| env["slot_active"].clone());
+            assert_eq!(env.as_deref(), written, "{cut:?}");
+            assert!(boot.write(&new).is_err());
+            assert_eq!(boot.env_write_attempts(), 3);
+            boot.reboot();
+            assert!(!boot.power_lost());
+            assert!(boot.write(&new).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_the_power_on() {
+        let boot = FakeBoot::flashed();
+        boot.cut_env_write(0, EnvCut::Fails);
+
+        assert!(
+            boot.write(&EnvWrites::from([("slot_active", "b")]))
+                .is_err()
+        );
+
+        assert!(!boot.power_lost());
+        assert!(boot.write(&EnvWrites::from([("slot_active", "b")])).is_ok());
+        assert_eq!(boot.next_boot(), Slot::B);
+        assert_eq!(boot.booted(), Slot::A);
     }
 
     #[test]

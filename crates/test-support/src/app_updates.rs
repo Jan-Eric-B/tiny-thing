@@ -274,6 +274,9 @@ async fn real_sleep(duration: Duration) {
 /// with its Device app and its folder removed when dropped.
 pub struct AppUpdateDaemon {
     daemon: Option<RunningDaemon>,
+    /// The Device daemon's addresses while it is powered off
+    /// ([`AppUpdateDaemon::power_off`]).
+    powered_off: Option<(SocketAddr, SocketAddr)>,
     supervisor: Arc<FakeSupervisor>,
     app_dir: AppDir,
     key: SigningKey,
@@ -310,6 +313,7 @@ async fn start(boot: Option<FakeBoot>) -> AppUpdateDaemon {
     let loopback_any_port = SocketAddr::from(([127, 0, 0, 1], 0));
     let mut daemon = AppUpdateDaemon {
         daemon: None,
+        powered_off: None,
         handles: None,
         supervisor,
         app_dir,
@@ -403,13 +407,35 @@ impl AppUpdateDaemon {
     /// serves: its start may still run (held, say, by
     /// [`FakeBoot::hold_env_reads`]). Wait for it with [`ready`](Self::ready).
     pub async fn reboot_unready(&mut self) -> protocol::Slot {
+        self.power_off().await;
+        self.power_on().await
+    }
+
+    /// The first half of [`reboot_unready`](Self::reboot_unready): the power
+    /// goes, and the Device daemon and the Device app stop. Bring it back
+    /// with [`power_on`](Self::power_on).
+    pub async fn power_off(&mut self) {
         let running = self.daemon.take().unwrap();
-        let (tray_address, app_address) = (running.tray_address, running.app_address);
+        self.powered_off = Some((running.tray_address, running.app_address));
         running.stop().await;
+        self.supervisor.stop();
+    }
+
+    /// The second half of [`reboot_unready`](Self::reboot_unready): U-Boot
+    /// picks the Slot ([`FakeBoot::reboot`], which this returns), and the
+    /// Device app and the Device daemon start, on the addresses they had.
+    pub async fn power_on(&mut self) -> protocol::Slot {
+        let (tray_address, app_address) = self.powered_off.take().unwrap();
         let slot = self.boot().reboot();
         self.supervisor.start();
         self.spawn_daemon(tray_address, app_address).await;
         slot
+    }
+
+    /// Whether the Device app started last links to the Device daemon again
+    /// whenever its link ends, as [`reboot`](Self::reboot) waits for it to.
+    pub fn app_reconnects(&self) -> bool {
+        self.supervisor.reconnects()
     }
 
     /// Waits until the Device daemon's App and OS updates are ready: its

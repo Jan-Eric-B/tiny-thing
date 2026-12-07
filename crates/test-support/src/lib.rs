@@ -24,7 +24,7 @@ pub use app_updates::{
     AppUpdateDaemon, BUILTIN_APP, FakeSupervisor, StandIn, TRUSTED_KEY_SEED,
     start_device_daemon_with_app_updates, start_device_daemon_with_os_updates,
 };
-pub use fake_boot::{FAKE_BOOT_PARTITION, FAKE_ROOT_PARTITION, FLASHED_VERSION, FakeBoot};
+pub use fake_boot::{EnvCut, FAKE_BOOT_PARTITION, FAKE_ROOT_PARTITION, FLASHED_VERSION, FakeBoot};
 pub use held::Held;
 pub use log_capture::{LogCapture, capture_logs};
 pub use os_updates::FakeRebooter;
