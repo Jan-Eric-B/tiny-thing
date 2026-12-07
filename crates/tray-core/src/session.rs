@@ -467,7 +467,7 @@ async fn send_to_device<C: ComputerClock>(
                 }
                 continue;
             }
-            () = updates.playback_changed() => continue,
+            () = updates.changed() => continue,
             () = std::future::ready(()), if updates.sending() => {
                 let Some(part) = updates.next_part() else { continue };
                 writer.send(&TrayMessage::Update(part)).await?;

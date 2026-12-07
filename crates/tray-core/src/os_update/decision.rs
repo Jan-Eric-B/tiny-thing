@@ -1,8 +1,9 @@
 //! Whether the Device gets the bundled TinyThing OS, from what the Device
-//! daemon reports and whether something plays, and whether a status ends the
-//! sending of it.
+//! daemon reports and whether something plays, and how a status bears on
+//! the sending of it.
 
 use crate::app_update::under_way;
+use crate::delivery::Answer;
 use protocol::{
     AppUpdateState, FallbackReason, OsUpdateState, PackageIdentity, RefusedReason, UpdateStatus,
 };
@@ -47,7 +48,8 @@ pub enum OsOrigin {
 /// (downgrades only by a Flash), the same version only from an
 /// [`Explicit`](OsOrigin::Explicit) package, never the OS the Device already
 /// runs (the same identity hash), never one that failed there before, never
-/// to a Device daemon that cannot apply OS updates, and never while a Device
+/// to a Device daemon that said it cannot apply OS updates (while that
+/// Device daemon runs), and never while a Device
 /// update is under way (arriving, on trial, or waiting for its reboot).
 /// Otherwise it waits while something plays: an OS update ends in a reboot.
 pub fn decide_os(
@@ -91,7 +93,10 @@ fn failed_before(bundled: &PackageIdentity, status: &UpdateStatus) -> bool {
     }
 }
 
-/// Whether the Device daemon said it cannot apply OS updates at all.
+/// Whether the Device daemon said it cannot apply OS updates at all. It
+/// keeps that refusal only while it runs: a Device daemon that cannot apply
+/// OS updates gets one more Begin after each of its starts (a reboot, say),
+/// which it refuses again. That is accepted.
 fn cannot_apply(status: &UpdateStatus) -> bool {
     matches!(
         status.os_update,
@@ -102,25 +107,30 @@ fn cannot_apply(status: &UpdateStatus) -> bool {
     )
 }
 
-/// Whether the Device's `status` ends the sending of the `bundled` OS: a
-/// refusal that names no package (it could be this one) or this one, this
-/// one fallen back, or a Device update the Device daemon refuses more for: a
-/// Device app on trial, or another OS installed or on trial.
-pub(super) fn ends_sending(bundled: &PackageIdentity, status: &UpdateStatus) -> bool {
+/// How the Device's `status`, which answers the Begin of the `bundled` OS,
+/// bears on the sending of it. The Device was busy when it refused the
+/// Begin as `Busy`, or shows another Device update it refuses more for (a
+/// Device app on trial, another OS installed or on trial): the package may
+/// go again later. A refusal that names no package (it could be this one) or
+/// this one, or this one fallen back, ends it.
+pub(super) fn answer(bundled: &PackageIdentity, status: &UpdateStatus) -> Answer {
     let busy_otherwise = matches!(status.app_update, AppUpdateState::Trial { .. })
         || matches!(
             status.os_update,
             OsUpdateState::Installed { os } | OsUpdateState::Trial { os }
                 if os.sha256 != bundled.sha256
         );
-    busy_otherwise
-        || match status.os_update {
-            OsUpdateState::Refused { os: None, .. } => true,
-            OsUpdateState::Refused { os: Some(os), .. } | OsUpdateState::FellBack { os, .. } => {
-                os.sha256 == bundled.sha256
-            }
-            _ => false,
-        }
+    let names_it = |os: Option<PackageIdentity>| os.is_none_or(|os| os.sha256 == bundled.sha256);
+    match status.os_update {
+        _ if busy_otherwise => Answer::Busy,
+        OsUpdateState::Refused {
+            reason: RefusedReason::Busy,
+            os,
+        } if names_it(os) => Answer::Busy,
+        OsUpdateState::Refused { os, .. } if names_it(os) => Answer::Refused,
+        OsUpdateState::FellBack { os, .. } if os.sha256 == bundled.sha256 => Answer::Refused,
+        _ => Answer::GoesOn,
+    }
 }
 
 #[cfg(test)]
@@ -388,9 +398,50 @@ mod tests {
             },
             ..booted(OLD, 1)
         };
-        assert!(ends_sending(&bundled, &refused(None)));
-        assert!(ends_sending(&bundled, &refused(Some(bundled))));
-        assert!(!ends_sending(&bundled, &refused(Some(os(NEW, 3)))));
-        assert!(!ends_sending(&bundled, &booted(OLD, 1)));
+        assert_eq!(answer(&bundled, &refused(None)), Answer::Refused);
+        assert_eq!(answer(&bundled, &refused(Some(bundled))), Answer::Refused);
+        assert_eq!(answer(&bundled, &refused(Some(os(NEW, 3)))), Answer::GoesOn);
+        assert_eq!(answer(&bundled, &booted(OLD, 1)), Answer::GoesOn);
+    }
+
+    #[test]
+    fn a_busy_device_lets_the_os_go_again_later() {
+        let bundled = os(NEW, 2);
+        let busy = [
+            (
+                AppUpdateState::Idle,
+                OsUpdateState::Refused {
+                    reason: RefusedReason::Busy,
+                    os: Some(bundled),
+                },
+            ),
+            (
+                AppUpdateState::Idle,
+                OsUpdateState::Refused {
+                    reason: RefusedReason::Busy,
+                    os: None,
+                },
+            ),
+            (
+                AppUpdateState::Trial { app: os(NEW, 7) },
+                OsUpdateState::Idle,
+            ),
+            (
+                AppUpdateState::Idle,
+                OsUpdateState::Installed { os: os(NEW, 9) },
+            ),
+        ];
+        for (app_update, os_update) in busy {
+            let status = UpdateStatus {
+                app_update,
+                os_update,
+                ..booted(OLD, 1)
+            };
+            assert_eq!(
+                answer(&bundled, &status),
+                Answer::Busy,
+                "{app_update:?}, {os_update:?}"
+            );
+        }
     }
 }

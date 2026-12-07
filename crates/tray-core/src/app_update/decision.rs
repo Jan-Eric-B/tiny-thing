@@ -1,6 +1,7 @@
 //! Whether the Device gets the bundled Device app, from what the Device
-//! daemon reports, and whether a status ends the sending of it.
+//! daemon reports, and how a status bears on the sending of it.
 
+use crate::delivery::Answer;
 use protocol::{AppUpdateState, OsUpdateState, PackageIdentity, RefusedReason, UpdateStatus};
 
 /// What to do about the Device app, from what the Device daemon reports.
@@ -16,7 +17,10 @@ pub enum Action {
 /// `status`: when the Device app it runs has another hash (a downgrade too,
 /// ADR-0009), no Device update is under way, and the bundled one has not
 /// failed there before: no rollback or refusal as `FailedBefore` names its
-/// hash.
+/// hash. Nor while the status shows it refused for its local protocol: the
+/// Device daemon keeps that refusal only while it runs, so the TinyThing OS
+/// that refused it still runs, and only another one (with a Device daemon
+/// that may speak it) can take it.
 pub fn decide(bundled: Option<&PackageIdentity>, status: &UpdateStatus) -> Action {
     let (Some(bundled), Some(installed)) = (bundled, status.installed_app) else {
         return Action::Nothing;
@@ -27,19 +31,21 @@ pub fn decide(bundled: Option<&PackageIdentity>, status: &UpdateStatus) -> Actio
     match status.app_update {
         AppUpdateState::RolledBack { app, .. } if app.sha256 == bundled.sha256 => Action::Nothing,
         AppUpdateState::Refused {
-            reason: RefusedReason::FailedBefore,
+            reason: RefusedReason::FailedBefore | RefusedReason::LocalProtocol,
             app: Some(app),
         } if app.sha256 == bundled.sha256 => Action::Nothing,
         _ => Action::Send,
     }
 }
 
-/// Whether the Device's `status` ends the sending of `bundled`: a refusal
-/// that names no package (it could be this one) or this one, this one rolled
-/// back, or a Device update the Device daemon would refuse more for: another
-/// Device app on trial, or an OS update installed or on trial. A refusal or
-/// rollback of another package does not.
-pub(super) fn ends_sending(bundled: &PackageIdentity, status: &UpdateStatus) -> bool {
+/// How the Device's `status`, which answers the Begin of `bundled`, bears on
+/// the sending of it. The Device was busy when it refused the Begin as
+/// `Busy`, or shows a Device update it refuses more for (another Device app
+/// on trial, an OS update installed or on trial): the package may go again
+/// later. A refusal that names no package (it could be this one) or this
+/// one, or this one rolled back, ends it. A refusal or rollback of another
+/// package does neither.
+pub(super) fn answer(bundled: &PackageIdentity, status: &UpdateStatus) -> Answer {
     let busy_otherwise = matches!(
         status.app_update,
         AppUpdateState::Trial { app } if app.sha256 != bundled.sha256
@@ -47,13 +53,18 @@ pub(super) fn ends_sending(bundled: &PackageIdentity, status: &UpdateStatus) -> 
         status.os_update,
         OsUpdateState::Installed { .. } | OsUpdateState::Trial { .. }
     );
-    busy_otherwise
-        || match status.app_update {
-            AppUpdateState::Refused { app: None, .. } => true,
-            AppUpdateState::Refused { app: Some(app), .. }
-            | AppUpdateState::RolledBack { app, .. } => app.sha256 == bundled.sha256,
-            _ => false,
-        }
+    let names_it =
+        |app: Option<PackageIdentity>| app.is_none_or(|app| app.sha256 == bundled.sha256);
+    match status.app_update {
+        _ if busy_otherwise => Answer::Busy,
+        AppUpdateState::Refused {
+            reason: RefusedReason::Busy,
+            app,
+        } if names_it(app) => Answer::Busy,
+        AppUpdateState::Refused { app, .. } if names_it(app) => Answer::Refused,
+        AppUpdateState::RolledBack { app, .. } if app.sha256 == bundled.sha256 => Answer::Refused,
+        _ => Answer::GoesOn,
+    }
 }
 
 /// Whether a Device update is under way: one the Device daemon would refuse a
@@ -227,5 +238,103 @@ mod tests {
             ..running(OLD, 1)
         };
         assert_eq!(decide(Some(&bundled(NEW, 2)), &status), Action::Send);
+    }
+
+    #[test]
+    fn a_package_refused_for_its_local_protocol_waits_while_that_refusal_shows() {
+        let refused = |app| UpdateStatus {
+            app_update: AppUpdateState::Refused {
+                reason: RefusedReason::LocalProtocol,
+                app: Some(app),
+            },
+            ..running(OLD, 1)
+        };
+        assert_eq!(
+            decide(Some(&bundled(NEW, 2)), &refused(app(NEW, 2))),
+            Action::Nothing
+        );
+        assert_eq!(
+            decide(Some(&bundled(NEW, 2)), &refused(app(NEW, 3))),
+            Action::Send,
+            "another build was refused"
+        );
+        // A Device daemon that started since (a new OS) shows no refusal.
+        assert_eq!(
+            decide(Some(&bundled(NEW, 2)), &running(OLD, 1)),
+            Action::Send
+        );
+    }
+
+    #[test]
+    fn a_refusal_naming_no_package_or_this_one_ends_the_sending() {
+        let refused = |app| UpdateStatus {
+            app_update: AppUpdateState::Refused {
+                reason: RefusedReason::Storage,
+                app,
+            },
+            ..running(OLD, 1)
+        };
+        let bundled = bundled(NEW, 2);
+        assert_eq!(answer(&bundled, &refused(None)), Answer::Refused);
+        assert_eq!(answer(&bundled, &refused(Some(bundled))), Answer::Refused);
+        assert_eq!(
+            answer(&bundled, &refused(Some(app(NEW, 99)))),
+            Answer::GoesOn
+        );
+        let rolled_back = UpdateStatus {
+            app_update: AppUpdateState::RolledBack {
+                app: bundled,
+                reason: RollbackReason::Crashed,
+            },
+            ..running(OLD, 1)
+        };
+        assert_eq!(answer(&bundled, &rolled_back), Answer::Refused);
+        assert_eq!(answer(&bundled, &running(OLD, 1)), Answer::GoesOn);
+    }
+
+    #[test]
+    fn a_busy_device_lets_the_device_app_go_again_later() {
+        let bundled = bundled(NEW, 2);
+        let busy = [
+            (
+                AppUpdateState::Refused {
+                    reason: RefusedReason::Busy,
+                    app: Some(bundled),
+                },
+                OsUpdateState::Idle,
+            ),
+            (
+                AppUpdateState::Trial { app: app(NEW, 99) },
+                OsUpdateState::Idle,
+            ),
+            (
+                AppUpdateState::Idle,
+                OsUpdateState::Installed { os: app(NEW, 9) },
+            ),
+            (
+                AppUpdateState::Idle,
+                OsUpdateState::Trial { os: app(NEW, 9) },
+            ),
+        ];
+        for (app_update, os_update) in busy {
+            let status = UpdateStatus {
+                app_update,
+                os_update,
+                ..running(OLD, 1)
+            };
+            assert_eq!(
+                answer(&bundled, &status),
+                Answer::Busy,
+                "{app_update:?}, {os_update:?}"
+            );
+        }
+        let busy_for_another = UpdateStatus {
+            app_update: AppUpdateState::Refused {
+                reason: RefusedReason::Busy,
+                app: Some(app(NEW, 99)),
+            },
+            ..running(OLD, 1)
+        };
+        assert_eq!(answer(&bundled, &busy_for_another), Answer::GoesOn);
     }
 }

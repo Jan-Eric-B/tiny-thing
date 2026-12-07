@@ -4,16 +4,20 @@
 
 mod bundled;
 mod decision;
+#[cfg(test)]
+pub(crate) mod fixtures;
 
 pub use bundled::{BundledOs, BundledOsError};
 pub use decision::{OsAction, OsOrigin, Playback, decide_os};
 
-use crate::delivery::{Delivery, Sent};
-use decision::ends_sending;
+use crate::delivery::{Answer, Sent};
+use crate::update_run::{Decision, KindRun};
 use protocol::{
     FallbackReason, OsUpdateState, PackageIdentity, Percent, RefusedReason, SoftwareVersion,
-    UpdatePart, UpdateStatus,
+    UpdateStatus,
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 
 /// How far the OS update has got, as the tray icon and the Settings window
@@ -24,7 +28,8 @@ pub enum OsUpdateProgress {
     /// from another Tray app that is not at a stage shown here.
     #[default]
     Idle,
-    /// TinyThing OS `version` is due, and goes out once nothing plays.
+    /// TinyThing OS `version` is due, and goes out once nothing plays and no
+    /// Device app is on its way to the Device.
     Waiting { version: SoftwareVersion },
     /// TinyThing OS `version` is being sent to the Device.
     Sending {
@@ -69,6 +74,9 @@ pub enum OsUpdateFailure {
 pub(crate) struct OsUpdates {
     bundled: Option<BundledOs>,
     progress: watch::Sender<OsUpdateProgress>,
+    /// The package could not be read while it was sent: it is offered no
+    /// more while the Tray app runs.
+    withdrawn: Arc<AtomicBool>,
 }
 
 impl Default for OsUpdates {
@@ -82,11 +90,19 @@ impl OsUpdates {
         Self {
             bundled,
             progress: watch::Sender::new(OsUpdateProgress::Idle),
+            withdrawn: Arc::default(),
         }
     }
 
     pub(crate) fn bundled(&self) -> Option<&BundledOs> {
         self.bundled.as_ref()
+    }
+
+    /// The package offered: the bundled one, unless it was withdrawn.
+    fn offered(&self) -> Option<&BundledOs> {
+        self.bundled
+            .as_ref()
+            .filter(|_| !self.withdrawn.load(Ordering::Relaxed))
     }
 
     pub(crate) fn progress(&self) -> watch::Receiver<OsUpdateProgress> {
@@ -97,9 +113,6 @@ impl OsUpdates {
     pub(crate) fn run(&self) -> OsRun {
         OsRun {
             updates: self.clone(),
-            delivery: Delivery::NotYet,
-            held: false,
-            waiting: false,
         }
     }
 
@@ -115,46 +128,35 @@ impl OsUpdates {
     }
 }
 
-/// The OS update over one session or update channel: sends the offered
-/// package at most once, when [`decide_os`] says so and nothing holds it
-/// back, stops when the Device refuses it or is busy with another Device
-/// update, and shows the progress, also across the Device's reboot.
+/// The OS update over one session or update channel: whether the offered
+/// package goes out ([`decide_os`]), and the progress, also across the
+/// Device's reboot. The [`UpdateRun`](crate::update_run::UpdateRun) sends
+/// it.
 #[derive(Debug)]
 pub(crate) struct OsRun {
     updates: OsUpdates,
-    delivery: Delivery,
-    /// Starts no sending while set: an App update is being sent.
-    held: bool,
-    /// The last status found the offered package due, but something plays.
-    waiting: bool,
 }
 
-impl OsRun {
-    /// Starts no sending while `held` (an App update is being sent).
-    pub(crate) fn hold(&mut self, held: bool) {
-        self.held = held;
-    }
-
-    /// Whether the last status found the offered package due, but
-    /// something plays ([`OsAction::Wait`]).
-    pub(crate) fn waiting(&self) -> bool {
-        self.waiting
-    }
-
-    /// The Device daemon reports `status` while `playback` holds on the
-    /// computer: starts sending if [`decide_os`] says so, nothing holds it
-    /// back and nothing went out over this connection yet, gives up sending
-    /// when the Device refuses the package or is busy otherwise (only a
-    /// status that answers the Begin can), and shows the progress.
-    pub(crate) fn status(&mut self, status: &UpdateStatus, playback: Playback) {
-        let Some(bundled) = self.updates.bundled.clone() else {
-            return;
+impl KindRun for OsRun {
+    /// Starts the offered package if [`decide_os`] says so, it may start and
+    /// nothing went out over this connection yet; shows it Waiting while it
+    /// is due but waits (for nothing to play, or for a Device app being
+    /// sent).
+    fn decide(
+        &self,
+        status: &UpdateStatus,
+        playback: Playback,
+        sent: Sent,
+        may_start: bool,
+    ) -> Decision {
+        let Some(bundled) = self.updates.offered() else {
+            self.updates.show(OsUpdateProgress::Idle);
+            return Decision::Nothing;
         };
         let identity = bundled.identity();
-        self.waiting = false;
-        if self.delivery.not_yet() {
+        if sent == Sent::No {
             match decide_os(Some(&identity), status, playback, bundled.origin()) {
-                OsAction::Send if !self.held => {
+                OsAction::Send if may_start => {
                     tracing::info!(
                         version = %identity.version,
                         sha256 = %identity.sha256,
@@ -162,60 +164,51 @@ impl OsRun {
                         path = %bundled.path().display(),
                         "sending TinyThing OS to the Device"
                     );
-                    self.delivery.start(bundled.transfer(), status.begins);
-                    self.show_sending();
-                    return;
+                    self.show_sending(Percent::MIN);
+                    return Decision::Start(bundled.transfer());
                 }
-                OsAction::Wait => {
-                    self.waiting = true;
+                OsAction::Send | OsAction::Wait => {
                     self.updates.show(OsUpdateProgress::Waiting {
                         version: identity.version,
                     });
-                    return;
+                    return Decision::Due;
                 }
-                OsAction::Send | OsAction::Nothing => {}
+                OsAction::Nothing => {}
             }
-        } else if self.delivery.sending() {
-            if !self.delivery.answered_by(status) || !ends_sending(&identity, status) {
-                return;
-            }
-            tracing::warn!(os_update = ?status.os_update, app_update = ?status.app_update, "the Device refused the OS update or is busy; sending no more");
-            self.delivery.refused();
         }
         let previous = *self.updates.progress.borrow();
-        self.updates
-            .show(shown(&identity, status, self.delivery.sent(), previous));
+        self.updates.show(shown(&identity, status, sent, previous));
+        Decision::Nothing
     }
 
-    /// Whether a part waits to go out ([`next_part`](Self::next_part)).
-    pub(crate) fn sending(&self) -> bool {
-        self.delivery.sending()
-    }
-
-    /// The next part to send, while [`sending`](Self::sending); `None`
-    /// otherwise.
-    pub(crate) fn next_part(&mut self) -> Option<UpdatePart> {
-        let part = self.delivery.next_part();
-        if self.delivery.sending() {
-            self.show_sending();
-        } else if part.is_some()
-            && let Some(bundled) = &self.updates.bundled
-        {
-            tracing::info!("TinyThing OS is sent");
-            self.updates.show(OsUpdateProgress::Installing {
-                version: bundled.identity().version,
-            });
+    fn answer(&self, status: &UpdateStatus) -> Answer {
+        match &self.updates.bundled {
+            Some(bundled) => decision::answer(&bundled.identity(), status),
+            None => Answer::GoesOn,
         }
-        part
     }
 
-    fn show_sending(&self) {
-        if let (Some(bundled), Some(percent)) = (&self.updates.bundled, self.delivery.percent()) {
+    fn show_sending(&self, percent: Percent) {
+        if let Some(bundled) = &self.updates.bundled {
             self.updates.show(OsUpdateProgress::Sending {
                 version: bundled.identity().version,
                 percent,
             });
         }
+    }
+
+    fn show_sent(&self) {
+        if let Some(bundled) = &self.updates.bundled {
+            tracing::info!("TinyThing OS is sent");
+            self.updates.show(OsUpdateProgress::Installing {
+                version: bundled.identity().version,
+            });
+        }
+    }
+
+    fn withdraw(&self) {
+        self.updates.withdrawn.store(true, Ordering::Relaxed);
+        self.updates.show(OsUpdateProgress::Idle);
     }
 }
 
@@ -240,7 +233,7 @@ impl Drop for OsRun {
 /// the `bundled` OS; `sent` tells what this connection has sent of it and
 /// `previous` is the progress shown before. A refusal counts as this Tray
 /// app's when it names the bundled hash, or names no package and this
-/// connection sent one. A Confirm counts as done when this Tray app followed
+/// connection sent one, and a refusal as busy is none. A Confirm counts as done when this Tray app followed
 /// the update to it (sent it, or saw it being installed or checked).
 fn shown(
     bundled: &PackageIdentity,
@@ -285,8 +278,10 @@ fn shown(
         OsUpdateState::FellBack { os, reason } if os.sha256 == bundled.sha256 => {
             failed(OsUpdateFailure::FellBack(reason))
         }
+        // A busy Device is no failure: the package goes again.
         OsUpdateState::Refused { reason, os }
-            if os.map_or(sent.any(), |os| os.sha256 == bundled.sha256) =>
+            if reason != RefusedReason::Busy
+                && os.map_or(sent.any(), |os| os.sha256 == bundled.sha256) =>
         {
             failed(OsUpdateFailure::Refused(reason))
         }
@@ -374,6 +369,22 @@ mod tests {
                     version: NEW,
                     sha256: Sha256Hash([9; 32]),
                 }),
+            },
+        );
+        assert_eq!(
+            shown(&bundled(), &status, Sent::Yes, OsUpdateProgress::Idle),
+            OsUpdateProgress::Idle
+        );
+    }
+
+    #[test]
+    fn a_busy_device_is_no_failure() {
+        let status = booted(
+            OLD,
+            Sha256Hash([1; 32]),
+            OsUpdateState::Refused {
+                reason: RefusedReason::Busy,
+                os: Some(bundled()),
             },
         );
         assert_eq!(

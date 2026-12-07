@@ -81,7 +81,7 @@ impl PayloadSource for InMemory {
         self.0.payload().len() as u64
     }
 
-    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
         let payload = self.0.payload();
         let start = usize::try_from(offset).map_err(io::Error::other)?;
         let piece = start

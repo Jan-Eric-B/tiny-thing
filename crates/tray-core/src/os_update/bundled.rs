@@ -8,15 +8,18 @@ use os_package::{
 };
 use protocol::{PackageHead, PackageIdentity, TooLong, UpdatePart};
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufReader, Read};
+use std::path::Path;
 use std::sync::Arc;
 
 /// The TinyThing OS package the Tray app offers, ready to send: its head in
-/// memory, its payload in the file it was checked in. Clones share the head.
+/// memory, its payload in the file it was checked in, which stays open (on
+/// Windows, no one can write to it meanwhile). Clones share the head and the
+/// open file.
 #[derive(Debug, Clone)]
 pub struct BundledOs {
     path: Arc<Path>,
+    file: Arc<File>,
     head: PackageHead,
     manifest: Arc<OsManifest>,
     /// Where the payload starts in the file.
@@ -46,7 +49,8 @@ impl BundledOs {
     /// the head), so the payload is never in memory whole. Says nothing about
     /// the signature: the Device checks it with the keys it trusts.
     pub fn read(path: &Path, origin: OsOrigin) -> Result<Self, BundledOsError> {
-        let mut reader = BufReader::new(File::open(path).map_err(PackageError::from)?);
+        let file = open(path).map_err(PackageError::from)?;
+        let mut reader = BufReader::new(&file);
         let signed = SignedOsManifest::read_from(&mut reader)?;
         let bytes = signed.to_bytes();
         let payload_start = bytes.len() as u64;
@@ -62,6 +66,7 @@ impl BundledOs {
             })?;
         Ok(Self {
             path: path.into(),
+            file: Arc::new(file),
             head,
             manifest: Arc::new(signed.manifest().clone()),
             payload_start,
@@ -93,24 +98,72 @@ impl BundledOs {
         Transfer::new(
             UpdatePart::BeginOs(self.head.clone()),
             Box::new(FromFile {
-                path: self.path.to_path_buf(),
+                file: Arc::clone(&self.file),
                 start: self.payload_start,
                 len: self.manifest.payload_len(),
-                file: None,
             }),
         )
     }
+
+    /// The same package, but its payload read from past the file's end, so
+    /// sending it fails.
+    #[cfg(test)]
+    pub(crate) fn unreadable(mut self) -> Self {
+        self.payload_start = 1 << 40;
+        self
+    }
 }
 
-/// The payload of an OS package, read from its file as it is sent. The file
-/// opens with the first chunk and stays open until the transfer ends.
+/// Opens the package file for reading. On Windows no one may write to it
+/// while it is open, so the payload sent is the payload checked; renaming
+/// or deleting it stays possible (an update of the Tray app may replace it),
+/// and the open file reads on as it was.
+#[cfg(windows)]
+fn open(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+/// Fills `buffer` from `file` at `offset`, without moving a position that
+/// another reader relies on.
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buffer.is_empty() {
+        match file.seek_read(buffer, offset) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => {
+                buffer = &mut std::mem::take(&mut buffer)[read..];
+                offset += read as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset)
+}
+
+/// The payload of an OS package, read from its open file as it is sent.
 #[derive(Debug)]
 struct FromFile {
-    path: PathBuf,
+    file: Arc<File>,
     start: u64,
     len: u64,
-    /// The open file and where it reads next.
-    file: Option<(File, u64)>,
 }
 
 impl PayloadSource for FromFile {
@@ -118,27 +171,15 @@ impl PayloadSource for FromFile {
         self.len
     }
 
-    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
-        let (file, at) = match &mut self.file {
-            Some(open) => open,
-            None => self.file.insert((File::open(&self.path)?, u64::MAX)),
-        };
-        let wanted = self.start + offset;
-        if *at != wanted {
-            file.seek(SeekFrom::Start(wanted))?;
-        }
-        // An error leaves the position unknown: seek again next time.
-        *at = u64::MAX;
-        file.read_exact(buffer)?;
-        *at = wanted + buffer.len() as u64;
-        Ok(())
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        read_exact_at(&self.file, buffer, self.start + offset)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delivery::Delivery;
+    use crate::delivery::{Delivery, Next};
     use os_package::SigningKey;
     use protocol::SoftwareVersion;
     use test_support::TempFolder as Folder;
@@ -166,28 +207,87 @@ mod tests {
         BundledOs::read(&path, OsOrigin::Bundled)
     }
 
+    /// The parts of sending `bundled`: the Begin, the chunks and the End.
+    fn parts_of(bundled: &BundledOs) -> Vec<UpdatePart> {
+        let mut delivery = Delivery::new(bundled.transfer(), 0);
+        let mut parts = Vec::new();
+        while delivery.sending() {
+            match delivery.next_part() {
+                Next::Part(part) | Next::Ended(part) => parts.push(part),
+                Next::Unreadable(error) => panic!("{error}"),
+            }
+        }
+        parts
+    }
+
+    fn payload_of(parts: &[UpdatePart]) -> Vec<u8> {
+        parts[1..parts.len() - 1]
+            .iter()
+            .flat_map(|part| match part {
+                UpdatePart::Chunk(chunk) => chunk.as_bytes().to_vec(),
+                other => panic!("expected a chunk, got {other:?}"),
+            })
+            .collect()
+    }
+
     #[test]
     fn an_intact_package_is_sent_from_its_file_in_chunks() {
         let folder = Folder::new("intact");
         let (file, payload) = package_file(8192, 150 * 1024);
         let bundled = reading(&folder, &file).unwrap();
-        let mut delivery = Delivery::NotYet;
-        delivery.start(bundled.transfer(), 0);
 
-        let parts: Vec<UpdatePart> = std::iter::from_fn(|| delivery.next_part()).collect();
+        let parts = parts_of(&bundled);
 
         assert!(matches!(parts.first(), Some(UpdatePart::BeginOs(_))));
         assert_eq!(parts.last(), Some(&UpdatePart::End));
-        let chunks: Vec<&[u8]> = parts[1..parts.len() - 1]
-            .iter()
-            .map(|part| match part {
-                UpdatePart::Chunk(chunk) => chunk.as_bytes(),
-                other => panic!("expected a chunk, got {other:?}"),
-            })
-            .collect();
-        assert!(chunks.iter().all(|chunk| chunk.len() <= 64 * 1024));
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks.concat(), payload);
+        assert!(parts[1..parts.len() - 1].iter().all(|part| matches!(
+            part,
+            UpdatePart::Chunk(chunk) if chunk.as_bytes().len() <= 64 * 1024
+        )));
+        assert_eq!(parts.len(), 5, "the Begin, three chunks, the End");
+        assert_eq!(payload_of(&parts), payload);
+    }
+
+    #[test]
+    fn two_transfers_from_the_same_file_each_read_it_all() {
+        let folder = Folder::new("twice");
+        let (file, payload) = package_file(8192, 150 * 1024);
+        let bundled = reading(&folder, &file).unwrap();
+        let mut first = Delivery::new(bundled.transfer(), 0);
+        first.next_part();
+        first.next_part();
+
+        assert_eq!(payload_of(&parts_of(&bundled)), payload);
+    }
+
+    #[test]
+    fn a_payload_that_cannot_be_read_ends_the_transfer_without_an_end() {
+        let folder = Folder::new("unreadable");
+        let (file, _) = package_file(4096, 4096);
+        let bundled = reading(&folder, &file).unwrap().unreadable();
+        let mut delivery = Delivery::new(bundled.transfer(), 0);
+        assert!(matches!(
+            delivery.next_part(),
+            Next::Part(UpdatePart::BeginOs(_))
+        ));
+        assert!(matches!(delivery.next_part(), Next::Unreadable(_)));
+        assert!(!delivery.sending());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_file_cannot_be_written_while_it_is_offered_but_can_be_renamed() {
+        let folder = Folder::new("locked");
+        let (file, payload) = package_file(4096, 10_000);
+        let bundled = reading(&folder, &file).unwrap();
+        let path = folder.path().join("tinything-os.ttos");
+
+        assert!(std::fs::write(&path, b"another package").is_err());
+        let moved = folder.path().join("old.ttos");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"another package").unwrap();
+
+        assert_eq!(payload_of(&parts_of(&bundled)), payload);
     }
 
     #[test]

@@ -114,7 +114,7 @@ async fn send(
                     updates.status(status);
                 }
             }
-            () = updates.playback_changed() => {}
+            () = updates.changed() => {}
             () = std::future::ready(()), if updates.sending() => {
                 let Some(part) = updates.next_part() else { continue };
                 writer.send(&TrayUpdateMessage::Update(part)).await?;

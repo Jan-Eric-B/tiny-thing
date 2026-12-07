@@ -8,11 +8,13 @@
 )]
 
 use protocol::{
-    DeviceMessage, DeviceStatus, DeviceUpdateMessage, Handshake, MessageReader, MessageWriter,
-    PROTOCOL_VERSION, ProtocolVersion, SoftwareVersion, TrayMessage, TrayUpdateMessage,
-    UPDATE_CHANNEL_VERSION, UpdatePart, UpdateStatus,
+    AppUpdateState, DeviceMessage, DeviceStatus, DeviceUpdateMessage, Handshake, MessageReader,
+    MessageWriter, OsUpdateState, PROTOCOL_VERSION, ProtocolVersion, SoftwareVersion, TrayMessage,
+    TrayUpdateMessage, UPDATE_CHANNEL_VERSION, UpdatePart, UpdateStatus,
 };
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use test_support::PATIENCE;
 use tokio::net::TcpListener;
@@ -40,10 +42,14 @@ pub enum Received {
 
 /// A stand-in Device daemon: answers every connection's Handshake as
 /// `speaks`, reports `status` at once and on every change, sends a heartbeat
-/// every second, and records the update parts it receives.
+/// every second, and records the update parts it receives. Once told to
+/// ([`answer_begins`](StandIn::answer_begins)), it answers every Begin as a
+/// Device daemon that accepts it does: one Begin more handled, and that kind
+/// of package arriving.
 pub struct StandIn {
     pub address: SocketAddr,
-    status: watch::Sender<UpdateStatus>,
+    status: Arc<watch::Sender<UpdateStatus>>,
+    answers_begins: Arc<AtomicBool>,
     pub received: mpsc::UnboundedReceiver<Received>,
     /// Closing it ends the connection that runs.
     drop_connection: watch::Sender<u32>,
@@ -55,19 +61,26 @@ pub async fn stand_in(speaks: Speaks, status: UpdateStatus) -> StandIn {
         .unwrap();
     let address = listener.local_addr().unwrap();
     let (status, status_rx) = watch::channel(status);
+    let status = Arc::new(status);
+    let answers_begins = Arc::new(AtomicBool::new(false));
     let (record, received) = mpsc::unbounded_channel();
     let (drop_connection, dropped) = watch::channel(0_u32);
+    let intake = Intake {
+        record,
+        status: Arc::clone(&status),
+        answers_begins: Arc::clone(&answers_begins),
+    };
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let (read, write) = stream.into_split();
             let mut status = status_rx.clone();
-            let record = record.clone();
+            let intake = intake.clone();
             let mut dropped = dropped.clone();
             dropped.borrow_and_update();
             tokio::spawn(async move {
                 tokio::select! {
-                    () = serve(speaks, read, write, &mut status, &record) => {}
+                    () = serve(speaks, read, write, &mut status, &intake) => {}
                     _ = dropped.changed() => {}
                 }
             });
@@ -76,8 +89,44 @@ pub async fn stand_in(speaks: Speaks, status: UpdateStatus) -> StandIn {
     StandIn {
         address,
         status,
+        answers_begins,
         received,
         drop_connection,
+    }
+}
+
+/// Takes in the update parts: answers a Begin when told to, and records
+/// every part.
+#[derive(Clone)]
+struct Intake {
+    record: mpsc::UnboundedSender<Received>,
+    status: Arc<watch::Sender<UpdateStatus>>,
+    answers_begins: Arc<AtomicBool>,
+}
+
+impl Intake {
+    fn take(&self, part: UpdatePart) {
+        self.answer(&part);
+        let _ = self.record.send(Received::Part(part));
+    }
+
+    fn answer(&self, part: &UpdatePart) {
+        if !self.answers_begins.load(Ordering::SeqCst) {
+            return;
+        }
+        let app = match part {
+            UpdatePart::BeginApp(_) => true,
+            UpdatePart::BeginOs(_) => false,
+            UpdatePart::Chunk(_) | UpdatePart::End => return,
+        };
+        self.status.send_modify(|status| {
+            status.begins = status.begins.wrapping_add(1);
+            if app {
+                status.app_update = AppUpdateState::Receiving;
+            } else {
+                status.os_update = OsUpdateState::Receiving;
+            }
+        });
     }
 }
 
@@ -86,7 +135,7 @@ async fn serve(
     read: OwnedReadHalf,
     write: OwnedWriteHalf,
     status: &mut watch::Receiver<UpdateStatus>,
-    record: &mpsc::UnboundedSender<Received>,
+    intake: &Intake,
 ) {
     let mut reader = MessageReader::<_, TrayMessage>::new(read);
     let mut writer = MessageWriter::<_, DeviceMessage>::new(write);
@@ -99,7 +148,7 @@ async fn serve(
         },
     };
     handshake.exchange(&mut reader, &mut writer).await.unwrap();
-    record.send(Received::Connected).unwrap();
+    intake.record.send(Received::Connected).unwrap();
     status.mark_changed();
     match speaks {
         Speaks::Same => {
@@ -117,7 +166,7 @@ async fn serve(
                 reader,
                 writer,
                 status,
-                record,
+                intake,
                 parts,
                 status_message,
                 DeviceMessage::Heartbeat,
@@ -133,7 +182,7 @@ async fn serve(
                 reader.retype(),
                 writer.retype(),
                 status,
-                record,
+                intake,
                 parts,
                 DeviceUpdateMessage::Status,
                 DeviceUpdateMessage::Heartbeat,
@@ -147,7 +196,7 @@ async fn talk<In, Out>(
     mut reader: MessageReader<OwnedReadHalf, In>,
     mut writer: MessageWriter<OwnedWriteHalf, Out>,
     status: &mut watch::Receiver<UpdateStatus>,
-    record: &mpsc::UnboundedSender<Received>,
+    intake: &Intake,
     parts: impl Fn(In) -> Option<UpdatePart>,
     status_message: impl Fn(UpdateStatus) -> Out,
     heartbeat: Out,
@@ -161,7 +210,7 @@ async fn talk<In, Out>(
             message = reader.recv() => {
                 let Ok(Some(message)) = message else { return };
                 if let Some(part) = parts(message) {
-                    let _ = record.send(Received::Part(part));
+                    intake.take(part);
                 }
             }
             Ok(()) = status.changed() => {
@@ -204,7 +253,14 @@ impl StandIn {
     /// Takes one whole transfer, Begin to End, and returns its Begin and its
     /// payload.
     pub async fn one_transfer(&mut self) -> (UpdatePart, Vec<u8>) {
-        let begin = match self.next().await {
+        let first = self.next().await;
+        self.transfer_from(first).await
+    }
+
+    /// Takes the rest of the transfer that `first` begins, to its End, and
+    /// returns its Begin and its payload.
+    pub async fn transfer_from(&mut self, first: Received) -> (UpdatePart, Vec<u8>) {
+        let begin = match first {
             Received::Part(begin @ (UpdatePart::BeginApp(_) | UpdatePart::BeginOs(_))) => begin,
             other => panic!("expected a Begin, got {other:?}"),
         };
@@ -227,6 +283,12 @@ impl StandIn {
 
     pub fn report(&self, status: UpdateStatus) {
         self.status.send_replace(status);
+    }
+
+    /// From now on, answers every Begin as a Device daemon that accepts it
+    /// does: one Begin more handled, and that kind of package arriving.
+    pub fn answer_begins(&self) {
+        self.answers_begins.store(true, Ordering::SeqCst);
     }
 
     pub fn drop_connection(&self) {

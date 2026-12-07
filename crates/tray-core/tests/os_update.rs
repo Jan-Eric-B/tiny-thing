@@ -21,7 +21,8 @@ use protocol::{
 };
 use stand_in::{Received, Speaks, StandIn, stand_in};
 use std::path::PathBuf;
-use test_support::{PATIENCE, TempFolder};
+use std::time::Duration;
+use test_support::{TempFolder, advance_and_settle, keep_clock_still};
 use tokio::sync::watch;
 use tray_core::app_update::{AppUpdateProgress, BundledApp, UpdateFailure};
 use tray_core::clock::FakeClock;
@@ -29,7 +30,7 @@ use tray_core::link::{FakeLinkWatcher, Link};
 use tray_core::media::{FakeMediaSource, NowPlaying, PlaybackState};
 use tray_core::os_update::{BundledOs, OsOrigin, OsUpdateFailure, OsUpdateProgress};
 use tray_core::volume::FakeVolumeControl;
-use tray_core::{Connection, OS_UPDATE_QUIET};
+use tray_core::{Connection, OS_UPDATE_QUIET, RETRY_DELAY};
 
 const OLD: SoftwareVersion = SoftwareVersion::new(0, 1, 0);
 const NEW: SoftwareVersion = SoftwareVersion::new(0, 2, 0);
@@ -126,7 +127,16 @@ async fn connected(
     os: BundledOs,
     media: FakeMediaSource,
 ) -> (StandIn, watch::Receiver<OsUpdateProgress>) {
-    let mut device = stand_in(Speaks::Same, status).await;
+    connected_speaking(Speaks::Same, status, os, media).await
+}
+
+async fn connected_speaking(
+    speaks: Speaks,
+    status: UpdateStatus,
+    os: BundledOs,
+    media: FakeMediaSource,
+) -> (StandIn, watch::Receiver<OsUpdateProgress>) {
+    let mut device = stand_in(speaks, status).await;
     let connection = Connection::new(device.address, DeviceSettings::default()).with_os(os);
     let progress = connection.os_update();
     run(connection, media);
@@ -134,79 +144,155 @@ async fn connected(
     (device, progress)
 }
 
-/// Waits until `progress` is `expected`, failing the test after
-/// [`PATIENCE`] and the quiet time.
+/// How far the paused clock moves at a time while a test waits for
+/// something that takes time, or watches that nothing happens.
+const STEP: Duration = Duration::from_millis(250);
+
+/// How long of the paused clock a test waits for something to arrive.
+const LONGEST_WAIT: Duration = Duration::from_secs(10);
+
+/// How many times a test lets messages travel, with the clock still, before
+/// it gives up on something that should happen at once.
+const SETTLES: u32 = 100;
+
+/// Lets messages travel with the clock still until `progress` is
+/// `expected`.
 async fn progress_is<T: PartialEq + std::fmt::Debug + Copy>(
-    progress: &mut watch::Receiver<T>,
+    progress: &watch::Receiver<T>,
     expected: T,
 ) {
-    let found = tokio::time::timeout(
-        PATIENCE + OS_UPDATE_QUIET,
-        progress.wait_for(|now| *now == expected),
-    )
-    .await
-    .is_ok();
-    assert!(
-        found,
-        "expected {expected:?}, still {:?}",
-        *progress.borrow()
-    );
+    for _ in 0..SETTLES {
+        if *progress.borrow() == expected {
+            return;
+        }
+        advance_and_settle(Duration::ZERO).await;
+    }
+    panic!("expected {expected:?}, still {:?}", *progress.borrow());
+}
+
+/// The next thing the stand-in receives, moving the clock on a [`STEP`] at
+/// a time while nothing arrives.
+async fn next_received(device: &mut StandIn) -> Received {
+    let mut waited = Duration::ZERO;
+    loop {
+        if let Ok(received) = device.received.try_recv() {
+            return received;
+        }
+        assert!(waited < LONGEST_WAIT, "nothing received");
+        advance_and_settle(STEP).await;
+        waited += STEP;
+    }
+}
+
+/// Fails the test if the stand-in receives anything while the clock moves
+/// on by `how_long`, a [`STEP`] at a time.
+async fn nothing_arrives_for(device: &mut StandIn, how_long: Duration) {
+    let mut waited = Duration::ZERO;
+    while waited < how_long {
+        advance_and_settle(STEP).await;
+        waited += STEP;
+        if let Ok(received) = device.received.try_recv() {
+            panic!("received {received:?} after {waited:?}");
+        }
+    }
+}
+
+/// Fails the test if the stand-in receives anything over a time in which an
+/// OS update that is due would have started.
+async fn nothing_arrives(device: &mut StandIn) {
+    nothing_arrives_for(device, OS_UPDATE_QUIET * 2).await;
+}
+
+/// Lets messages travel with the clock still, and fails the test if the
+/// stand-in receives anything meanwhile.
+async fn nothing_arrives_at_once(device: &mut StandIn) {
+    for _ in 0..5 {
+        advance_and_settle(Duration::ZERO).await;
+    }
+    if let Ok(received) = device.received.try_recv() {
+        panic!("received {received:?}");
+    }
+}
+
+/// Waits for the stand-in's next connection, moving the clock on past the
+/// Tray core's retry delay.
+async fn reconnects(device: &mut StandIn) {
+    // The Tray core sees the connection end before its retry delay starts.
+    advance_and_settle(Duration::ZERO).await;
+    let received = next_received(device).await;
+    assert!(matches!(received, Received::Connected), "{received:?}");
 }
 
 /// Takes one whole transfer and checks it is the OS package `package`.
 async fn takes_the_os(device: &mut StandIn, package: &OsPackageFile) {
-    let (begin, payload) = tokio::time::timeout(PATIENCE + OS_UPDATE_QUIET, device.one_transfer())
-        .await
-        .expect("no OS update arrived");
+    let first = next_received(device).await;
+    let (begin, payload) = device.transfer_from(first).await;
     assert!(matches!(begin, UpdatePart::BeginOs(_)), "{begin:?}");
     assert!(payload == package.payload, "the payload differs");
 }
 
-#[tokio::test]
+/// Takes one whole transfer and checks it is the Device app `package`.
+async fn takes_the_device_app(device: &mut StandIn, package: &Package) {
+    let first = next_received(device).await;
+    let (begin, payload) = device.transfer_from(first).await;
+    assert!(matches!(begin, UpdatePart::BeginApp(_)), "{begin:?}");
+    assert!(payload == package.payload(), "the payload differs");
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_os_update_waits_while_something_plays_and_starts_when_playback_stops() {
+    let _still = keep_clock_still();
     let package = os_package_file(NEW);
     let media = FakeMediaSource::new();
     media.set(playing());
-    let (mut device, mut progress) = connected(
+    let (mut device, progress) = connected(
         booted(OLD, 1),
         package.offered(OsOrigin::Bundled),
         media.clone(),
     )
     .await;
 
-    progress_is(&mut progress, OsUpdateProgress::Waiting { version: NEW }).await;
-    tokio::time::sleep(OS_UPDATE_QUIET).await;
-    device.nothing_more().await;
+    progress_is(&progress, OsUpdateProgress::Waiting { version: NEW }).await;
+    nothing_arrives(&mut device).await;
 
     media.set(None);
 
     takes_the_os(&mut device, &package).await;
-    progress_is(&mut progress, OsUpdateProgress::Installing { version: NEW }).await;
+    progress_is(&progress, OsUpdateProgress::Installing { version: NEW }).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_pause_that_is_over_at_once_starts_nothing() {
     // Between two songs some players report nothing playing for a moment.
+    let _still = keep_clock_still();
     let package = os_package_file(NEW);
     let media = FakeMediaSource::new();
     media.set(playing());
-    let (mut device, mut progress) = connected(
+    let (mut device, progress) = connected(
         booted(OLD, 1),
         package.offered(OsOrigin::Bundled),
         media.clone(),
     )
     .await;
-    progress_is(&mut progress, OsUpdateProgress::Waiting { version: NEW }).await;
+    progress_is(&progress, OsUpdateProgress::Waiting { version: NEW }).await;
 
     media.set(None);
+    nothing_arrives_for(&mut device, OS_UPDATE_QUIET / 2).await;
     media.set(playing());
+    nothing_arrives_for(&mut device, OS_UPDATE_QUIET * 2).await;
+    assert_eq!(
+        *progress.borrow(),
+        OsUpdateProgress::Waiting { version: NEW }
+    );
 
-    tokio::time::sleep(OS_UPDATE_QUIET).await;
-    device.nothing_more().await;
+    // A pause that lasts starts it.
+    media.set(None);
+    takes_the_os(&mut device, &package).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_same_version_goes_out_only_when_named_explicitly() {
+    let _still = keep_clock_still();
     let package = os_package_file(OLD);
     let (mut device, progress) = connected(
         booted(OLD, 1),
@@ -214,8 +300,7 @@ async fn the_same_version_goes_out_only_when_named_explicitly() {
         FakeMediaSource::new(),
     )
     .await;
-    tokio::time::sleep(OS_UPDATE_QUIET).await;
-    device.nothing_more().await;
+    nothing_arrives(&mut device).await;
     assert_eq!(*progress.borrow(), OsUpdateProgress::Idle);
 
     let (mut device, _progress) = connected(
@@ -227,8 +312,9 @@ async fn the_same_version_goes_out_only_when_named_explicitly() {
     takes_the_os(&mut device, &package).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_older_os_never_goes_out() {
+    let _still = keep_clock_still();
     let package = os_package_file(OLD);
     let (mut device, _progress) = connected(
         booted(NEW, 1),
@@ -236,12 +322,12 @@ async fn an_older_os_never_goes_out() {
         FakeMediaSource::new(),
     )
     .await;
-    tokio::time::sleep(OS_UPDATE_QUIET).await;
-    device.nothing_more().await;
+    nothing_arrives(&mut device).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_os_the_device_runs_is_not_sent_again() {
+    let _still = keep_clock_still();
     let package = os_package_file(NEW);
     let (mut device, _progress) = connected(
         running_os(package.identity),
@@ -249,12 +335,12 @@ async fn the_os_the_device_runs_is_not_sent_again() {
         FakeMediaSource::new(),
     )
     .await;
-    tokio::time::sleep(OS_UPDATE_QUIET).await;
-    device.nothing_more().await;
+    nothing_arrives(&mut device).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_os_that_fell_back_is_not_sent_again_and_shows_why() {
+    let _still = keep_clock_still();
     let package = os_package_file(NEW);
     let status = UpdateStatus {
         os_update: OsUpdateState::FellBack {
@@ -263,7 +349,7 @@ async fn an_os_that_fell_back_is_not_sent_again_and_shows_why() {
         },
         ..booted(OLD, 1)
     };
-    let (mut device, mut progress) = connected(
+    let (mut device, progress) = connected(
         status,
         package.offered(OsOrigin::Explicit),
         FakeMediaSource::new(),
@@ -271,7 +357,7 @@ async fn an_os_that_fell_back_is_not_sent_again_and_shows_why() {
     .await;
 
     progress_is(
-        &mut progress,
+        &progress,
         OsUpdateProgress::Failed {
             version: NEW,
             kept: Some(OLD),
@@ -279,12 +365,12 @@ async fn an_os_that_fell_back_is_not_sent_again_and_shows_why() {
         },
     )
     .await;
-    tokio::time::sleep(OS_UPDATE_QUIET).await;
-    device.nothing_more().await;
+    nothing_arrives(&mut device).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_os_refused_as_failed_before_is_not_sent_again() {
+    let _still = keep_clock_still();
     let package = os_package_file(NEW);
     let status = UpdateStatus {
         os_update: OsUpdateState::Refused {
@@ -299,12 +385,12 @@ async fn an_os_refused_as_failed_before_is_not_sent_again() {
         FakeMediaSource::new(),
     )
     .await;
-    tokio::time::sleep(OS_UPDATE_QUIET).await;
-    device.nothing_more().await;
+    nothing_arrives(&mut device).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn nothing_goes_out_while_the_device_is_busy_and_it_goes_once_it_is_not() {
+    let _still = keep_clock_still();
     let package = os_package_file(NEW);
     let busy = UpdateStatus {
         app_update: AppUpdateState::Trial {
@@ -321,25 +407,25 @@ async fn nothing_goes_out_while_the_device_is_busy_and_it_goes_once_it_is_not() 
         FakeMediaSource::new(),
     )
     .await;
-    tokio::time::sleep(OS_UPDATE_QUIET).await;
-    device.nothing_more().await;
+    nothing_arrives(&mut device).await;
 
     device.report(booted(OLD, 1));
 
     takes_the_os(&mut device, &package).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_progress_follows_the_update_through_the_reboot_to_its_confirm() {
+    let _still = keep_clock_still();
     let package = os_package_file(NEW);
-    let (mut device, mut progress) = connected(
+    let (mut device, progress) = connected(
         booted(OLD, 1),
         package.offered(OsOrigin::Bundled),
         FakeMediaSource::new(),
     )
     .await;
     takes_the_os(&mut device, &package).await;
-    progress_is(&mut progress, OsUpdateProgress::Installing { version: NEW }).await;
+    progress_is(&progress, OsUpdateProgress::Installing { version: NEW }).await;
 
     // The answer to the Begin, then the install.
     device.report(UpdateStatus {
@@ -347,32 +433,36 @@ async fn the_progress_follows_the_update_through_the_reboot_to_its_confirm() {
         begins: 1,
         ..booted(OLD, 1)
     });
-    progress_is(&mut progress, OsUpdateProgress::Installing { version: NEW }).await;
-    device.report(UpdateStatus {
+    progress_is(&progress, OsUpdateProgress::Installing { version: NEW }).await;
+    let installed = UpdateStatus {
         os_update: OsUpdateState::Installed {
             os: package.identity,
         },
         begins: 1,
         ..booted(OLD, 1)
-    });
-    progress_is(&mut progress, OsUpdateProgress::Restarting { version: NEW }).await;
+    };
+    device.report(installed);
+    progress_is(&progress, OsUpdateProgress::Restarting { version: NEW }).await;
 
-    // The reboot: the link drops, and the Device comes back on the new OS,
-    // on trial.
+    // The reboot: the link drops while the Device still shows the install,
+    // and the progress stays once the Tray core has seen the drop.
+    device.drop_connection();
+    reconnects(&mut device).await;
+    advance_and_settle(Duration::ZERO).await;
+    assert_eq!(
+        *progress.borrow(),
+        OsUpdateProgress::Restarting { version: NEW },
+        "the progress stays while the Device restarts"
+    );
+
+    // The Device comes back on the new OS, on trial.
     device.report(UpdateStatus {
         os_update: OsUpdateState::Trial {
             os: package.identity,
         },
         ..running_os(package.identity)
     });
-    device.drop_connection();
-    assert_eq!(
-        *progress.borrow(),
-        OsUpdateProgress::Restarting { version: NEW },
-        "the progress stays while the Device restarts"
-    );
-    device.connected().await;
-    progress_is(&mut progress, OsUpdateProgress::Checking { version: NEW }).await;
+    progress_is(&progress, OsUpdateProgress::Checking { version: NEW }).await;
 
     device.report(UpdateStatus {
         os_update: OsUpdateState::Confirmed {
@@ -380,14 +470,15 @@ async fn the_progress_follows_the_update_through_the_reboot_to_its_confirm() {
         },
         ..running_os(package.identity)
     });
-    progress_is(&mut progress, OsUpdateProgress::Done { version: NEW }).await;
-    device.nothing_more().await;
+    progress_is(&progress, OsUpdateProgress::Done { version: NEW }).await;
+    nothing_arrives(&mut device).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_fallback_after_the_reboot_shows_its_reason_and_the_os_kept() {
+    let _still = keep_clock_still();
     let package = os_package_file(NEW);
-    let (mut device, mut progress) = connected(
+    let (mut device, progress) = connected(
         booted(OLD, 1),
         package.offered(OsOrigin::Bundled),
         FakeMediaSource::new(),
@@ -401,7 +492,7 @@ async fn a_fallback_after_the_reboot_shows_its_reason_and_the_os_kept() {
         begins: 1,
         ..booted(OLD, 1)
     });
-    progress_is(&mut progress, OsUpdateProgress::Restarting { version: NEW }).await;
+    progress_is(&progress, OsUpdateProgress::Restarting { version: NEW }).await;
 
     device.report(UpdateStatus {
         os_update: OsUpdateState::FellBack {
@@ -411,10 +502,10 @@ async fn a_fallback_after_the_reboot_shows_its_reason_and_the_os_kept() {
         ..booted(OLD, 1)
     });
     device.drop_connection();
-    device.connected().await;
+    reconnects(&mut device).await;
 
     progress_is(
-        &mut progress,
+        &progress,
         OsUpdateProgress::Failed {
             version: NEW,
             kept: Some(OLD),
@@ -422,25 +513,22 @@ async fn a_fallback_after_the_reboot_shows_its_reason_and_the_os_kept() {
         },
     )
     .await;
-    device.nothing_more().await;
+    nothing_arrives(&mut device).await;
 }
 
-#[tokio::test]
-async fn a_refusal_that_answers_the_begin_ends_the_sending_and_shows_why() {
+#[tokio::test(start_paused = true)]
+async fn a_refusal_that_answers_the_begin_shows_why() {
+    // That it ends the sending, and that an earlier refusal does not, is
+    // tested in `update_run`: here the whole package goes out at once.
+    let _still = keep_clock_still();
     let package = os_package_file(NEW);
-    let (mut device, mut progress) = connected(
+    let (mut device, progress) = connected(
         booted(OLD, 1),
         package.offered(OsOrigin::Bundled),
         FakeMediaSource::new(),
     )
     .await;
-    let begin = tokio::time::timeout(PATIENCE + OS_UPDATE_QUIET, device.next())
-        .await
-        .unwrap();
-    assert!(
-        matches!(begin, Received::Part(UpdatePart::BeginOs(_))),
-        "{begin:?}"
-    );
+    takes_the_os(&mut device, &package).await;
 
     device.report(UpdateStatus {
         os_update: OsUpdateState::Refused {
@@ -452,7 +540,7 @@ async fn a_refusal_that_answers_the_begin_ends_the_sending_and_shows_why() {
     });
 
     progress_is(
-        &mut progress,
+        &progress,
         OsUpdateProgress::Failed {
             version: NEW,
             kept: Some(OLD),
@@ -460,6 +548,70 @@ async fn a_refusal_that_answers_the_begin_ends_the_sending_and_shows_why() {
         },
     )
     .await;
+    nothing_arrives(&mut device).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_busy_with_another_update_gets_the_os_again_once_it_is_not() {
+    let _still = keep_clock_still();
+    let package = os_package_file(NEW);
+    let (mut device, progress) = connected(
+        booted(OLD, 1),
+        package.offered(OsOrigin::Bundled),
+        FakeMediaSource::new(),
+    )
+    .await;
+    takes_the_os(&mut device, &package).await;
+    progress_is(&progress, OsUpdateProgress::Installing { version: NEW }).await;
+
+    // The Device daemon refused the Begin: it was busy (still starting, say).
+    device.report(UpdateStatus {
+        os_update: OsUpdateState::Refused {
+            reason: RefusedReason::Busy,
+            os: Some(package.identity),
+        },
+        begins: 1,
+        ..booted(OLD, 1)
+    });
+    nothing_arrives_at_once(&mut device).await;
+    assert_eq!(
+        *progress.borrow(),
+        OsUpdateProgress::Installing { version: NEW },
+        "a busy Device is no failure"
+    );
+
+    device.report(UpdateStatus {
+        begins: 1,
+        ..booted(OLD, 1)
+    });
+    // It tries again after the retry delay.
+    nothing_arrives_for(&mut device, RETRY_DELAY - STEP).await;
+    takes_the_os(&mut device, &package).await;
+    progress_is(&progress, OsUpdateProgress::Installing { version: NEW }).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_os_goes_over_the_update_channel_too() {
+    let _still = keep_clock_still();
+    let package = os_package_file(NEW);
+    let (mut device, progress) = connected_speaking(
+        Speaks::Other,
+        booted(OLD, 1),
+        package.offered(OsOrigin::Bundled),
+        FakeMediaSource::new(),
+    )
+    .await;
+    takes_the_os(&mut device, &package).await;
+    progress_is(&progress, OsUpdateProgress::Installing { version: NEW }).await;
+
+    device.report(UpdateStatus {
+        os_update: OsUpdateState::Installed {
+            os: package.identity,
+        },
+        begins: 1,
+        ..booted(OLD, 1)
+    });
+    progress_is(&progress, OsUpdateProgress::Restarting { version: NEW }).await;
 }
 
 /// A package of the Device app [`NEW`].
@@ -491,68 +643,81 @@ fn old_device() -> UpdateStatus {
     }
 }
 
-/// Starts a connection offering both `os` and `app`.
+/// Starts a connection offering both `os` and `app`. Returns the stand-in,
+/// connected, and the OS update's progress.
 async fn connected_with_both(
     status: UpdateStatus,
     os: BundledOs,
     app: BundledApp,
     media: FakeMediaSource,
-) -> StandIn {
+) -> (StandIn, watch::Receiver<OsUpdateProgress>) {
     let mut device = stand_in(Speaks::Same, status).await;
     let connection = Connection::new(device.address, DeviceSettings::default())
         .with_device_app(app)
         .with_os(os);
+    let progress = connection.os_update();
     run(connection, media);
     device.connected().await;
-    device
+    (device, progress)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_os_goes_first_and_the_device_app_not_alongside_it() {
+    let _still = keep_clock_still();
     let os = os_package_file(NEW);
     let app = app_package();
-    let mut device = connected_with_both(
+    let (mut device, _progress) = connected_with_both(
         old_device(),
         os.offered(OsOrigin::Bundled),
         BundledApp::new(app.clone()).unwrap(),
         FakeMediaSource::new(),
     )
     .await;
+    device.answer_begins();
 
     takes_the_os(&mut device, &os).await;
     // The Device installs it and restarts: no App update in between.
+    nothing_arrives(&mut device).await;
     device.report(UpdateStatus {
         os_update: OsUpdateState::Installed { os: os.identity },
         begins: 1,
         ..old_device()
     });
-    device.nothing_more().await;
+    nothing_arrives(&mut device).await;
 }
 
-#[tokio::test]
-async fn the_device_app_goes_while_the_os_waits_for_playback_to_stop() {
+#[tokio::test(start_paused = true)]
+async fn the_os_waits_until_the_device_answered_the_begin_of_the_device_app() {
+    let _still = keep_clock_still();
     let os = os_package_file(NEW);
     let app = app_package();
     let media = FakeMediaSource::new();
     media.set(playing());
-    let mut device = connected_with_both(
+    let (mut device, progress) = connected_with_both(
         old_device(),
         os.offered(OsOrigin::Bundled),
         BundledApp::new(app.clone()).unwrap(),
         media.clone(),
     )
     .await;
+    takes_the_device_app(&mut device, &app).await;
 
-    assert_eq!(device.one_update().await, app.payload());
-    // Playback stops while the Device app is on trial: the OS waits for it.
+    // The Device app's End is out, but no status has answered its Begin
+    // yet: the Device may still take it in and install it.
+    media.set(None);
+    nothing_arrives(&mut device).await;
+    assert_eq!(
+        *progress.borrow(),
+        OsUpdateProgress::Waiting { version: NEW },
+        "the OS is due and waits for the Device app"
+    );
+
     device.report(UpdateStatus {
         app_update: AppUpdateState::Trial { app: app_of(&app) },
         begins: 1,
         ..old_device()
     });
-    media.set(None);
-    tokio::time::sleep(OS_UPDATE_QUIET).await;
-    device.nothing_more().await;
+    nothing_arrives(&mut device).await;
 
     device.report(UpdateStatus {
         installed_app: Some(app_of(&app)),
@@ -562,28 +727,61 @@ async fn the_device_app_goes_while_the_os_waits_for_playback_to_stop() {
     takes_the_os(&mut device, &os).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn the_device_app_goes_while_the_os_waits_for_playback_to_stop() {
+    let _still = keep_clock_still();
+    let os = os_package_file(NEW);
+    let app = app_package();
+    let media = FakeMediaSource::new();
+    media.set(playing());
+    let (mut device, _progress) = connected_with_both(
+        old_device(),
+        os.offered(OsOrigin::Bundled),
+        BundledApp::new(app.clone()).unwrap(),
+        media.clone(),
+    )
+    .await;
+
+    takes_the_device_app(&mut device, &app).await;
+    // Playback stops while the Device app is on trial: the OS waits for it.
+    device.report(UpdateStatus {
+        app_update: AppUpdateState::Trial { app: app_of(&app) },
+        begins: 1,
+        ..old_device()
+    });
+    media.set(None);
+    nothing_arrives(&mut device).await;
+
+    device.report(UpdateStatus {
+        installed_app: Some(app_of(&app)),
+        begins: 1,
+        ..old_device()
+    });
+    takes_the_os(&mut device, &os).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_device_app_refused_for_its_local_protocol_goes_again_only_after_the_os_changed() {
+    let _still = keep_clock_still();
     let app = app_package();
     let mut device = stand_in(Speaks::Same, old_device()).await;
     let connection = Connection::new(device.address, DeviceSettings::default())
         .with_device_app(BundledApp::new(app.clone()).unwrap());
-    let mut progress = connection.app_update();
+    let progress = connection.app_update();
     run(connection, FakeMediaSource::new());
     device.connected().await;
-    assert_eq!(device.one_update().await, app.payload());
+    takes_the_device_app(&mut device, &app).await;
 
-    let refused = UpdateStatus {
+    device.report(UpdateStatus {
         app_update: AppUpdateState::Refused {
             reason: RefusedReason::LocalProtocol,
             app: Some(app_of(&app)),
         },
         begins: 1,
         ..old_device()
-    };
-    device.report(refused.clone());
+    });
     progress_is(
-        &mut progress,
+        &progress,
         AppUpdateProgress::Failed {
             version: NEW,
             kept: Some(OLD),
@@ -592,17 +790,20 @@ async fn a_device_app_refused_for_its_local_protocol_goes_again_only_after_the_o
     )
     .await;
 
-    // The same OS after a reconnect: nothing.
+    // The same Device daemon after a reconnect still shows the refusal:
+    // nothing.
     device.drop_connection();
-    device.connected().await;
-    device.nothing_more().await;
+    reconnects(&mut device).await;
+    nothing_arrives(&mut device).await;
 
-    // Another OS (an OS update from elsewhere): the Device app goes again.
+    // The Device rebooted into another OS (an OS update from elsewhere): its
+    // Device daemon starts afresh and shows no refusal. The Device app goes
+    // again.
     device.report(UpdateStatus {
         os: booted(NEW, 2).os,
-        ..refused
+        ..old_device()
     });
     device.drop_connection();
-    device.connected().await;
-    assert_eq!(device.one_update().await, app.payload());
+    reconnects(&mut device).await;
+    takes_the_device_app(&mut device, &app).await;
 }
