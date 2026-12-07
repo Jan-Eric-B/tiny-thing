@@ -248,6 +248,7 @@ fn device_message_samples() -> Vec<DeviceMessage> {
             sha256: Some(Sha256Hash([0x3C; 32])),
         }),
         slot: Some(Slot::B),
+        begins: 70_000,
         ..UpdateStatus::default()
     };
     let new = PackageIdentity {

@@ -238,6 +238,29 @@ impl Package {
     pub fn payload(&self) -> &[u8] {
         &self.payload
     }
+
+    /// Whether the payload is what the manifest states: within
+    /// [`MAX_PAYLOAD_LEN`], of the stated length and with the stated hash. A
+    /// Device refuses a package that fails this (as damaged or too large), so
+    /// a program that sends one can find out first. Says nothing about the
+    /// signature: that needs a trusted key ([`Verifier`]).
+    pub fn check_payload(&self) -> Result<(), VerifyError> {
+        let payload_len = self.payload.len() as u64;
+        if payload_len > MAX_PAYLOAD_LEN {
+            return Err(VerifyError::TooLarge { payload_len });
+        }
+        let manifest = self.manifest();
+        if payload_len != manifest.payload_len {
+            return Err(VerifyError::Length {
+                expected: manifest.payload_len,
+                received: payload_len,
+            });
+        }
+        if Sha256Hash(Sha256::digest(&self.payload).into()) != manifest.payload_sha256 {
+            return Err(VerifyError::HashMismatch);
+        }
+        Ok(())
+    }
 }
 
 /// A package file, or a head, that is not laid out as one.

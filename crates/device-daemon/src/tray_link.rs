@@ -4,9 +4,9 @@ use crate::app_update::UpdateReceiver;
 use crate::logs::{Answering, LogStream};
 use crate::{Arrived, ArtworkNews, DEVICE_DAEMON_VERSION, State, newest_connection};
 use protocol::{
-    AppUpdateState, ArtworkId, DeviceMessage, DeviceStatus, DeviceUpdateMessage, Exchanged,
-    FrameError, Handshake, HandshakeError, InputAction, LogsPart, MessageReader, MessageWriter,
-    OsUpdateState, SILENT_INTERVALS, Silence, TrayMessage, TrayUpdateMessage, UpdateStatus,
+    ArtworkId, DeviceMessage, DeviceStatus, DeviceUpdateMessage, Exchanged, FrameError, Handshake,
+    HandshakeError, InputAction, LogsPart, MessageReader, MessageWriter, SILENT_INTERVALS, Silence,
+    TrayMessage, TrayUpdateMessage, UpdateStatus,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -85,7 +85,7 @@ async fn handle(
     let (collected, logs_ready) = mpsc::channel(1);
     let answering = Arc::new(AtomicBool::new(false));
     // Dropped with the connection, which abandons a transfer under way.
-    let mut updates = UpdateReceiver::new(state.app_updates.clone(), state.status.clone());
+    let mut updates = UpdateReceiver::new(state.app_updates.clone());
     tokio::select! {
         result = send_to_tray(&mut writer, inputs, missing_artwork, logs_ready, state.status.subscribe()) => result,
         result = receive_from_tray(&mut reader, &state, missing, collected, answering, &mut updates) => result,
@@ -102,7 +102,7 @@ async fn serve_update_channel(
     state: &State,
 ) -> Result<(), TrayLinkError> {
     // Dropped with the connection, which abandons a transfer under way.
-    let mut updates = UpdateReceiver::new(state.app_updates.clone(), state.status.clone());
+    let mut updates = UpdateReceiver::new(state.app_updates.clone());
     tokio::select! {
         result = send_update_status(&mut writer, state.status.subscribe()) => result,
         result = receive_updates(&mut reader, &mut updates) => result,
@@ -124,22 +124,16 @@ async fn send_update_status(
                 changed.map_err(|_| TrayLinkError::StateClosed)?;
                 let update = status.borrow_and_update().update.clone();
                 // Only the update fields travel here, not the rest of the
-                // Device status: a change of the rest sends nothing. Except
-                // a refusal, which is reported anew every time (ADR-0009),
-                // also when it is the same as the one before; a change of
-                // the rest then repeats it, as a session's status does.
-                if sent.as_ref() != Some(&update) || shows_a_refusal(&update) {
+                // Device status: a change of the rest sends nothing. Every
+                // answer to a Begin is a change, since it counts the Begin
+                // (ADR-0009).
+                if sent.as_ref() != Some(&update) {
                     writer.send(&DeviceUpdateMessage::Status(update.clone())).await?;
                     sent = Some(update);
                 }
             }
         }
     }
-}
-
-fn shows_a_refusal(update: &UpdateStatus) -> bool {
-    matches!(update.app_update, AppUpdateState::Refused { .. })
-        || matches!(update.os_update, OsUpdateState::Refused { .. })
 }
 
 async fn receive_updates(

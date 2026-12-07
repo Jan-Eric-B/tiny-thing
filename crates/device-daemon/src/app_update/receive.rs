@@ -5,21 +5,18 @@
 use super::{AppUpdates, Staged, blocking, identity_of, refused_for, remove_staged};
 use app_package::Verifier;
 use protocol::{
-    AppUpdateState, DeviceStatus, OsUpdateState, PackageHead, PackageIdentity, RefusedReason,
-    UpdateChunk, UpdatePart,
+    OsUpdateState, PackageHead, PackageIdentity, RefusedReason, UpdateChunk, UpdatePart,
 };
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
-use tokio::sync::watch;
 
 /// The Device updates of one Tray app connection. A Begin abandons a
 /// transfer under way, and so does dropping this (the connection ended):
 /// its staged file is removed.
 #[derive(Debug)]
 pub(crate) struct UpdateReceiver {
-    updates: Option<AppUpdates>,
-    status: watch::Sender<DeviceStatus>,
+    updates: AppUpdates,
     transfer: Transfer,
 }
 
@@ -33,11 +30,9 @@ enum Transfer {
 }
 
 impl UpdateReceiver {
-    /// Without `updates` every App update is refused as unsupported.
-    pub(crate) fn new(updates: Option<AppUpdates>, status: watch::Sender<DeviceStatus>) -> Self {
+    pub(crate) fn new(updates: AppUpdates) -> Self {
         Self {
             updates,
-            status,
             transfer: Transfer::None,
         }
     }
@@ -51,9 +46,8 @@ impl UpdateReceiver {
             UpdatePart::BeginOs(_) => {
                 self.transfer = Transfer::Refused;
                 tracing::warn!("OS update refused: not supported yet");
-                // Reported anew every time, also when it is the same refusal.
-                self.status.send_modify(|status| {
-                    status.update.os_update = OsUpdateState::Refused {
+                self.updates.answer_begin(|status| {
+                    status.os_update = OsUpdateState::Refused {
                         reason: RefusedReason::Unsupported,
                         os: None,
                     };
@@ -89,18 +83,14 @@ impl UpdateReceiver {
         }
     }
 
+    /// The Begin is answered by [`AppUpdates::begin`]; a staged file that
+    /// cannot be made refuses the transfer after that.
     async fn begin_app(&mut self, head: PackageHead) {
-        let Some(updates) = self.updates.clone() else {
-            self.refuse(RefusedReason::Unsupported, None);
+        let Some(begun) = self.updates.begin(head.as_bytes()) else {
+            self.transfer = Transfer::Refused;
             return;
         };
-        let begun = match updates.begin(head.as_bytes()) {
-            Ok(begun) => begun,
-            Err((reason, app)) => {
-                self.refuse(reason, app);
-                return;
-            }
-        };
+        let updates = self.updates.clone();
         let dir = updates.dir().clone();
         let app = identity_of(begun.verifier.manifest());
         let mut receiving = Receiving {
@@ -130,16 +120,7 @@ impl UpdateReceiver {
     /// head's signature was checked.
     fn refuse(&mut self, reason: RefusedReason, app: Option<PackageIdentity>) {
         self.transfer = Transfer::Refused;
-        match &self.updates {
-            Some(updates) => updates.refuse(reason, app),
-            None => {
-                tracing::warn!(?reason, "App update refused");
-                // Reported anew every time, also when it is the same refusal.
-                self.status.send_modify(|status| {
-                    status.update.app_update = AppUpdateState::Refused { reason, app };
-                });
-            }
-        }
+        self.updates.refuse(reason, app);
     }
 }
 

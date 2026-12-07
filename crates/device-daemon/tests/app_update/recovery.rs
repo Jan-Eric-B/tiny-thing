@@ -162,12 +162,13 @@ impl Drop for Held<'_> {
 }
 
 impl AppSupervisor for HeldSupervisor {
-    fn restart(&self) {
+    fn restart(&self) -> std::io::Result<()> {
         let mut held = self.held.lock().unwrap();
         while *held {
             held = self.let_go.wait(held).unwrap();
         }
         self.restarts.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 

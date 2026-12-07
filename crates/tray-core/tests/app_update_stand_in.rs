@@ -461,11 +461,13 @@ async fn a_refusal_while_sending_stops_the_chunks() {
         "{begin:?}"
     );
 
+    // The answer to the Begin: the Device daemon has handled one Begin more.
     device.report(UpdateStatus {
         app_update: AppUpdateState::Refused {
             reason: RefusedReason::UntrustedKey,
             app: None,
         },
+        begins: 1,
         ..running(old_app())
     });
     progress_where(&mut progress, "Failed", |progress| {
@@ -483,10 +485,11 @@ async fn a_refusal_while_sending_stops_the_chunks() {
     assert!(chunks < 200, "every chunk went out");
 }
 
-/// The Device daemon reports every refusal anew, also one identical to the
-/// status before the Begin: the Tray core stops sending all the same.
+/// The Device daemon reports every refusal anew, also one that otherwise looks
+/// like the status before the Begin: only `begins` tells that this one
+/// answers the Begin, and the Tray core stops sending.
 #[tokio::test]
-async fn an_identical_anonymous_refusal_stops_the_chunks() {
+async fn a_refusal_that_only_counts_one_more_begin_stops_the_chunks() {
     let package = package(200 * 64 * 1024);
     let refused = UpdateStatus {
         app_update: AppUpdateState::Refused {
@@ -507,7 +510,10 @@ async fn an_identical_anonymous_refusal_stops_the_chunks() {
         "{begin:?}"
     );
 
-    device.report(refused);
+    device.report(UpdateStatus {
+        begins: 1,
+        ..refused
+    });
     progress_where(&mut progress, "Failed", |progress| {
         matches!(progress, AppUpdateProgress::Failed { .. })
     })
@@ -551,7 +557,10 @@ async fn after_a_reconnect_the_status_decides_again_and_a_refusal_stops_it_again
         matches!(begin, Received::Part(UpdatePart::BeginApp(_))),
         "{begin:?}"
     );
-    device.report(refused);
+    device.report(UpdateStatus {
+        begins: 1,
+        ..refused
+    });
     let mut chunks = 0;
     while let Ok(Some(received)) = tokio::time::timeout(QUIET, device.received.recv()).await {
         match received {
@@ -560,6 +569,68 @@ async fn after_a_reconnect_the_status_decides_again_and_a_refusal_stops_it_again
         }
     }
     assert!(chunks < 200, "every chunk went out");
+}
+
+/// The Device shows a refusal from an earlier try when this Tray app starts
+/// sending, and repeats it while the Begin travels (other fields changed):
+/// the transfer goes on, and the progress is not cut to "Sending 100 %" or to
+/// failed.
+#[tokio::test]
+async fn an_old_refusal_repeated_before_the_begin_is_handled_does_not_cut_the_transfer() {
+    let package = package(150 * 1024);
+    let old_refusal = UpdateStatus {
+        app_update: AppUpdateState::Refused {
+            reason: RefusedReason::Storage,
+            app: Some(app_of(&package)),
+        },
+        begins: 7,
+        ..running(old_app())
+    };
+    let mut device = stand_in(Speaks::Same, old_refusal.clone()).await;
+    let connection = Connection::new(device.address, DeviceSettings::default())
+        .with_device_app(BundledApp::new(package.clone()).unwrap());
+    let progress = connection.app_update();
+    run(connection);
+    device.connected().await;
+    let begin = device.next().await;
+    assert!(
+        matches!(begin, Received::Part(UpdatePart::BeginApp(_))),
+        "{begin:?}"
+    );
+
+    // The same refusal (same `begins`), as the Device daemon sends it when
+    // another field changed before it handled the Begin, then what it would
+    // show for a half transfer.
+    device.report(UpdateStatus {
+        installed_app: Some(PackageIdentity {
+            version: OLD,
+            sha256: Sha256Hash([2; 32]),
+        }),
+        ..old_refusal.clone()
+    });
+    device.report(UpdateStatus {
+        app_update: AppUpdateState::Receiving,
+        ..old_refusal
+    });
+
+    let mut payload: Vec<u8> = Vec::new();
+    loop {
+        match device.next().await {
+            Received::Part(UpdatePart::Chunk(chunk)) => payload.extend(chunk.as_bytes()),
+            Received::Part(UpdatePart::End) => break,
+            other => panic!("expected a chunk or the End, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        payload.as_slice(),
+        package.payload(),
+        "the whole package went out"
+    );
+    assert!(
+        !matches!(*progress.borrow(), AppUpdateProgress::Failed { .. }),
+        "{:?}",
+        *progress.borrow()
+    );
 }
 
 #[tokio::test]

@@ -142,12 +142,15 @@ async fn packages_the_device_cannot_use_are_refused_before_their_payload() {
     assert_eq!(staged_files(&daemon), 0);
 }
 
+/// Every Begin, accepted or refused, counts before its answer goes out: so
+/// the answer always differs from the status before it and is sent, also
+/// the same refusal twice (ADR-0009).
 #[tokio::test(start_paused = true)]
-async fn the_same_refusal_twice_is_reported_twice_over_the_update_channel() {
+async fn every_begin_is_counted_and_answered_also_with_the_same_refusal() {
     let _still = keep_clock_still();
     let daemon = start_device_daemon_with_app_updates().await;
     let mut client = ChannelClient::connect(daemon.tray_address()).await;
-    client.status().await;
+    let before = client.status().await.begins;
     let junk = || UpdatePart::BeginApp(PackageHead::new(b"junk".to_vec()).unwrap());
     let malformed = AppUpdateState::Refused {
         reason: RefusedReason::Malformed,
@@ -155,10 +158,31 @@ async fn the_same_refusal_twice_is_reported_twice_over_the_update_channel() {
     };
 
     client.send(junk()).await;
-    assert_eq!(client.status().await.app_update, malformed);
+    let first = client.status().await;
     client.send(junk()).await;
+    let second = client.status().await;
+    client.send(begin(&daemon.package(NEW_APP, NEW))).await;
+    let accepted = client.status().await;
+    client
+        .send(UpdatePart::BeginOs(PackageHead::new(vec![0; 100]).unwrap()))
+        .await;
+    let os = client
+        .status_where(|status| status.os_update != OsUpdateState::Idle)
+        .await;
 
-    assert_eq!(client.status().await.app_update, malformed);
+    assert_eq!(
+        (first.app_update, first.begins),
+        (malformed, before.wrapping_add(1))
+    );
+    assert_eq!(
+        (second.app_update, second.begins),
+        (malformed, before.wrapping_add(2))
+    );
+    assert_eq!(
+        (accepted.app_update, accepted.begins),
+        (AppUpdateState::Receiving, before.wrapping_add(3))
+    );
+    assert_eq!(os.begins, before.wrapping_add(4));
 }
 
 #[tokio::test(start_paused = true)]

@@ -12,3 +12,7 @@
 - [ ] Download in the background; install on click or at next start; never mid-use without consent
 - [ ] Release notes taken from the CHANGELOG section of that version; Unreleased moved into the version section
 - [ ] Verified end to end: install an older release, publish a newer one, the Tray app and then the Device update themselves
+
+## Comments
+
+- 2026-12-07 (from the ticket 13 review): tauri-plugin-autostart 2.7.0 / auto-launch 0.6.0 write the Run key as `{exe} {args}` with the program path unquoted (only our own arguments are quoted, since ticket 13). An install folder with a space (`C:\Program Files\...`) is then the classic unquoted-path problem: Windows may try `C:\Program` first. Check the Run key the installer leaves, and quote the program path (plugin option, a newer plugin, or write the Run key ourselves) before the first release.

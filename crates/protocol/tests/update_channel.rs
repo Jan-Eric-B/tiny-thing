@@ -29,6 +29,11 @@ fn bytes<T: serde::Serialize>(value: &T) -> Vec<u8> {
     postcard::to_allocvec(value).unwrap()
 }
 
+/// The hash 00 01 02 .. 1F: distinct bytes, so a golden pins their order.
+fn ascending() -> [u8; 32] {
+    std::array::from_fn(|index| u8::try_from(index).unwrap())
+}
+
 /// `prefix`, then the 32 raw bytes of a hash of `fill`, then `suffix`.
 fn with_hash(prefix: &[u8], fill: u8, suffix: &[u8]) -> Vec<u8> {
     let mut encoded = prefix.to_vec();
@@ -119,11 +124,12 @@ fn the_device_daemons_update_channel_messages_are_frozen() {
     assert_eq!(bytes(&DeviceUpdateMessage::Heartbeat), [0]);
     assert_eq!(
         bytes(&DeviceUpdateMessage::Status(UpdateStatus::default())),
-        [1, 0, 0, 0, 0, 0]
+        [1, 0, 0, 0, 0, 0, 0]
     );
-    // installed_app: Some, version 1.200.70000 in multi-byte varints, hash.
+    // installed_app: Some, version 1.200.70000 in multi-byte varints, the
+    // hash's 32 bytes in order.
     let mut expected = vec![1, 1, 1, 0xC8, 0x01, 0xF0, 0xA2, 0x04];
-    expected.extend([0x11; 32]);
+    expected.extend(0..32);
     // app_update: Receiving.
     expected.push(1);
     // os: Some, version 2.0.1, hash Some.
@@ -132,11 +138,13 @@ fn the_device_daemons_update_channel_messages_are_frozen() {
     // slot: Some(B); os_update: Trial of 2.0.1 with its hash.
     expected.extend([1, 1, 3, 2, 0, 1]);
     expected.extend([0x22; 32]);
+    // begins: 300, a varint.
+    expected.extend([0xAC, 0x02]);
     assert_eq!(
         bytes(&DeviceUpdateMessage::Status(UpdateStatus {
             installed_app: Some(PackageIdentity {
                 version: SoftwareVersion::new(1, 200, 70_000),
-                sha256: Sha256Hash([0x11; 32]),
+                sha256: Sha256Hash(ascending()),
             }),
             app_update: AppUpdateState::Receiving,
             os: Some(OsIdentity {
@@ -150,9 +158,29 @@ fn the_device_daemons_update_channel_messages_are_frozen() {
                     sha256: Sha256Hash([0x22; 32]),
                 },
             },
+            begins: 300,
         })),
         expected
     );
+}
+
+#[test]
+fn the_count_of_begins_is_a_u32_at_the_end_of_the_status() {
+    let status = |begins| {
+        bytes(&UpdateStatus {
+            begins,
+            ..UpdateStatus::default()
+        })
+    };
+
+    assert_eq!(status(1), [0, 0, 0, 0, 0, 1]);
+    assert_eq!(
+        status(u32::MAX),
+        [0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F]
+    );
+    // One more than a u32 holds does not read.
+    let too_big = [0, 0, 0, 0, 0, 0x80, 0x80, 0x80, 0x80, 0x10];
+    assert!(postcard::from_bytes::<UpdateStatus>(&too_big).is_err());
 }
 
 #[test]
@@ -289,8 +317,9 @@ fn a_reason_from_a_newer_device_is_read_as_unknown() {
     // A newer Device daemon may refuse, roll back or fall back for a reason
     // this side has no name for; the status still reads.
     // installed_app None; app_update Refused, code 200, no package; os None;
-    // slot None; os_update FellBack from 1.0.0 with its hash, code 99.
-    let raw = with_hash(&[0, 3, 200, 0, 0, 0, 6, 1, 0, 0], 0x66, &[99]);
+    // slot None; os_update FellBack from 1.0.0 with its hash, code 99;
+    // begins 5.
+    let raw = with_hash(&[0, 3, 200, 0, 0, 0, 6, 1, 0, 0], 0x66, &[99, 5]);
     let status: UpdateStatus = postcard::from_bytes(&raw).unwrap();
     assert_eq!(
         status.app_update,

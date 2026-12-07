@@ -201,6 +201,13 @@ pub struct UpdateStatus {
     pub slot: Option<Slot>,
     /// Where the last OS update has got to.
     pub os_update: OsUpdateState,
+    /// How many Begins ([`UpdatePart::BeginApp`] and
+    /// [`UpdatePart::BeginOs`], accepted or refused) the Device daemon has
+    /// handled since it started, wrapping at `u32::MAX`. Counted before the
+    /// status that answers a Begin goes out, so every answer to a Begin
+    /// differs from the status before it, and a Tray app tells the answer
+    /// to its own Begin from a status that was there before it (ADR-0009).
+    pub begins: u32,
 }
 
 /// Which package a Device update is about, or which Device app a Device has:

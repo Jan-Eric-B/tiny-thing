@@ -149,4 +149,17 @@ mod tests {
         assert!(read(&file).is_err());
         assert!(load(Some(&file)).is_none());
     }
+
+    #[test]
+    fn a_package_file_cut_short_is_an_error_and_is_not_bundled() {
+        let folder = TempFolder::new("bundled-app-cut");
+        let file = folder.path().join(DEFAULT_FILE_NAME);
+        let mut bytes = Vec::new();
+        package().write_to(&mut bytes).unwrap();
+        bytes.truncate(bytes.len() - 1);
+        std::fs::write(&file, bytes).unwrap();
+
+        assert!(read(&file).is_err());
+        assert!(load(Some(&file)).is_none());
+    }
 }

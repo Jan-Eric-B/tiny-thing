@@ -74,6 +74,8 @@ struct FakeState {
     started: Vec<StandIn>,
     /// The next restart does not happen.
     miss_next: bool,
+    /// How many restarts fail from now on.
+    failing: usize,
 }
 
 impl FakeSupervisor {
@@ -102,6 +104,12 @@ impl FakeSupervisor {
     /// Stop it then with [`AppUpdateDaemon::restart`].
     pub fn miss_next_restart(&self) {
         self.state().miss_next = true;
+    }
+
+    /// The next `count` restarts the Device daemon asks for fail, as when
+    /// `systemctl` cannot run: nothing is started, and they do not count.
+    pub fn fail_next_restarts(&self, count: usize) {
+        self.state().failing = count;
     }
 
     /// How often the Device daemon had the Device app started again.
@@ -176,15 +184,20 @@ impl Drop for FakeSupervisor {
 }
 
 impl AppSupervisor for FakeSupervisor {
-    fn restart(&self) {
+    fn restart(&self) -> std::io::Result<()> {
         {
             let mut state = self.state();
             if std::mem::take(&mut state.miss_next) {
-                return;
+                return Ok(());
+            }
+            if state.failing > 0 {
+                state.failing -= 1;
+                return Err(std::io::Error::other("the fake systemctl failed"));
             }
             state.restarts += 1;
         }
         self.start();
+        Ok(())
     }
 }
 

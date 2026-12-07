@@ -270,29 +270,31 @@ impl AppDir {
         }
     }
 
-    /// The kept state.
-    pub(crate) fn load_state(&self) -> Loaded {
+    /// The kept state. Unreadable only when its bytes do not decode; an
+    /// error when they cannot be read (the disk failed, say), which says
+    /// nothing about the state itself.
+    pub(crate) fn load_state(&self) -> io::Result<Loaded> {
         let path = self.root.join(STATE);
         match fs::read(&path) {
             Ok(bytes) => match UpdateState::from_bytes(&bytes) {
-                Ok(state) => Loaded::Read(state),
+                Ok(state) => Ok(Loaded::Read(state)),
                 Err(error) => {
                     tracing::error!(%error, path = %path.display(), "App update state unreadable");
-                    Loaded::Unreadable
+                    Ok(Loaded::Unreadable)
                 }
             },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Loaded::Missing,
-            Err(error) => {
-                tracing::error!(%error, path = %path.display(), "cannot read the App update state");
-                Loaded::Unreadable
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Loaded::Missing),
+            Err(error) => Err(error),
         }
     }
 
     /// Moves an unreadable `state` aside to `state.unreadable` (replacing an
     /// older one there), for a look later.
     pub(crate) fn set_aside_state(&self) {
-        if let Err(error) = fs::rename(self.root.join(STATE), self.root.join(UNREADABLE_STATE)) {
+        if let Err(error) = self
+            .step()
+            .and_then(|()| fs::rename(self.root.join(STATE), self.root.join(UNREADABLE_STATE)))
+        {
             tracing::warn!(%error, "cannot set the unreadable App update state aside");
         }
     }
@@ -522,14 +524,23 @@ mod tests {
     }
 
     #[test]
+    fn a_state_that_cannot_be_read_is_an_error_not_unreadable() {
+        let (_folder, dir) = folder("layout-state-read-error");
+        // Reading a folder fails, as a failing disk does.
+        fs::create_dir(dir.root().join(STATE)).unwrap();
+
+        assert!(dir.load_state().is_err());
+    }
+
+    #[test]
     fn an_unreadable_state_can_be_set_aside() {
         let (_folder, dir) = folder("layout-unreadable-state");
         fs::write(dir.root().join(STATE), b"\x01junk").unwrap();
 
-        assert!(matches!(dir.load_state(), Loaded::Unreadable));
+        assert!(matches!(dir.load_state(), Ok(Loaded::Unreadable)));
         dir.set_aside_state();
 
-        assert!(matches!(dir.load_state(), Loaded::Missing));
+        assert!(matches!(dir.load_state(), Ok(Loaded::Missing)));
         assert_eq!(
             fs::read(dir.root().join(UNREADABLE_STATE)).unwrap(),
             b"\x01junk"

@@ -31,7 +31,9 @@ pub struct ProtocolVersion(pub u16);
 ///    both updates; the Device app says when it has drawn its first frame.
 /// 12: every App and OS update state about a particular package names it by
 ///    version and payload hash (a refusal once the head's signature is
-///    checked).
+///    checked); the update status counts the Begins the Device daemon has
+///    handled, so a Tray app tells the answer to its Begin from an older
+///    status.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(12);
 
 impl fmt::Display for ProtocolVersion {

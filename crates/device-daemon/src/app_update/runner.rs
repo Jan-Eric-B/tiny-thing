@@ -4,21 +4,23 @@
 //! publishes how far it is ([`Phase`]) for the Begins to check against, and
 //! the App update fields of the Device status.
 
-use super::disk::{self, CommitError, Install};
+use super::disk::{self, CommitError, Install, PrepareError};
 use super::health::LinkEvent;
 use super::state::UpdateState;
 use super::trial::{Decision, Trial, TrialEvent};
 use super::{AppSupervisor, AppUpdates, Phase, Staged, blocking, identity_of, remove_staged};
 use device_crash::CrashDir;
 use protocol::{AppUpdateState, PackageIdentity, RefusedReason, RollbackReason};
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 
-/// How long the runner waits before it tries again a switch of the links
-/// that failed, at first; it doubles up to [`MAX_RETRY_WAIT`].
+/// How long the runner waits before it tries again a step that must not be
+/// skipped (a switch of the links, a restart of the Device app), at first;
+/// it doubles up to [`MAX_RETRY_WAIT`].
 const FIRST_RETRY_WAIT: Duration = Duration::from_secs(1);
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
@@ -64,7 +66,7 @@ impl Runner {
         loop {
             let decision = tokio::select! {
                 Some(staged) = self.staged.recv() => {
-                    if trial.is_some() {
+                    if self.state.on_trial().is_some() {
                         tracing::warn!("a Device app arrived during a trial; dropped");
                         let _ = blocking(move || remove_staged(&staged.path)).await;
                         continue;
@@ -100,21 +102,40 @@ impl Runner {
         }
     }
 
-    /// Gets the folder ready ([`disk::open`]) and resumes a trial under way,
-    /// with the Device app started again: the one running may be an older
-    /// one (the Device daemon stopped between the switch and the restart).
-    /// `None` when the folder cannot be used.
+    /// Gets the folder ready ([`disk::prepare`], [`disk::follow`]) and
+    /// resumes a trial under way, with the Device app started again: the
+    /// one running may be an older one (the Device daemon stopped between
+    /// the switch and the restart). A `state` that cannot be read and links
+    /// that cannot be written are tried again until they work. `None` when
+    /// the folder cannot be used.
     async fn open(&mut self, events: &mut broadcast::Receiver<LinkEvent>) -> Option<Option<Trial>> {
-        let dir = self.updates.dir().clone();
-        let crashes = self.crashes.clone();
-        let opened = match blocking(move || disk::open(&dir, crashes.as_ref())).await {
-            Ok(Ok(opened)) => opened,
-            Ok(Err(error)) | Err(error) => {
+        // Ok(Err(..)): the folder cannot be used.
+        let prepared = until_done("cannot get App updates ready", || {
+            let dir = self.updates.dir().clone();
+            let crashes = self.crashes.clone();
+            async move {
+                match blocking(move || disk::prepare(&dir, crashes.as_ref())).await {
+                    Ok(Ok(prepared)) => Ok(Ok(prepared)),
+                    Ok(Err(PrepareError::NotRead(error))) => Err(error),
+                    Ok(Err(PrepareError::Unusable(error))) | Err(error) => Ok(Err(error)),
+                }
+            }
+        })
+        .await;
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
                 tracing::error!(%error, app_dir = %self.updates.dir().root().display(), "cannot prepare App updates; refusing them");
                 self.updates.publish(|gate| gate.phase = Phase::Unavailable);
                 return None;
             }
         };
+        let opened = until_done("cannot switch the Device app", || {
+            let dir = self.updates.dir().clone();
+            let prepared = prepared.clone();
+            async move { blocking(move || disk::follow(&dir, &prepared)).await? }
+        })
+        .await;
         self.state = opened.state;
         self.builtin = opened.builtin;
         // A trial to resume always comes with a restart.
@@ -123,16 +144,14 @@ impl Runner {
         } else {
             None
         };
-        let app_update = match opened.resume {
-            Some(app) => AppUpdateState::Trial { app },
-            None => self.state.outcome,
-        };
+        let on_trial = self.state.on_trial();
+        let app_update = on_trial.map_or(self.state.outcome, |app| AppUpdateState::Trial { app });
         tracing::info!(installed = ?opened.installed, ?app_update, "App updates ready");
         self.updates.set_status(|status| {
             status.installed_app = opened.installed;
             status.app_update = app_update;
         });
-        self.publish(if trial.is_some() {
+        self.publish(if on_trial.is_some() {
             Phase::Trial
         } else {
             Phase::Idle
@@ -189,7 +208,7 @@ impl Runner {
     }
 
     /// Has the Device app started again, then starts the trial of the one
-    /// on trial: only links opened from here on count. The links that
+    /// on trial, if one is: only links opened from here on count. The links that
     /// opened before are left out even when they open during the restart
     /// (the Device app being replaced reconnecting): `systemctl --no-block`
     /// returns long before a new Device app can connect.
@@ -258,22 +277,16 @@ impl Runner {
     /// until it holds: a state that names a failed Device app, or links that
     /// do not follow the state, must not stay. Cleaning up never fails it.
     async fn commit_until_done(&mut self, next: UpdateState) {
-        let mut wait = FIRST_RETRY_WAIT;
-        loop {
+        until_done("cannot switch the Device app", || {
             let dir = self.updates.dir().clone();
             let saved = next.clone();
-            match blocking(move || disk::commit(&dir, &saved)).await {
-                Ok(Ok(())) => break,
-                Ok(Err(error)) => {
-                    tracing::error!(%error, ?wait, "cannot switch the Device app; trying again");
-                }
-                Err(error) => {
-                    tracing::error!(%error, ?wait, "cannot switch the Device app; trying again");
-                }
+            async move {
+                blocking(move || disk::commit(&dir, &saved))
+                    .await
+                    .map_err(CommitError::NotSaved)?
             }
-            tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(MAX_RETRY_WAIT);
-        }
+        })
+        .await;
         self.state = next;
     }
 
@@ -288,14 +301,15 @@ impl Runner {
             .flatten()
     }
 
-    /// Has the Device app started again, then notes that a rollback's
-    /// restart is done (a failed note means one restart more at the next
-    /// start).
+    /// Has the Device app started again, trying until the supervisor says
+    /// it did, then notes that a rollback's restart is done (a failed note
+    /// means one restart more at the next start).
     async fn restart(&mut self) {
-        let supervisor = Arc::clone(&self.supervisor);
-        if let Err(error) = blocking(move || supervisor.restart()).await {
-            tracing::error!(%error, "cannot restart the Device app");
-        }
+        until_done("cannot restart the Device app", || {
+            let supervisor = Arc::clone(&self.supervisor);
+            async move { blocking(move || supervisor.restart()).await? }
+        })
+        .await;
         if self.state.restart {
             let next = self.state.restarted();
             let dir = self.updates.dir().clone();
@@ -319,6 +333,26 @@ impl Runner {
     }
 }
 
+/// Runs `attempt` until it succeeds, logging each failure as `what` and
+/// waiting [`FIRST_RETRY_WAIT`] after the first, twice as long after each
+/// one after it, up to [`MAX_RETRY_WAIT`]: for steps that must not be
+/// skipped.
+async fn until_done<T, E, F>(what: &str, mut attempt: impl FnMut() -> F) -> T
+where
+    E: fmt::Display,
+    F: Future<Output = Result<T, E>>,
+{
+    let mut wait = FIRST_RETRY_WAIT;
+    loop {
+        match attempt().await {
+            Ok(done) => return done,
+            Err(error) => tracing::error!(%error, ?wait, "{what}; trying again"),
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(MAX_RETRY_WAIT);
+    }
+}
+
 /// Waits until the moment a decision asked for; forever without one.
 async fn sleep_until(wake: Option<Decision>) {
     match wake {
@@ -330,28 +364,63 @@ async fn sleep_until(wake: Option<Decision>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app_update::layout::Faults;
+    use crate::app_update::layout::{Faults, Loaded};
     use crate::app_update::{AppDir, AppUpdateConfig};
     use app_package::{AppInfo, Package, SigningKey, TrustedKeys};
     use protocol::local::LOCAL_PROTOCOL_VERSION;
     use protocol::{DeviceStatus, SoftwareVersion};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::io;
+    use std::sync::Mutex;
     use tokio::sync::watch;
 
-    #[derive(Debug, Default)]
-    struct CountingSupervisor(AtomicUsize);
+    /// Fails its first `failing` restarts, as a `systemctl` that cannot run
+    /// does; notes at every restart whether the `state` on the disk still
+    /// says that a restart is due.
+    #[derive(Debug)]
+    struct FlakySupervisor {
+        dir: AppDir,
+        failing: Mutex<usize>,
+        due: Mutex<Vec<bool>>,
+    }
 
-    impl AppSupervisor for CountingSupervisor {
-        fn restart(&self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+    impl FlakySupervisor {
+        fn new(dir: &AppDir, failing: usize) -> Arc<Self> {
+            Arc::new(Self {
+                dir: dir.clone(),
+                failing: Mutex::new(failing),
+                due: Mutex::default(),
+            })
+        }
+
+        fn due(&self) -> Vec<bool> {
+            self.due.lock().unwrap().clone()
         }
     }
 
-    /// A link write that fails once is tried again: the rollback finishes,
-    /// the Device app is started again and the status says so.
-    #[tokio::test(start_paused = true)]
-    async fn a_rollback_whose_switch_fails_is_tried_again_until_it_holds() {
-        let folder = test_support::TempFolder::new("runner-rollback-fails");
+    impl AppSupervisor for FlakySupervisor {
+        fn restart(&self) -> io::Result<()> {
+            let due = matches!(self.dir.load_state(), Ok(Loaded::Read(state)) if state.restart);
+            self.due.lock().unwrap().push(due);
+            let mut failing = self.failing.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                return Err(io::Error::other("systemctl failed"));
+            }
+            Ok(())
+        }
+    }
+
+    /// A folder with the built-in copy behind a new Device app on trial.
+    struct OnTrial {
+        _folder: test_support::TempFolder,
+        dir: AppDir,
+        builtin: Option<PackageIdentity>,
+        state: UpdateState,
+        app: PackageIdentity,
+    }
+
+    fn on_trial(name: &str) -> OnTrial {
+        let folder = test_support::TempFolder::new(name);
         let builtin = folder.path().join("builtin");
         std::fs::write(&builtin, b"the built-in Device app").unwrap();
         let dir = AppDir::new(folder.path().join("opt"), builtin);
@@ -365,7 +434,6 @@ mod tests {
             },
             &SigningKey::from_bytes(&[5; 32]),
         );
-        let app = identity_of(package.manifest());
         let opened = disk::open(&dir, None).unwrap();
         let (path, file) = dir.new_staging_file().unwrap();
         drop(file);
@@ -374,32 +442,148 @@ mod tests {
             path,
             manifest: package.manifest().clone(),
         };
-        let Install::Switched(on_trial) = disk::install(&dir, &opened.state, &staged) else {
+        let Install::Switched(state) = disk::install(&dir, &opened.state, &staged) else {
             panic!("not installed");
         };
-        // Steps of the rollback: save, point current (`previous` names the
-        // built-in copy already), remove the new Device app.
-        let faulty = dir.with_faults(Faults::once_at(1));
-        let supervisor = Arc::new(CountingSupervisor::default());
+        OnTrial {
+            _folder: folder,
+            dir,
+            builtin: opened.builtin,
+            state,
+            app: identity_of(package.manifest()),
+        }
+    }
+
+    /// A runner of App updates in `dir` with `on_trial`'s state.
+    fn runner(
+        on_trial: &OnTrial,
+        dir: AppDir,
+        supervisor: Arc<dyn AppSupervisor>,
+    ) -> (watch::Sender<DeviceStatus>, Runner) {
         let status = watch::Sender::new(DeviceStatus::default());
         let (_updates, mut runner) = AppUpdates::new(
-            AppUpdateConfig::new(faulty, TrustedKeys::none(), supervisor.clone()),
+            AppUpdateConfig::new(dir, TrustedKeys::none(), supervisor),
             status.clone(),
         );
-        runner.state = on_trial;
-        runner.builtin = opened.builtin;
+        runner.state = on_trial.state.clone();
+        runner.builtin = on_trial.builtin;
+        (status, runner)
+    }
+
+    /// A link write that fails once is tried again: the rollback finishes,
+    /// the Device app is started again and the status says so.
+    #[tokio::test(start_paused = true)]
+    async fn a_rollback_whose_switch_fails_is_tried_again_until_it_holds() {
+        let on_trial = on_trial("runner-rollback-fails");
+        // Steps of the rollback: save, point current (`previous` names the
+        // built-in copy already), remove the new Device app.
+        let faulty = on_trial.dir.with_faults(Faults::once_at(1));
+        let supervisor = FlakySupervisor::new(&on_trial.dir, 0);
+        let (status, mut runner) = runner(&on_trial, faulty, supervisor.clone());
 
         runner.roll_back(RollbackReason::Crashed).await;
 
-        assert_eq!(supervisor.0.load(Ordering::SeqCst), 1);
+        assert_eq!(supervisor.due().len(), 1);
         assert_eq!(
             status.borrow().update.app_update,
             AppUpdateState::RolledBack {
-                app,
+                app: on_trial.app,
                 reason: RollbackReason::Crashed
             }
         );
-        assert_eq!(status.borrow().update.installed_app, opened.builtin);
-        assert_eq!(dir.current_program(), dir.builtin());
+        assert_eq!(status.borrow().update.installed_app, on_trial.builtin);
+        assert_eq!(on_trial.dir.current_program(), on_trial.dir.builtin());
+    }
+
+    /// A runner of App updates in `dir`, running, and its handle.
+    fn running(
+        dir: AppDir,
+        supervisor: Arc<dyn AppSupervisor>,
+    ) -> (watch::Sender<DeviceStatus>, AppUpdates) {
+        let status = watch::Sender::new(DeviceStatus::default());
+        let (updates, runner) = AppUpdates::new(
+            AppUpdateConfig::new(dir, TrustedKeys::none(), supervisor),
+            status.clone(),
+        );
+        let (events, feed) = broadcast::channel(16);
+        tokio::spawn(async move {
+            // The feed stays open for as long as the runner runs.
+            let _events = events;
+            runner.run(feed).await;
+        });
+        (status, updates)
+    }
+
+    /// A link that cannot be written while the folder is got ready at start
+    /// is tried again, as in a rollback; App updates are not turned off for
+    /// the run.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_cannot_be_written_at_start_is_tried_again() {
+        let on_trial = on_trial("runner-start-link-fails");
+        // As if the Device daemon stopped between saving the trial and
+        // switching the link.
+        std::fs::remove_file(on_trial.dir.root().join("current")).unwrap();
+        // Steps at start: save the interruption, point current.
+        let faulty = on_trial.dir.with_faults(Faults::once_at(1));
+        let supervisor = FlakySupervisor::new(&on_trial.dir, 0);
+
+        let (status, updates) = running(faulty, supervisor.clone());
+        updates.opened().await;
+
+        assert_eq!(updates.phase(), Phase::Trial);
+        assert_eq!(
+            status.borrow().update.app_update,
+            AppUpdateState::Trial { app: on_trial.app }
+        );
+        assert_ne!(on_trial.dir.current_program(), on_trial.dir.builtin());
+        assert_eq!(supervisor.due().len(), 1);
+    }
+
+    /// A `state` that cannot be read at start (the disk failed, say) is read
+    /// again until it can be; it is neither set aside nor taken for none.
+    #[tokio::test(start_paused = true)]
+    async fn a_state_that_cannot_be_read_at_start_is_read_again() {
+        let on_trial = on_trial("runner-start-read-fails");
+        let state = on_trial.dir.root().join("state");
+        let saved = std::fs::read(&state).unwrap();
+        std::fs::remove_file(&state).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        let supervisor = FlakySupervisor::new(&on_trial.dir, 0);
+
+        let (status, updates) = running(on_trial.dir.clone(), supervisor);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(updates.phase(), Phase::Opening);
+        std::fs::remove_dir(&state).unwrap();
+        std::fs::write(&state, saved).unwrap();
+        updates.opened().await;
+
+        assert_eq!(updates.phase(), Phase::Trial);
+        assert_eq!(
+            status.borrow().update.app_update,
+            AppUpdateState::Trial { app: on_trial.app }
+        );
+    }
+
+    /// A restart that fails (`systemctl` cannot run, say) is not taken for
+    /// done: it is tried again, and the `state` keeps the restart due until
+    /// one goes through, so a Device daemon stopped meanwhile restarts the
+    /// Device app at its next start.
+    #[tokio::test(start_paused = true)]
+    async fn a_rollback_whose_restart_fails_keeps_the_restart_due_until_one_goes_through() {
+        let on_trial = on_trial("runner-restart-fails");
+        let supervisor = FlakySupervisor::new(&on_trial.dir, 2);
+        let (status, mut runner) = runner(&on_trial, on_trial.dir.clone(), supervisor.clone());
+
+        runner.roll_back(RollbackReason::Crashed).await;
+
+        assert_eq!(supervisor.due(), [true, true, true]);
+        let Ok(Loaded::Read(saved)) = on_trial.dir.load_state() else {
+            panic!("no state");
+        };
+        assert!(!saved.restart);
+        assert!(matches!(
+            status.borrow().update.app_update,
+            AppUpdateState::RolledBack { .. }
+        ));
     }
 }

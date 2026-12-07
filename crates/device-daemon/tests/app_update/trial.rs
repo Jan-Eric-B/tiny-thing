@@ -36,6 +36,38 @@ async fn a_valid_package_is_installed_started_on_trial_and_then_kept() {
     assert_eq!(staged_files(&daemon), 0);
 }
 
+/// A restart that fails (`systemctl` cannot run, say) is tried again, and
+/// the trial starts only once the new Device app was started: it passes.
+#[tokio::test(start_paused = true)]
+async fn an_install_whose_first_restart_fails_is_restarted_again_and_kept() {
+    let _still = keep_clock_still();
+    let daemon = start_device_daemon_with_app_updates().await;
+    let package = daemon.package(NEW_APP, NEW);
+    daemon.supervisor().script(NEW_APP, StandIn::Good(NEW));
+    daemon.supervisor().fail_next_restarts(1);
+    let mut client = ChannelClient::connect(daemon.tray_address()).await;
+
+    client.send_package(&package).await;
+    // The second try waits a second of the still clock.
+    for _ in 0..5 {
+        if daemon.supervisor().restarts() > 0 {
+            break;
+        }
+        advance_and_settle(Duration::from_secs(1)).await;
+    }
+    assert_eq!(daemon.supervisor().restarts(), 1);
+    client.status_where(trial).await;
+    drop(client);
+    seconds_pass(32).await;
+
+    let kept = status_soon(daemon.tray_address(), idle).await;
+    assert_eq!(kept.installed_app, Some(identity(&package)));
+    assert_eq!(
+        daemon.supervisor().started().last(),
+        Some(&StandIn::Good(NEW))
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_device_app_that_crashes_on_start_is_rolled_back_and_never_taken_again() {
     let _still = keep_clock_still();
@@ -170,9 +202,13 @@ async fn a_begin_during_a_trial_is_refused_without_hiding_the_trial() {
     daemon.supervisor().script(NEW_APP, StandIn::Good(NEW));
     let mut client = ChannelClient::connect(daemon.tray_address()).await;
     client.send_package(&package).await;
-    client.status_where(trial).await;
+    let before = client.status_where(trial).await.begins;
 
     client.send(begin(&daemon.package(OTHER_APP, NEW))).await;
+    // Answered with the trial, counted: a Tray app sees its Begin handled.
+    let answer = client.status().await;
+    assert_eq!(answer.begins, before.wrapping_add(1));
+    assert!(trial(&answer), "{answer:?}");
     // Handled after that Begin, and reported: shows the status after it.
     client
         .send(UpdatePart::BeginOs(PackageHead::new(vec![0; 100]).unwrap()))

@@ -122,7 +122,7 @@ The setting for how bright the Device's screen is when it is on: 10 to 100 % in 
 _Avoid_: Screen brightness, luminosity
 
 **Device info**:
-What the Device reports about itself in the Settings window: the Device daemon's and Device app's versions and the active Slot, and, after a rolled-back App update, one line "App update to X failed, kept Y". Shown as "Not reported" until the Device can say.
+What the Device reports about itself in the Settings window: the Device daemon's and Device app's versions and the active Slot, and, after a rolled-back App update, one line "App update to X failed (reason), kept Y", the reason being why the trial was rolled back or why the Device refused the package. Shown as "Not reported" until the Device can say.
 _Avoid_: Device status page, about
 
 **Backlight**:

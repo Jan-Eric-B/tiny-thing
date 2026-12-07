@@ -195,7 +195,7 @@ mod tests {
                 default_device(),
                 Some(std::path::Path::new("D:/builds/device-app.ttapp"))
             ),
-            ["--device-app-package", "D:/builds/device-app.ttapp"]
+            ["--device-app-package", r"D:\builds\device-app.ttapp"]
         );
     }
 }

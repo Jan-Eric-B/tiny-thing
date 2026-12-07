@@ -25,6 +25,7 @@ pub use temp_folder::TempFolder;
 use device_crash::CrashDir;
 use device_daemon::{BacklightOutput, DaemonConfig, DeviceDaemon, RamLog};
 use protocol::Backlight;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,13 +56,18 @@ const STILL_WATCHDOG: Duration = Duration::from_secs(60);
 /// would reach no test.
 pub fn keep_clock_still() -> ClockStill {
     let (release, released) = std::sync::mpsc::channel::<()>();
+    // The blocking thread has no name of its own: ask for the test's now.
+    let test = std::thread::current().name().unwrap_or("a test").to_owned();
     tokio::task::spawn_blocking(move || {
         if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
             released.recv_timeout(STILL_WATCHDOG)
         {
-            eprintln!(
-                "the test held its paused clock for more than {STILL_WATCHDOG:?} of real time: it hangs"
+            // Straight to the stderr handle: libtest's output capture would
+            // keep `eprintln!` in a buffer that `process::exit` drops.
+            let message = format!(
+                "{test} held its paused clock for more than {STILL_WATCHDOG:?} of real time: it hangs\n"
             );
+            let _ = std::io::stderr().write_all(message.as_bytes());
             std::process::exit(101);
         }
     });

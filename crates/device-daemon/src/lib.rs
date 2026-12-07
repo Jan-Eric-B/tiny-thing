@@ -289,13 +289,13 @@ impl DeviceDaemon {
             sessions: watch::Sender::new(0),
             clock: watch::Sender::new(None),
             settings: watch::Sender::new(None),
+            app_updates: self.app_updates.as_ref().map_or_else(
+                || AppUpdates::unavailable(self.status.clone()),
+                |(updates, _)| updates.clone(),
+            ),
             status: self.status,
             logs: self.logs,
             health: AppHealth::default(),
-            app_updates: self
-                .app_updates
-                .as_ref()
-                .map(|(updates, _)| updates.clone()),
         };
         let app_updates = {
             let events = state.health.subscribe();
@@ -369,8 +369,9 @@ struct State {
     logs: Logs,
     /// The Device app's links on the local socket, for App update trials.
     health: AppHealth,
-    /// App updates, if this Device daemon applies them.
-    app_updates: Option<AppUpdates>,
+    /// App updates; every one is refused as unsupported when this Device
+    /// daemon does not apply them.
+    app_updates: AppUpdates,
 }
 
 /// A view of [`State`] that follows its changes.

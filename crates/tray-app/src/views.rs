@@ -1,9 +1,9 @@
 //! What the settings window sees: the data transfer objects of the Tauri
 //! commands. Pure, so they are tested without a window.
 
-use protocol::{BrightnessError, MinutesError};
+use protocol::{BrightnessError, MinutesError, RefusedReason, RollbackReason};
 use serde::{Deserialize, Serialize};
-use tray_core::app_update::AppUpdateProgress;
+use tray_core::app_update::{AppUpdateProgress, UpdateFailure};
 use tray_core::settings::{
     Brightness, DeviceSettings, DimDelay, DimWhenIdle, ScreenOff, ScreenOffDelay,
 };
@@ -62,7 +62,8 @@ pub struct DeviceInfoView {
     /// The Slot the Device booted from.
     pub slot: Option<String>,
     /// What to say about the last App update when it failed ("App update to
-    /// 0.3.0 failed, kept 0.2.0"); `None` when there is nothing to say.
+    /// 0.3.0 failed (crashed), kept 0.2.0"); `None` when there is nothing to
+    /// say.
     pub app_update: Option<String>,
 }
 
@@ -87,15 +88,52 @@ impl From<&DeviceInfo> for DeviceInfoView {
 }
 
 /// The Device info line about the App update `progress`: only a failed one
-/// has something to say, which version the Device kept when it can tell.
+/// has something to say: which version failed and why, and which version the
+/// Device kept when it can tell.
 fn app_update_line(progress: AppUpdateProgress) -> Option<String> {
-    let AppUpdateProgress::Failed { version, kept, .. } = progress else {
+    let AppUpdateProgress::Failed {
+        version,
+        kept,
+        reason,
+    } = progress
+    else {
         return None;
     };
+    let why = failure_words(reason);
     Some(match kept {
-        Some(kept) => format!("App update to {version} failed, kept {kept}"),
-        None => format!("App update to {version} failed"),
+        Some(kept) => format!("App update to {version} failed ({why}), kept {kept}"),
+        None => format!("App update to {version} failed ({why})"),
     })
+}
+
+/// Why an App update failed, in the words the Settings window uses (the
+/// reasons of a rolled-back trial as the glossary names its steps, the ones of
+/// a refusal in plain English).
+fn failure_words(reason: UpdateFailure) -> &'static str {
+    match reason {
+        UpdateFailure::RolledBack(reason) => match reason {
+            RollbackReason::Crashed => "crashed",
+            RollbackReason::NeverHealthy => "never showed up",
+            RollbackReason::WrongVersion => "wrong version",
+            RollbackReason::Interrupted => "interrupted",
+            RollbackReason::Unknown(_) => "unknown reason",
+        },
+        UpdateFailure::Refused(reason) => match reason {
+            RefusedReason::Malformed => "not a valid package",
+            RefusedReason::UntrustedKey => "signing key not trusted",
+            RefusedReason::BadSignature => "bad signature",
+            RefusedReason::WrongTarget => "built for another kind of Device",
+            RefusedReason::LocalProtocol => "Device app and Device daemon do not match",
+            RefusedReason::TooLarge => "too large",
+            RefusedReason::Damaged => "damaged",
+            RefusedReason::FailedBefore => "rolled back before",
+            RefusedReason::Busy => "Device busy",
+            RefusedReason::OutOfOrder => "sent out of order",
+            RefusedReason::Storage => "Device could not store it",
+            RefusedReason::Unsupported => "not supported",
+            RefusedReason::Unknown(_) => "unknown reason",
+        },
+    }
 }
 
 impl StatusView {
@@ -246,7 +284,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use protocol::{ProtocolVersion, RollbackReason, SoftwareVersion};
+    use protocol::{ProtocolVersion, RefusedReason, RollbackReason, SoftwareVersion};
     use tray_core::LinkReason;
     use tray_core::app_update::UpdateFailure;
 
@@ -470,7 +508,7 @@ mod tests {
                 failed(Some(SoftwareVersion::new(0, 2, 0)))
             )
             .as_deref(),
-            Some("App update to 0.3.0 failed, kept 0.2.0")
+            Some("App update to 0.3.0 failed (crashed), kept 0.2.0")
         );
     }
 
@@ -478,8 +516,94 @@ mod tests {
     fn a_failed_app_update_of_a_device_that_cannot_tell_its_device_app_says_only_that_it_failed() {
         assert_eq!(
             app_update_shown(ConnectionState::Connected, failed(None)).as_deref(),
-            Some("App update to 0.3.0 failed")
+            Some("App update to 0.3.0 failed (crashed)")
         );
+    }
+
+    #[test]
+    fn every_reason_an_app_update_fails_reads_as_plain_words() {
+        let failed_with = |reason| {
+            app_update_shown(
+                ConnectionState::Connected,
+                AppUpdateProgress::Failed {
+                    version: SoftwareVersion::new(0, 3, 0),
+                    kept: Some(SoftwareVersion::new(0, 2, 0)),
+                    reason,
+                },
+            )
+            .unwrap()
+        };
+        for (reason, words) in [
+            (
+                UpdateFailure::RolledBack(RollbackReason::Crashed),
+                "crashed",
+            ),
+            (
+                UpdateFailure::RolledBack(RollbackReason::NeverHealthy),
+                "never showed up",
+            ),
+            (
+                UpdateFailure::RolledBack(RollbackReason::WrongVersion),
+                "wrong version",
+            ),
+            (
+                UpdateFailure::RolledBack(RollbackReason::Interrupted),
+                "interrupted",
+            ),
+            (
+                UpdateFailure::RolledBack(RollbackReason::Unknown(99)),
+                "unknown reason",
+            ),
+            (
+                UpdateFailure::Refused(RefusedReason::Malformed),
+                "not a valid package",
+            ),
+            (
+                UpdateFailure::Refused(RefusedReason::UntrustedKey),
+                "signing key not trusted",
+            ),
+            (
+                UpdateFailure::Refused(RefusedReason::BadSignature),
+                "bad signature",
+            ),
+            (
+                UpdateFailure::Refused(RefusedReason::WrongTarget),
+                "built for another kind of Device",
+            ),
+            (
+                UpdateFailure::Refused(RefusedReason::LocalProtocol),
+                "Device app and Device daemon do not match",
+            ),
+            (UpdateFailure::Refused(RefusedReason::TooLarge), "too large"),
+            (UpdateFailure::Refused(RefusedReason::Damaged), "damaged"),
+            (
+                UpdateFailure::Refused(RefusedReason::FailedBefore),
+                "rolled back before",
+            ),
+            (UpdateFailure::Refused(RefusedReason::Busy), "Device busy"),
+            (
+                UpdateFailure::Refused(RefusedReason::OutOfOrder),
+                "sent out of order",
+            ),
+            (
+                UpdateFailure::Refused(RefusedReason::Storage),
+                "Device could not store it",
+            ),
+            (
+                UpdateFailure::Refused(RefusedReason::Unsupported),
+                "not supported",
+            ),
+            (
+                UpdateFailure::Refused(RefusedReason::Unknown(99)),
+                "unknown reason",
+            ),
+        ] {
+            assert_eq!(
+                failed_with(reason),
+                format!("App update to 0.3.0 failed ({words}), kept 0.2.0"),
+                "{reason:?}"
+            );
+        }
     }
 
     #[test]

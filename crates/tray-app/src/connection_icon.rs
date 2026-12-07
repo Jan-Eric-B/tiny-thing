@@ -26,7 +26,7 @@ pub fn tooltip(state: ConnectionState, progress: AppUpdateProgress) -> String {
         // No session will start (the Device runs another protocol version);
         // only a Device update gets through.
         (ConnectionState::Link(LinkReason::UpdateChannel { .. }), _) => {
-            "Link, Device runs another version, updates only".to_owned()
+            "Link, Device runs another version".to_owned()
         }
         (ConnectionState::Connected, _) => "Connected to Device".to_owned(),
     };
@@ -149,7 +149,7 @@ mod tests {
         });
         assert_eq!(
             tooltip(state, AppUpdateProgress::Idle),
-            "TinyThing: Link, Device runs another version, updates only"
+            "TinyThing: Link, Device runs another version"
         );
     }
 

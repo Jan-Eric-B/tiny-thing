@@ -41,7 +41,9 @@ pub(crate) use runner::Runner;
 use app_package::{Manifest, SignedManifest, TrustedKeys, Verifier, VerifyError};
 use device_crash::CrashDir;
 use protocol::local::LOCAL_PROTOCOL_VERSION;
-use protocol::{AppUpdateState, DeviceStatus, PackageIdentity, RefusedReason, Sha256Hash};
+use protocol::{
+    AppUpdateState, DeviceStatus, PackageIdentity, RefusedReason, Sha256Hash, UpdateStatus,
+};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -177,6 +179,27 @@ impl AppUpdates {
         (updates, runner)
     }
 
+    /// No App updates (a Device daemon without an app folder): every one is
+    /// refused as unsupported, as when the folder cannot be used. There is
+    /// no runner, so the phase stays [`Phase::Unavailable`] and nothing
+    /// ever reaches the empty `app_dir`.
+    pub(crate) fn unavailable(status: watch::Sender<DeviceStatus>) -> Self {
+        let (staged, _) = mpsc::unbounded_channel();
+        Self {
+            inner: Arc::new(Inner {
+                trusted_keys: TrustedKeys::none(),
+                app_dir: AppDir::new(PathBuf::new(), PathBuf::new()),
+                status,
+                gate: watch::Sender::new(Gate {
+                    phase: Phase::Unavailable,
+                    failed: Vec::new(),
+                }),
+                generation: AtomicU64::new(0),
+                staged,
+            }),
+        }
+    }
+
     /// Waits until App updates are ready, or known to be unavailable: the
     /// folder was got ready at start, and a trial under way resumed.
     pub async fn opened(&self) {
@@ -189,7 +212,7 @@ impl AppUpdates {
         &self.inner.app_dir
     }
 
-    fn set_status(&self, change: impl FnOnce(&mut protocol::UpdateStatus)) {
+    fn set_status(&self, change: impl FnOnce(&mut UpdateStatus)) {
         self.inner.status.send_if_modified(|status| {
             let before = status.update.clone();
             change(&mut status.update);
@@ -206,10 +229,18 @@ impl AppUpdates {
     }
 
     /// Reports a refusal of the package `app` (`None` when its head's
-    /// signature was not checked). Always notifies, also when the status
-    /// was the same refusal already, except while an update is under way:
-    /// its state stays in the status, and the Tray app waits for it.
+    /// signature was not checked), except while an update is under way: its
+    /// state stays in the status, and the Tray app waits for it.
     pub(crate) fn refuse(&self, reason: RefusedReason, app: Option<PackageIdentity>) {
+        self.set_status(|status| self.show_refusal(status, reason, app));
+    }
+
+    fn show_refusal(
+        &self,
+        status: &mut UpdateStatus,
+        reason: RefusedReason,
+        app: Option<PackageIdentity>,
+    ) {
         if self.phase().under_way() {
             tracing::warn!(
                 ?reason,
@@ -219,18 +250,36 @@ impl AppUpdates {
             return;
         }
         tracing::warn!(?reason, ?app, "App update refused");
+        status.app_update = AppUpdateState::Refused { reason, app };
+    }
+
+    /// Publishes the answer to a Begin: `change`, with the Begin counted
+    /// ([`UpdateStatus::begins`]), so the answer always goes out, also when
+    /// it shows what the status showed before (ADR-0009).
+    pub(crate) fn answer_begin(&self, change: impl FnOnce(&mut UpdateStatus)) {
         self.inner.status.send_modify(|status| {
-            status.update.app_update = AppUpdateState::Refused { reason, app };
+            change(&mut status.update);
+            status.update.begins = status.update.begins.wrapping_add(1);
         });
     }
 
-    /// Checks the head of a package at its Begin: everything that can be
-    /// known before the payload. On success the status is Receiving; a
-    /// refusal names the package once its signature is checked.
-    pub(crate) fn begin(
-        &self,
-        head: &[u8],
-    ) -> Result<Begun, (RefusedReason, Option<PackageIdentity>)> {
+    /// Checks the head of a package at its Begin (everything that can be
+    /// known before the payload) and answers it: Receiving, or a refusal
+    /// that names the package once its signature is checked.
+    pub(crate) fn begin(&self, head: &[u8]) -> Option<Begun> {
+        match self.check_begin(head) {
+            Ok(begun) => {
+                self.answer_begin(|status| status.app_update = AppUpdateState::Receiving);
+                Some(begun)
+            }
+            Err((reason, app)) => {
+                self.answer_begin(|status| self.show_refusal(status, reason, app));
+                None
+            }
+        }
+    }
+
+    fn check_begin(&self, head: &[u8]) -> Result<Begun, (RefusedReason, Option<PackageIdentity>)> {
         if self.phase() == Phase::Unavailable {
             return Err((RefusedReason::Unsupported, None));
         }
@@ -265,7 +314,6 @@ impl AppUpdates {
         }
         tracing::info!(version = %manifest.version, sha256 = %manifest.payload_sha256, "receiving a Device app");
         let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.set_status(|status| status.app_update = AppUpdateState::Receiving);
         Ok(Begun {
             verifier,
             generation,

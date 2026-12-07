@@ -52,6 +52,12 @@ impl Serialize for CommandError {
 /// Tray app runs with a Device address other than the default, and
 /// `--device-app-package` when it was given a Device app package, so the
 /// autostart entry keeps them.
+///
+/// The autostart entry is one command line (the autostart plugin joins the
+/// arguments with spaces, unquoted), which Windows splits again when it starts
+/// the Tray app at login, in another folder than this one. So an argument
+/// that holds whitespace comes quoted ([`quote_argument`]) and the package
+/// path comes absolute.
 pub fn autostart_args(
     device: SocketAddr,
     default_device: SocketAddr,
@@ -62,12 +68,47 @@ pub fn autostart_args(
         args.extend(["--device".to_owned(), device.to_string()]);
     }
     if let Some(package) = device_app_package {
+        let package = std::path::absolute(package).unwrap_or_else(|error| {
+            tracing::warn!(%error, package = %package.display(), "cannot make the Device app package path absolute for autostart");
+            package.to_path_buf()
+        });
         args.extend([
             "--device-app-package".to_owned(),
             package.display().to_string(),
         ]);
     }
-    args
+    args.iter().map(|arg| quote_argument(arg)).collect()
+}
+
+/// `argument` as one argument of a Windows command line: unchanged unless it
+/// is empty or holds a space, a tab or a quote, then in quotes, with the
+/// quotes inside it and the backslashes before a quote escaped (the rules the
+/// C runtime, so Rust's `std::env::args`, splits a command line by).
+fn quote_argument(argument: &str) -> String {
+    if !argument.is_empty() && !argument.contains([' ', '\t', '"']) {
+        return argument.to_owned();
+    }
+    let mut quoted = String::from('"');
+    let mut backslashes = 0;
+    for character in argument.chars() {
+        match character {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            other => {
+                quoted.extend(std::iter::repeat_n('\\', backslashes));
+                quoted.push(other);
+                backslashes = 0;
+            }
+        }
+    }
+    // The closing quote must not be escaped by what comes before it.
+    quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+    quoted.push('"');
+    quoted
 }
 
 /// The handler of the settings window's commands.
@@ -190,7 +231,7 @@ pub async fn watch_status(
 }
 
 /// Calls `send` with the status for the current connection state, Device
-/// info and App update progress and for each change of any of them, until
+/// info and App update progress and for each change of it, until
 /// `send` returns false, `gone` completes or the connection is gone.
 async fn stream_status(
     mut watch: StatusWatch,
@@ -198,16 +239,19 @@ async fn stream_status(
     gone: impl Future<Output = ()>,
 ) {
     let mut gone = pin!(gone);
+    let mut last = None;
     loop {
         let current = *watch.state.borrow_and_update();
         let info = watch.device.borrow_and_update().clone();
         let progress = *watch.app_update.borrow_and_update();
-        if !send(StatusView::from_connection(
-            current,
-            info.as_ref(),
-            progress,
-        )) {
-            return;
+        let status = StatusView::from_connection(current, info.as_ref(), progress);
+        // Much changes that the window does not show (the percentage of an
+        // App update, say): it hears of what it can show.
+        if last.as_ref() != Some(&status) {
+            last = Some(status.clone());
+            if !send(status) {
+                return;
+            }
         }
         tokio::select! {
             () = &mut gone => return,
@@ -272,6 +316,52 @@ mod tests {
             autostart_args(addr("192.168.7.2:7000"), addr("127.0.0.1:7000"), None),
             ["--device", "192.168.7.2:7000"]
         );
+    }
+
+    #[test]
+    fn an_argument_with_a_space_is_quoted_in_the_autostart_arguments() {
+        // The Run key holds one command line, `<exe> <arguments joined by
+        // spaces>`, which Windows splits again at the spaces outside quotes.
+        let args = autostart_args(
+            addr("127.0.0.1:7000"),
+            addr("127.0.0.1:7000"),
+            Some(Path::new(r"D:\my builds\device app.ttapp")),
+        );
+        assert_eq!(
+            args,
+            ["--device-app-package", r#""D:\my builds\device app.ttapp""#]
+        );
+    }
+
+    #[test]
+    fn a_relative_package_path_is_made_absolute_for_the_autostart_arguments() {
+        // Login starts the Tray app in another folder than this one.
+        let args = autostart_args(
+            addr("127.0.0.1:7000"),
+            addr("127.0.0.1:7000"),
+            Some(Path::new(r"builds\app.ttapp")),
+        );
+        let package = Path::new(&args[1]);
+        assert!(package.is_absolute(), "{package:?}");
+        assert!(package.ends_with(r"builds\app.ttapp"), "{package:?}");
+    }
+
+    #[test]
+    fn quoting_follows_the_rules_windows_splits_a_command_line_by() {
+        for (argument, quoted) in [
+            ("plain", "plain"),
+            ("", r#""""#),
+            ("two words", r#""two words""#),
+            ("tab\there", "\"tab\there\""),
+            (r#"say "hi""#, r#""say \"hi\"""#),
+            // Backslashes count only before a quote, and the closing one is
+            // such a quote.
+            (r"C:\my dir\", r#""C:\my dir\\""#),
+            (r"C:\my dir\file", r#""C:\my dir\file""#),
+            (r#"a\"b c"#, r#""a\\\"b c""#),
+        ] {
+            assert_eq!(quote_argument(argument), quoted, "{argument:?}");
+        }
     }
 
     #[tokio::test]
@@ -390,9 +480,45 @@ mod tests {
             *seen.borrow(),
             [
                 None,
-                Some("App update to 0.3.0 failed, kept 0.2.0".to_owned())
+                Some("App update to 0.3.0 failed (crashed), kept 0.2.0".to_owned())
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn status_skips_changes_that_leave_what_the_window_shows_as_it_is() {
+        use protocol::{Percent, SoftwareVersion};
+        let (_state_sender, state) = watch::channel(ConnectionState::Connected);
+        let (_device_sender, device) = watch::channel(None);
+        let (watch, progress) = watching(state, device);
+        let (_keep, gone) = oneshot::channel::<()>();
+        let seen = RefCell::new(0);
+        let streaming = stream_status(
+            watch,
+            |_| {
+                *seen.borrow_mut() += 1;
+                true
+            },
+            async {
+                gone.await.ok();
+            },
+        );
+        let changing = async {
+            let version = SoftwareVersion::new(0, 3, 0);
+            for percent in [0, 50, 100] {
+                tokio::task::yield_now().await;
+                progress.send_replace(AppUpdateProgress::Sending {
+                    version,
+                    percent: Percent::new(percent).unwrap(),
+                });
+            }
+            tokio::task::yield_now().await;
+            progress.send_replace(AppUpdateProgress::Done { version });
+            tokio::task::yield_now().await;
+            drop(progress);
+        };
+        tokio::join!(streaming, changing);
+        assert_eq!(*seen.borrow(), 1, "only the first status was new");
     }
 
     #[tokio::test]
