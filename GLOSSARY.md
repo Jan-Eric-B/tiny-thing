@@ -83,7 +83,7 @@ The first minute after an App update, in which the new Device app must connect t
 The copy of the Device app inside TinyThing OS (`/usr/lib/tinything/device-app`); it runs while no App update is installed and is the last step of a rollback.
 
 **OS update**:
-A Device update that writes a new TinyThing OS into the inactive Slot and switches to it on the next boot.
+A Device update that writes a new TinyThing OS into the inactive Slot and switches to it on the next boot. The Tray app sends one only while nothing has played for a second, and only a newer TinyThing OS than the Device runs (or the same version with another hash when named with `--os-package`), never one that fell back there before; when an App update is due too, the OS update goes first.
 
 **TinyThing OS**:
 The system image TinyThing ships for the Device, built on the community hardware support for the Car Thing.
