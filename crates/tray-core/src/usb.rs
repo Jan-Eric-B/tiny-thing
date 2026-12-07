@@ -56,6 +56,9 @@ pub enum CarThing {
     RecoveryMode,
     /// Running TinyThing's firmware.
     TinyThing,
+    /// A Linux USB gadget that has not reported its product string yet: a
+    /// TinyThing or other firmware, not known yet.
+    Undecided,
 }
 
 /// Which other firmware a Car Thing runs.
@@ -70,8 +73,9 @@ pub enum OldFirmware {
 }
 
 /// The Car Thing among `devices`, if one is there. With several, a Car Thing
-/// in recovery mode wins over a TinyThing, which wins over old firmware.
-/// A Linux gadget that has not reported its product string yet is not decided.
+/// in recovery mode wins over a TinyThing, which wins over old firmware,
+/// which wins over a Linux gadget that has not reported its product string
+/// yet ([`CarThing::Undecided`]).
 pub fn classify(devices: &[UsbDevice]) -> Option<CarThing> {
     let mut best: Option<CarThing> = None;
     for found in devices.iter().filter_map(identify) {
@@ -86,9 +90,10 @@ pub fn classify(devices: &[UsbDevice]) -> Option<CarThing> {
 /// plugged in.
 fn rank(car_thing: CarThing) -> u8 {
     match car_thing {
-        CarThing::RecoveryMode => 2,
-        CarThing::TinyThing => 1,
-        CarThing::OldFirmware(_) => 0,
+        CarThing::RecoveryMode => 3,
+        CarThing::TinyThing => 2,
+        CarThing::OldFirmware(_) => 1,
+        CarThing::Undecided => 0,
     }
 }
 
@@ -97,9 +102,10 @@ fn identify(device: &UsbDevice) -> Option<CarThing> {
         (0x1b8e, 0xc003) => Some(CarThing::RecoveryMode),
         (0x1d6b, 0x1014) => Some(CarThing::OldFirmware(OldFirmware::ThingLabs)),
         (0x18d1, 0x4e40) => Some(CarThing::OldFirmware(OldFirmware::AdbGadget)),
-        (0x1d6b, 0x0104) => match device.product.as_deref()? {
-            TINYTHING_PRODUCT => Some(CarThing::TinyThing),
-            _ => Some(CarThing::OldFirmware(OldFirmware::OtherLinux)),
+        (0x1d6b, 0x0104) => match device.product.as_deref() {
+            None => Some(CarThing::Undecided),
+            Some(TINYTHING_PRODUCT) => Some(CarThing::TinyThing),
+            Some(_) => Some(CarThing::OldFirmware(OldFirmware::OtherLinux)),
         },
         _ => None,
     }

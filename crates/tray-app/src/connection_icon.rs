@@ -1,6 +1,7 @@
 //! How the tray icon and its tooltip show the state of the connection to the
 //! Device. Pure, so it is tested without Tauri.
 
+use crate::guidance_words;
 use tray_core::app_update::AppUpdateProgress;
 use tray_core::guidance::GuidanceKind;
 use tray_core::{ConnectionState, LinkReason};
@@ -38,13 +39,10 @@ pub fn tooltip(state: ConnectionState, progress: AppUpdateProgress) -> String {
 /// if any. Toasts from a program that is not installed can be suppressed, so
 /// the tooltip is the channel that always shows it.
 pub fn with_guidance(tooltip: String, guidance: Option<GuidanceKind>) -> String {
-    let line = match guidance {
-        None => return tooltip,
-        Some(GuidanceKind::EnterRecoveryMode) => {
-            "Car Thing found: open Settings to put it into recovery mode"
-        }
-        Some(GuidanceKind::Flash) => "Car Thing in recovery mode: open Settings to flash it",
+    let Some(kind) = guidance else {
+        return tooltip;
     };
+    let line = guidance_words::tooltip_line(kind);
     format!(
         "{tooltip}
 {line}"

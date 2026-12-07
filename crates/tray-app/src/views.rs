@@ -1,6 +1,7 @@
 //! What the settings window sees: the data transfer objects of the Tauri
 //! commands. Pure, so they are tested without a window.
 
+use crate::guidance_words::{GuidanceView, not_seen_hint};
 use protocol::{BrightnessError, MinutesError, RefusedReason, RollbackReason};
 use serde::{Deserialize, Serialize};
 use tray_core::app_update::{AppUpdateProgress, UpdateFailure};
@@ -8,7 +9,7 @@ use tray_core::guidance::Guidance;
 use tray_core::settings::{
     Brightness, DeviceSettings, DimDelay, DimWhenIdle, ScreenOff, ScreenOffDelay,
 };
-use tray_core::usb::OldFirmware;
+use tray_core::usb::CarThing;
 use tray_core::{ConnectionState, DeviceInfo};
 
 /// The lowest Device brightness the settings window offers, in percent.
@@ -78,137 +79,11 @@ pub struct StatusView {
     /// What to do next about the Car Thing that is plugged in, when there is
     /// one that needs it.
     pub guidance: Option<GuidanceView>,
-    /// Shown while the computer sees no Car Thing at all and there is no
-    /// guidance: stock firmware is invisible on USB, so the way out is
-    /// recovery mode.
+    /// Shown while there is no link and the computer sees no Car Thing at
+    /// all: stock firmware is invisible on USB, so the way out is recovery
+    /// mode. Not while a TinyThing (or a Linux gadget not decided yet) is
+    /// plugged in: that one needs no Flash.
     pub not_seen_hint: Option<GuidanceView>,
-}
-
-/// Which step [`GuidanceView`] is at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum GuidanceKindView {
-    EnterRecoveryMode,
-    Flash,
-}
-
-/// One step of a guidance: what to do, and a command or address to copy for
-/// it, shown as text to select (there is no clipboard).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StepView {
-    pub text: String,
-    pub code: Option<String>,
-}
-
-/// The words of a guidance: a title, paragraphs before the numbered steps,
-/// the steps, and paragraphs after them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GuidanceView {
-    pub kind: GuidanceKindView,
-    pub title: String,
-    pub text: Vec<String>,
-    pub steps: Vec<StepView>,
-    pub notes: Vec<String>,
-}
-
-fn step(text: &str) -> StepView {
-    StepView {
-        text: text.to_owned(),
-        code: None,
-    }
-}
-
-fn step_with_code(text: &str, code: &str) -> StepView {
-    StepView {
-        text: text.to_owned(),
-        code: Some(code.to_owned()),
-    }
-}
-
-/// How to put a Car Thing into recovery mode, the state in which it takes a
-/// Flash.
-fn recovery_mode_steps() -> Vec<StepView> {
-    vec![
-        step("Unplug the Car Thing from the computer."),
-        step("Hold buttons 1 and 4 on the Car Thing and plug the cable in while you hold them."),
-        step("Let go after a few seconds. The screen stays dark in recovery mode; that is right."),
-        step("This window then shows how to flash it."),
-    ]
-}
-
-/// The hint for a Car Thing the computer does not see: a Car Thing with
-/// Spotify's stock firmware does not show up on USB at all.
-pub fn not_seen_hint() -> GuidanceView {
-    GuidanceView {
-        kind: GuidanceKindView::EnterRecoveryMode,
-        title: "Car Thing not seen?".to_owned(),
-        text: vec![
-            "A Car Thing with Spotify's stock firmware is invisible on USB, so TinyThing cannot tell it from no Car Thing at all. To set it up, put it into recovery mode:".to_owned(),
-        ],
-        steps: recovery_mode_steps(),
-        notes: Vec::new(),
-    }
-}
-
-impl From<&Guidance> for GuidanceView {
-    fn from(guidance: &Guidance) -> Self {
-        match guidance {
-            Guidance::EnterRecoveryMode { firmware } => Self {
-                kind: GuidanceKindView::EnterRecoveryMode,
-                title: "Put the Car Thing into recovery mode".to_owned(),
-                text: vec![
-                    format!("{}, not TinyThing OS.", firmware_words(*firmware)),
-                    "A Flash writes TinyThing OS to it, and only works while the Car Thing is in recovery mode.".to_owned(),
-                ],
-                steps: recovery_mode_steps(),
-                notes: Vec::new(),
-            },
-            Guidance::Flash {
-                flashthing_version: version,
-                flashthing_sha256: sha256,
-            } => Self {
-                kind: GuidanceKindView::Flash,
-                title: "Flash TinyThing OS".to_owned(),
-                text: vec![
-                    "The Car Thing is in recovery mode and ready for a Flash.".to_owned(),
-                    "A Flash replaces the Car Thing's stock firmware, which cannot be brought back to life. A Flash can always be repeated from recovery mode. Keeping a backup of the env partition first is optional; the README describes how.".to_owned(),
-                ],
-                steps: vec![
-                    step_with_code(
-                        &format!("Download flashthing-cli {version} for Windows:"),
-                        &format!("https://github.com/JoeyEamigh/flashthing/releases/download/v{version}/flashthing-cli-windows-x86_64.exe"),
-                    ),
-                    step_with_code(
-                        &format!("Check in PowerShell that its SHA-256 is {sha256}:"),
-                        r"Get-FileHash -Algorithm SHA256 .\flashthing-cli-windows-x86_64.exe",
-                    ),
-                    step("Once per computer, bind the WinUSB driver to the Car Thing with Zadig (zadig.akeo.ie): run it as administrator, choose Options > List All Devices, pick the entry with the USB ID 1B8E C003, choose WinUSB as the driver and click Replace Driver (or Install Driver)."),
-                    step_with_code(
-                        "Flash it in PowerShell, in the folder of the tool, while the Car Thing is still in recovery mode, with the TinyThing OS image zip in place of <image zip>. Do not touch the cable until it ends:",
-                        r".\flashthing-cli-windows-x86_64.exe <image zip>",
-                    ),
-                    step("It worked when the last line of its output is done! The tool exits with code 0 even when the Flash failed, so read that line (failed to flash device: ... means it failed)."),
-                    step("Unplug the Car Thing and plug it in again normally, without holding any button. It then connects by itself."),
-                ],
-                notes: vec![
-                    "If the tool stops with a device-not-found or access error after the Car Thing restarted, bind WinUSB to the new entry in Zadig the same way (List All Devices, an entry with USB ID 1B8E, or 1B8E C003 without WinUSB) and run the command again.".to_owned(),
-                ],
-            },
-        }
-    }
-}
-
-/// What the Car Thing runs, in the words of the guidance.
-fn firmware_words(firmware: OldFirmware) -> &'static str {
-    match firmware {
-        OldFirmware::ThingLabs => "This Car Thing runs Thing Labs (DeskThing) firmware",
-        OldFirmware::AdbGadget => {
-            "This Car Thing runs firmware with the ADB gadget of superbird-tool"
-        }
-        OldFirmware::OtherLinux => "This Car Thing runs other Linux firmware",
-    }
 }
 
 impl From<&DeviceInfo> for DeviceInfoView {
@@ -276,13 +151,14 @@ impl StatusView {
     /// The status while the connection is in `state`, the Device has
     /// reported `device` (`None` without a session: nothing is known then)
     /// and the App update is at `progress` (not shown without a link).
-    /// `guidance` is what the plugged-in Car Thing calls for; with none and
-    /// without a link the status hints at a Car Thing that is not seen.
+    /// `car_thing` is the plugged-in Car Thing, settled; the status carries
+    /// the guidance it calls for, and without one and without a link it hints
+    /// at a Car Thing that is not seen.
     pub fn from_connection(
         state: ConnectionState,
         device: Option<&DeviceInfo>,
         progress: AppUpdateProgress,
-        guidance: Option<&Guidance>,
+        car_thing: Option<CarThing>,
     ) -> Self {
         let mut device = device.map(DeviceInfoView::from).unwrap_or_default();
         if state != ConnectionState::NoLink {
@@ -291,8 +167,10 @@ impl StatusView {
         Self {
             connection: state.into(),
             device,
-            guidance: guidance.map(GuidanceView::from),
-            not_seen_hint: (state == ConnectionState::NoLink && guidance.is_none())
+            guidance: car_thing
+                .and_then(Guidance::for_car_thing)
+                .map(GuidanceView::from),
+            not_seen_hint: (state == ConnectionState::NoLink && car_thing.is_none())
                 .then(not_seen_hint),
         }
     }
@@ -429,7 +307,6 @@ mod tests {
     use protocol::{ProtocolVersion, RefusedReason, RollbackReason, SoftwareVersion};
     use tray_core::LinkReason;
     use tray_core::app_update::UpdateFailure;
-    use tray_core::usb::CarThing;
 
     fn with_brightness(percent: u8) -> SettingsView {
         SettingsView {
@@ -631,158 +508,21 @@ mod tests {
         assert_eq!(status.device.app_update, None);
     }
 
-    /// The words every piece of guidance is checked against: the pinned
-    /// flashthing-cli and the Car Thing's states as the user meets them.
-    const SHA256: &str = "9791ab9d1493dbc1e9376dc286a17cee929a6cd99dea0ed1515b16bc6c8f8e32";
-
-    fn flash_guidance() -> Guidance {
-        Guidance::for_car_thing(CarThing::RecoveryMode).unwrap()
-    }
-
-    fn old_firmware_guidance(firmware: OldFirmware) -> Guidance {
-        Guidance::for_car_thing(CarThing::OldFirmware(firmware)).unwrap()
-    }
-
-    /// Everything a view says, as one text.
-    fn all_words(view: &GuidanceView) -> String {
-        let mut words = vec![view.title.clone()];
-        words.extend(view.text.iter().cloned());
-        for step in &view.steps {
-            words.push(step.text.clone());
-            words.extend(step.code.clone());
-        }
-        words.extend(view.notes.iter().cloned());
-        words.join("\n")
-    }
-
     #[test]
-    fn old_firmware_guidance_tells_how_to_enter_recovery_mode() {
-        let view = GuidanceView::from(&old_firmware_guidance(OldFirmware::ThingLabs));
-        assert_eq!(view.kind, GuidanceKindView::EnterRecoveryMode);
-        let words = all_words(&view);
-        assert!(words.contains("recovery mode"), "{words}");
-        assert!(words.contains("buttons 1 and 4"), "{words}");
-        assert!(words.contains("dark"), "{words}");
-        assert!(view.steps.iter().all(|step| step.code.is_none()));
-    }
-
-    #[test]
-    fn each_old_firmware_is_named_in_its_own_words() {
-        let intro = |firmware| GuidanceView::from(&old_firmware_guidance(firmware)).text;
-        let thing_labs = intro(OldFirmware::ThingLabs);
-        let adb_gadget = intro(OldFirmware::AdbGadget);
-        let other = intro(OldFirmware::OtherLinux);
-        assert_ne!(thing_labs, adb_gadget);
-        assert_ne!(thing_labs, other);
-        assert_ne!(adb_gadget, other);
-        assert!(thing_labs[0].contains("Thing Labs"), "{thing_labs:?}");
-    }
-
-    #[test]
-    fn recovery_mode_guidance_gives_the_backup_note_and_the_flash_steps_for_windows() {
-        let view = GuidanceView::from(&flash_guidance());
-        assert_eq!(view.kind, GuidanceKindView::Flash);
-        let words = all_words(&view);
-        // The backup note: honest about what a Flash does.
-        assert!(words.contains("cannot be brought back to life"), "{words}");
-        assert!(words.contains("can always be repeated"), "{words}");
-        assert!(words.contains("optional"), "{words}");
-        assert!(words.contains("README"), "{words}");
-        // flashthing-cli for Windows, pinned and checkable.
-        assert!(words.contains("flashthing-cli 0.6.0"), "{words}");
-        let codes: Vec<&str> = view
-            .steps
-            .iter()
-            .filter_map(|step| step.code.as_deref())
-            .collect();
-        assert!(codes.contains(
-            &"https://github.com/JoeyEamigh/flashthing/releases/download/v0.6.0/flashthing-cli-windows-x86_64.exe"
-        ));
-        assert!(words.contains(SHA256), "{words}");
-        // The driver, once, with Zadig.
-        assert!(words.contains("Zadig"), "{words}");
-        assert!(words.contains("WinUSB"), "{words}");
-        assert!(words.contains("1B8E C003"), "{words}");
-        // The command, as text to select, and how to read the result.
-        assert!(codes.contains(&r".\flashthing-cli-windows-x86_64.exe <image zip>"));
-        assert!(words.contains("done!"), "{words}");
-        assert!(words.contains("exit"), "{words}");
-        assert!(words.contains("plug it in again"), "{words}");
-    }
-
-    #[test]
-    fn the_flash_steps_follow_the_version_and_hash_the_core_pins() {
-        let guidance = Guidance::Flash {
-            flashthing_version: "9.9.9",
-            flashthing_sha256: "abc",
-        };
-        let words = all_words(&GuidanceView::from(&guidance));
-        assert!(words.contains("flashthing-cli 9.9.9"), "{words}");
-        assert!(words.contains("/download/v9.9.9/"), "{words}");
-        assert!(words.contains("abc"), "{words}");
-        assert!(!words.contains(SHA256), "{words}");
-    }
-
-    #[test]
-    fn guidance_uses_the_glossary_term_recovery_mode_only() {
-        for guidance in [
-            old_firmware_guidance(OldFirmware::ThingLabs),
-            old_firmware_guidance(OldFirmware::AdbGadget),
-            old_firmware_guidance(OldFirmware::OtherLinux),
-            flash_guidance(),
-        ] {
-            let words = all_words(&GuidanceView::from(&guidance)).to_lowercase();
-            for avoided in ["usb mode", "burn mode", "maskrom"] {
-                assert!(!words.contains(avoided), "{avoided}: {words}");
-            }
-        }
-        let words = all_words(&not_seen_hint()).to_lowercase();
-        assert!(!words.contains("usb mode"), "{words}");
-    }
-
-    #[test]
-    fn the_hint_for_a_car_thing_not_seen_explains_stock_firmware_and_recovery_mode() {
-        let hint = not_seen_hint();
-        assert_eq!(hint.title, "Car Thing not seen?");
-        let words = all_words(&hint);
-        assert!(words.contains("stock firmware"), "{words}");
-        assert!(words.contains("buttons 1 and 4"), "{words}");
-    }
-
-    #[test]
-    fn guidance_serializes_in_camel_case() {
-        let json = serde_json::to_value(GuidanceView::from(&old_firmware_guidance(
-            OldFirmware::OtherLinux,
-        )))
-        .unwrap();
-        assert_eq!(json["kind"], "enterRecoveryMode");
-        assert!(json["title"].is_string());
-        assert!(json["text"].is_array());
-        assert!(json["steps"][0]["text"].is_string());
-        assert!(json["steps"][0]["code"].is_null());
-        assert!(json["notes"].is_array());
-        assert_eq!(
-            serde_json::to_value(GuidanceView::from(&flash_guidance())).unwrap()["kind"],
-            "flash"
-        );
-    }
-
-    #[test]
-    fn the_status_carries_the_guidance_there_is() {
-        let guidance = flash_guidance();
+    fn the_status_carries_the_guidance_the_car_thing_calls_for() {
         let status = StatusView::from_connection(
             ConnectionState::NoLink,
             None,
             AppUpdateProgress::Idle,
-            Some(&guidance),
+            Some(CarThing::RecoveryMode),
         );
-        assert_eq!(status.guidance, Some(GuidanceView::from(&guidance)));
+        assert_eq!(status.guidance, Some(GuidanceView::from(Guidance::Flash)));
         // Guidance is not the hint for a Car Thing that is not seen.
         assert_eq!(status.not_seen_hint, None);
     }
 
     #[test]
-    fn without_a_link_and_without_guidance_the_status_hints_at_a_car_thing_not_seen() {
+    fn without_a_link_and_without_a_car_thing_the_status_hints_at_one_not_seen() {
         let status = StatusView::from_connection(
             ConnectionState::NoLink,
             None,
@@ -791,6 +531,21 @@ mod tests {
         );
         assert_eq!(status.guidance, None);
         assert_eq!(status.not_seen_hint, Some(not_seen_hint()));
+    }
+
+    #[test]
+    fn a_tinything_without_a_link_gets_neither_guidance_nor_the_hint() {
+        // The hint would invite a Flash of a Device that needs none.
+        for car_thing in [CarThing::TinyThing, CarThing::Undecided] {
+            let status = StatusView::from_connection(
+                ConnectionState::NoLink,
+                None,
+                AppUpdateProgress::Idle,
+                Some(car_thing),
+            );
+            assert_eq!(status.guidance, None, "{car_thing:?}");
+            assert_eq!(status.not_seen_hint, None, "{car_thing:?}");
+        }
     }
 
     #[test]

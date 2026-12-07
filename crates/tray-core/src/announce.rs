@@ -5,6 +5,7 @@ mod fake;
 pub use fake::FakeNotifier;
 
 use crate::guidance::{Guidance, GuidanceKind};
+use crate::usb::CarThing;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -22,22 +23,30 @@ pub trait Notifier: Send + Sync + 'static {
     fn announce(&self, kind: GuidanceKind);
 }
 
-/// Announces guidance through a [`Notifier`]: once per change of its kind
-/// (nothing to something, or one kind to another), not again for the same
-/// kind within the [`QUIET_PERIOD`], and not when the guidance clears.
+/// Announces the guidance the settled Car Thing calls for
+/// ([`Guidance::for_car_thing`]) through a [`Notifier`]: once per change of
+/// its kind (nothing to something, or one kind to another), not again for
+/// the same kind within the [`QUIET_PERIOD`], and not when the guidance
+/// clears.
 ///
-/// Announces until it is dropped or the guidance source is gone.
+/// Announces until it is dropped or the Car Thing's source is gone.
 pub struct Announcer {
     task: JoinHandle<()>,
 }
 
 impl Announcer {
-    pub fn start(mut guidance: watch::Receiver<Option<Guidance>>, notifier: impl Notifier) -> Self {
+    pub fn start(
+        mut car_thing: watch::Receiver<Option<CarThing>>,
+        notifier: impl Notifier,
+    ) -> Self {
         let task = tokio::spawn(async move {
             let mut shown: Option<GuidanceKind> = None;
             let mut announced: HashMap<GuidanceKind, Instant> = HashMap::new();
             loop {
-                let now_shown = guidance.borrow_and_update().as_ref().map(Guidance::kind);
+                let now_shown = car_thing
+                    .borrow_and_update()
+                    .and_then(Guidance::for_car_thing)
+                    .map(|guidance| guidance.kind());
                 if now_shown != shown {
                     shown = now_shown;
                     if let Some(kind) = now_shown {
@@ -51,7 +60,7 @@ impl Announcer {
                         }
                     }
                 }
-                if guidance.changed().await.is_err() {
+                if car_thing.changed().await.is_err() {
                     break;
                 }
             }

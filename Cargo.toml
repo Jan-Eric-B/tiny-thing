@@ -39,9 +39,6 @@ image = { version = "0.25.10", default-features = false, features = ["bmp", "jpe
 libc = "0.2.191"
 # Maps the Device app's font files from the read-only OS image.
 memmap2 = "0.9.12"
-# Lists the USB devices and hears them come and go (tray-app, Windows: no driver
-# needed). `tokio` lets its blocking listing be awaited.
-nusb = { version = "0.2.9", features = ["tokio"] }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 qoi = "0.4.1"
 serde = { version = "1.0.229", features = ["derive"] }

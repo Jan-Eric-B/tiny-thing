@@ -70,7 +70,23 @@ mod classification {
 
     #[test]
     fn a_linux_gadget_without_a_product_string_is_not_decided_yet() {
-        assert_eq!(classify(&[UsbDevice::new(0x1d6b, 0x0104)]), None);
+        assert_eq!(
+            classify(&[UsbDevice::new(0x1d6b, 0x0104)]),
+            Some(CarThing::Undecided)
+        );
+    }
+
+    #[test]
+    fn any_decided_car_thing_wins_over_an_undecided_gadget() {
+        let undecided = UsbDevice::new(0x1d6b, 0x0104);
+        assert_eq!(
+            classify(&[undecided.clone(), thing_labs()]),
+            Some(CarThing::OldFirmware(OldFirmware::ThingLabs))
+        );
+        assert_eq!(
+            classify(&[tinything(), undecided]),
+            Some(CarThing::TinyThing)
+        );
     }
 
     #[test]
@@ -112,9 +128,7 @@ mod guidance {
     use super::*;
     use std::time::Duration;
     use tokio::sync::watch;
-    use tray_core::guidance::{
-        FLASHTHING_VERSION, FLASHTHING_WINDOWS_SHA256, Guidance, GuidanceWatch, SETTLE,
-    };
+    use tray_core::guidance::{Guidance, GuidanceWatch, SETTLE};
     use tray_core::usb::FakeUsbDevices;
 
     /// Lets the watching task see what changed, the clock still.
@@ -129,165 +143,238 @@ mod guidance {
         settle().await;
     }
 
-    fn flash() -> Guidance {
-        Guidance::Flash {
-            flashthing_version: FLASHTHING_VERSION,
-            flashthing_sha256: FLASHTHING_WINDOWS_SHA256,
-        }
+    fn recovery_mode_unplugged(usb: &FakeUsbDevices) {
+        usb.unplug(0x1b8e, 0xc003);
     }
 
-    fn enter_recovery_mode(firmware: OldFirmware) -> Guidance {
-        Guidance::EnterRecoveryMode { firmware }
+    /// The Car Thing the watch has settled on.
+    fn seen(car_thing: &watch::Receiver<Option<CarThing>>) -> Option<CarThing> {
+        *car_thing.borrow()
     }
 
-    fn shown(guidance: &watch::Receiver<Option<Guidance>>) -> Option<Guidance> {
-        guidance.borrow().clone()
+    /// The guidance the settled Car Thing calls for.
+    fn shown(car_thing: &watch::Receiver<Option<CarThing>>) -> Option<Guidance> {
+        seen(car_thing).and_then(Guidance::for_car_thing)
     }
 
     #[test]
-    fn the_flash_data_is_the_pinned_flashthing() {
-        assert_eq!(FLASHTHING_VERSION, "0.6.0");
+    fn the_settle_time_outlasts_a_reconnect_during_a_flash() {
+        // flashthing waits 5 s after resetting the Car Thing, and Windows
+        // takes its time to list it again.
+        assert!(SETTLE >= Duration::from_secs(10), "{SETTLE:?}");
+    }
+
+    #[test]
+    fn each_state_calls_for_its_guidance() {
         assert_eq!(
-            FLASHTHING_WINDOWS_SHA256,
-            "9791ab9d1493dbc1e9376dc286a17cee929a6cd99dea0ed1515b16bc6c8f8e32"
+            Guidance::for_car_thing(CarThing::RecoveryMode),
+            Some(Guidance::Flash)
         );
+        assert_eq!(
+            Guidance::for_car_thing(CarThing::OldFirmware(OldFirmware::AdbGadget)),
+            Some(Guidance::EnterRecoveryMode {
+                firmware: OldFirmware::AdbGadget
+            })
+        );
+        assert_eq!(Guidance::for_car_thing(CarThing::TinyThing), None);
+        assert_eq!(Guidance::for_car_thing(CarThing::Undecided), None);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn no_car_thing_gives_no_guidance() {
+    async fn no_car_thing_is_seen_without_one() {
         let usb = FakeUsbDevices::new();
-        let guidance = GuidanceWatch::start(&usb);
+        let watch = GuidanceWatch::start(&usb);
+        let car_thing = watch.car_thing();
         settle().await;
-        assert_eq!(shown(&guidance), None);
+        assert_eq!(seen(&car_thing), None);
         usb.plug(keyboard());
         settle().await;
-        assert_eq!(shown(&guidance), None);
+        assert_eq!(seen(&car_thing), None);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_car_thing_already_plugged_in_at_the_start_gets_guidance() {
         let usb = FakeUsbDevices::new();
         usb.plug(recovery_mode());
-        let guidance = GuidanceWatch::start(&usb);
+        let watch = GuidanceWatch::start(&usb);
         settle().await;
-        assert_eq!(shown(&guidance), Some(flash()));
+        assert_eq!(shown(&watch.car_thing()), Some(Guidance::Flash));
     }
 
     #[tokio::test(start_paused = true)]
     async fn old_firmware_leads_to_entering_recovery_mode() {
         let usb = FakeUsbDevices::new();
-        let guidance = GuidanceWatch::start(&usb);
+        let watch = GuidanceWatch::start(&usb);
         usb.plug(thing_labs());
         settle().await;
         assert_eq!(
-            shown(&guidance),
-            Some(enter_recovery_mode(OldFirmware::ThingLabs))
+            shown(&watch.car_thing()),
+            Some(Guidance::EnterRecoveryMode {
+                firmware: OldFirmware::ThingLabs
+            })
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn recovery_mode_leads_to_the_flash() {
         let usb = FakeUsbDevices::new();
-        let guidance = GuidanceWatch::start(&usb);
+        let watch = GuidanceWatch::start(&usb);
         usb.plug(recovery_mode());
         settle().await;
-        assert_eq!(shown(&guidance), Some(flash()));
+        assert_eq!(shown(&watch.car_thing()), Some(Guidance::Flash));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_tinything_needs_no_guidance() {
+    async fn a_tinything_is_seen_and_needs_no_guidance() {
         let usb = FakeUsbDevices::new();
-        let guidance = GuidanceWatch::start(&usb);
+        let watch = GuidanceWatch::start(&usb);
+        let car_thing = watch.car_thing();
         usb.plug(tinything());
-        advance(SETTLE * 2).await;
-        assert_eq!(shown(&guidance), None);
+        settle().await;
+        assert_eq!(seen(&car_thing), Some(CarThing::TinyThing));
+        assert_eq!(shown(&car_thing), None);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_linux_gadget_without_a_product_gives_no_guidance_until_it_has_one() {
+    async fn a_tinything_after_a_flash_clears_the_guidance_at_once() {
         let usb = FakeUsbDevices::new();
-        let guidance = GuidanceWatch::start(&usb);
+        let watch = GuidanceWatch::start(&usb);
+        let car_thing = watch.car_thing();
+        usb.plug(recovery_mode());
+        settle().await;
+        // The Flash is done and the Car Thing starts TinyThing OS.
+        usb.set(vec![tinything()]);
+        settle().await;
+        assert_eq!(seen(&car_thing), Some(CarThing::TinyThing));
+        assert_eq!(shown(&car_thing), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_linux_gadget_without_a_product_is_seen_but_gets_no_guidance_until_it_has_one() {
+        let usb = FakeUsbDevices::new();
+        let watch = GuidanceWatch::start(&usb);
+        let car_thing = watch.car_thing();
         usb.plug(UsbDevice::new(0x1d6b, 0x0104));
         settle().await;
-        assert_eq!(shown(&guidance), None);
+        assert_eq!(seen(&car_thing), Some(CarThing::Undecided));
+        assert_eq!(shown(&car_thing), None);
         usb.set(vec![other_linux()]);
         settle().await;
         assert_eq!(
-            shown(&guidance),
-            Some(enter_recovery_mode(OldFirmware::OtherLinux))
+            shown(&car_thing),
+            Some(Guidance::EnterRecoveryMode {
+                firmware: OldFirmware::OtherLinux
+            })
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn switching_states_while_the_guidance_is_open_updates_it_at_once() {
         let usb = FakeUsbDevices::new();
-        let guidance = GuidanceWatch::start(&usb);
+        let watch = GuidanceWatch::start(&usb);
+        let car_thing = watch.car_thing();
         usb.plug(thing_labs());
         settle().await;
         // The user puts the Car Thing into recovery mode: it reappears as
         // another device.
         usb.set(vec![recovery_mode()]);
         settle().await;
-        assert_eq!(shown(&guidance), Some(flash()));
+        assert_eq!(shown(&car_thing), Some(Guidance::Flash));
         // The settle time of the old identity must not clear it later.
         advance(SETTLE * 2).await;
-        assert_eq!(shown(&guidance), Some(flash()));
+        assert_eq!(shown(&car_thing), Some(Guidance::Flash));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn guidance_clears_only_after_the_settle_time() {
+    async fn a_car_thing_is_forgotten_only_after_the_settle_time() {
         let usb = FakeUsbDevices::new();
-        let guidance = GuidanceWatch::start(&usb);
+        let watch = GuidanceWatch::start(&usb);
+        let car_thing = watch.car_thing();
         usb.plug(recovery_mode());
         settle().await;
-        usb.unplug(0x1b8e, 0xc003);
+        recovery_mode_unplugged(&usb);
         settle().await;
-        assert_eq!(shown(&guidance), Some(flash()));
+        assert_eq!(seen(&car_thing), Some(CarThing::RecoveryMode));
         advance(SETTLE - Duration::from_millis(100)).await;
-        assert_eq!(shown(&guidance), Some(flash()));
+        assert_eq!(seen(&car_thing), Some(CarThing::RecoveryMode));
         advance(Duration::from_millis(200)).await;
-        assert_eq!(shown(&guidance), None);
+        assert_eq!(seen(&car_thing), None);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_reconnect_inside_the_settle_time_keeps_the_guidance() {
+    async fn an_unplugged_tinything_is_forgotten_after_the_settle_time_too() {
         let usb = FakeUsbDevices::new();
-        let mut guidance = GuidanceWatch::start(&usb);
+        let watch = GuidanceWatch::start(&usb);
+        let car_thing = watch.car_thing();
+        usb.plug(tinything());
+        settle().await;
+        usb.unplug(0x1d6b, 0x0104);
+        settle().await;
+        advance(SETTLE - Duration::from_millis(100)).await;
+        assert_eq!(seen(&car_thing), Some(CarThing::TinyThing));
+        advance(Duration::from_millis(200)).await;
+        assert_eq!(seen(&car_thing), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnects_during_a_flash_keep_the_guidance() {
+        let usb = FakeUsbDevices::new();
+        let watch = GuidanceWatch::start(&usb);
+        let mut car_thing = watch.car_thing();
         usb.plug(recovery_mode());
         settle().await;
-        guidance.borrow_and_update();
-        // The Flash makes the device reconnect, over and over.
-        for _ in 0..3 {
-            usb.unplug(0x1b8e, 0xc003);
+        car_thing.borrow_and_update();
+        // The Flash makes the Car Thing reconnect, over and over, each time
+        // after a gap of several seconds.
+        for gap in [6, 8, 7] {
+            recovery_mode_unplugged(&usb);
             settle().await;
-            advance(Duration::from_secs(2)).await;
-            assert_eq!(shown(&guidance), Some(flash()));
+            advance(Duration::from_secs(gap)).await;
+            assert_eq!(shown(&car_thing), Some(Guidance::Flash), "gap {gap} s");
             usb.plug(recovery_mode());
             settle().await;
         }
         advance(SETTLE * 2).await;
-        assert_eq!(shown(&guidance), Some(flash()));
-        assert!(!guidance.has_changed().unwrap());
+        assert_eq!(shown(&car_thing), Some(Guidance::Flash));
+        assert!(!car_thing.has_changed().unwrap());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_second_unplug_gets_its_own_settle_time() {
         let usb = FakeUsbDevices::new();
-        let guidance = GuidanceWatch::start(&usb);
+        let watch = GuidanceWatch::start(&usb);
+        let car_thing = watch.car_thing();
         usb.plug(recovery_mode());
         settle().await;
-        usb.unplug(0x1b8e, 0xc003);
+        recovery_mode_unplugged(&usb);
         settle().await;
-        advance(Duration::from_secs(2)).await;
+        advance(Duration::from_secs(8)).await;
         usb.plug(recovery_mode());
         settle().await;
-        usb.unplug(0x1b8e, 0xc003);
+        recovery_mode_unplugged(&usb);
         settle().await;
-        advance(Duration::from_secs(2)).await;
-        // Four seconds after the first unplug, two after the second.
-        assert_eq!(shown(&guidance), Some(flash()));
+        advance(SETTLE - Duration::from_secs(1)).await;
+        // Well past the settle time of the first unplug, inside the second's.
+        assert_eq!(shown(&car_thing), Some(Guidance::Flash));
         advance(Duration::from_millis(1_100)).await;
-        assert_eq!(shown(&guidance), None);
+        assert_eq!(shown(&car_thing), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_car_thing_stays_followable_while_the_watch_lives_even_when_its_source_ends() {
+        let usb = FakeUsbDevices::new();
+        usb.plug(recovery_mode());
+        let watch = GuidanceWatch::start(&usb);
+        let mut car_thing = watch.car_thing();
+        settle().await;
+        // The USB devices are no longer followed, so the watching task ends.
+        drop(usb);
+        advance(SETTLE * 2).await;
+        // Those who follow the Car Thing must not take that for the end.
+        assert_eq!(*car_thing.borrow_and_update(), Some(CarThing::RecoveryMode));
+        assert!(car_thing.has_changed().is_ok());
+        drop(watch);
+        assert!(car_thing.has_changed().is_err());
     }
 }
 
@@ -313,16 +400,19 @@ mod announcer {
         usb: FakeUsbDevices,
         notifier: FakeNotifier,
         announcer: Announcer,
+        _watch: GuidanceWatch,
     }
 
     fn setup() -> Setup {
         let usb = FakeUsbDevices::new();
         let notifier = FakeNotifier::new();
-        let announcer = Announcer::start(GuidanceWatch::start(&usb), notifier.clone());
+        let watch = GuidanceWatch::start(&usb);
+        let announcer = Announcer::start(watch.car_thing(), notifier.clone());
         Setup {
             usb,
             notifier,
             announcer,
+            _watch: watch,
         }
     }
 
@@ -332,12 +422,13 @@ mod announcer {
             usb,
             notifier,
             announcer: _announcer,
+            _watch,
         } = setup();
         settle().await;
         assert!(notifier.shown().is_empty());
         usb.plug(recovery_mode());
         settle().await;
-        assert_eq!(notifier.shown().len(), 1);
+        assert_eq!(notifier.shown(), [GuidanceKind::Flash]);
         advance(Duration::from_secs(1)).await;
         assert_eq!(notifier.shown().len(), 1);
     }
@@ -347,9 +438,10 @@ mod announcer {
         let usb = FakeUsbDevices::new();
         usb.plug(thing_labs());
         let notifier = FakeNotifier::new();
-        let _announcer = Announcer::start(GuidanceWatch::start(&usb), notifier.clone());
+        let watch = GuidanceWatch::start(&usb);
+        let _announcer = Announcer::start(watch.car_thing(), notifier.clone());
         settle().await;
-        assert_eq!(notifier.shown().len(), 1);
+        assert_eq!(notifier.shown(), [GuidanceKind::EnterRecoveryMode]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -358,9 +450,11 @@ mod announcer {
             usb,
             notifier,
             announcer: _announcer,
+            _watch,
         } = setup();
         usb.plug(tinything());
         usb.plug(keyboard());
+        usb.plug(UsbDevice::new(0x1d6b, 0x0104));
         advance(SETTLE * 2).await;
         assert!(notifier.shown().is_empty());
     }
@@ -371,6 +465,7 @@ mod announcer {
             usb,
             notifier,
             announcer: _announcer,
+            _watch,
         } = setup();
         usb.plug(thing_labs());
         settle().await;
@@ -388,6 +483,7 @@ mod announcer {
             usb,
             notifier,
             announcer: _announcer,
+            _watch,
         } = setup();
         usb.plug(thing_labs());
         settle().await;
@@ -402,6 +498,7 @@ mod announcer {
             usb,
             notifier,
             announcer: _announcer,
+            _watch,
         } = setup();
         usb.plug(recovery_mode());
         settle().await;
@@ -417,6 +514,7 @@ mod announcer {
             usb,
             notifier,
             announcer: _announcer,
+            _watch,
         } = setup();
         usb.plug(recovery_mode());
         settle().await;
@@ -434,6 +532,7 @@ mod announcer {
             usb,
             notifier,
             announcer: _announcer,
+            _watch,
         } = setup();
         usb.plug(recovery_mode());
         settle().await;
@@ -451,6 +550,7 @@ mod announcer {
             usb,
             notifier,
             announcer: _announcer,
+            _watch,
         } = setup();
         usb.plug(thing_labs());
         settle().await;
@@ -467,11 +567,16 @@ mod announcer {
             usb,
             notifier,
             announcer,
+            _watch,
         } = setup();
-        drop(announcer);
-        usb.plug(recovery_mode());
+        usb.plug(thing_labs());
         settle().await;
-        assert!(notifier.shown().is_empty());
+        assert_eq!(notifier.shown().len(), 1);
+        drop(announcer);
+        // Another kind would be announced at once by a live Announcer.
+        usb.set(vec![recovery_mode()]);
+        settle().await;
+        assert_eq!(notifier.shown().len(), 1);
     }
 }
 

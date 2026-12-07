@@ -21,8 +21,9 @@ use tauri::{App, AppHandle, Manager, RunEvent};
 use tokio::sync::{oneshot, watch};
 use tray_core::announce::Announcer;
 use tray_core::app_update::AppUpdateProgress;
-use tray_core::guidance::{Guidance, GuidanceWatch};
+use tray_core::guidance::{Guidance, GuidanceKind, GuidanceWatch};
 use tray_core::settings::SettingsFile;
+use tray_core::usb::CarThing;
 use tray_core::{Connection, ConnectionState};
 
 const SETTINGS: &str = "settings";
@@ -95,7 +96,7 @@ pub fn run(
         state: state.clone(),
         device: connection.device_info(),
         app_update: app_update.clone(),
-        guidance: first_setup.guidance.clone(),
+        car_thing: first_setup.watch.car_thing(),
     });
     app.manage(DiagnosticsSource {
         device: connection.log_requester(),
@@ -112,7 +113,7 @@ pub fn run(
     let showing_state = async_runtime::spawn(show_state(
         state,
         app_update,
-        first_setup.guidance.clone(),
+        first_setup.watch.car_thing(),
         tray_icon.clone(),
         app_icon.clone(),
     ));
@@ -148,10 +149,11 @@ pub fn run(
 }
 
 /// What follows the USB devices for a Car Thing that needs first setup:
-/// the guidance it calls for, and the announcing of it by notification. The
-/// words are the Tray app's ([`crate::views`], [`TauriNotifier`]).
+/// the Car Thing, settled, and the announcing of the guidance it calls for
+/// by notification. The words are the Tray app's ([`crate::guidance_words`]).
+/// Dropping it stops all of it.
 struct FirstSetup {
-    guidance: watch::Receiver<Option<Guidance>>,
+    watch: GuidanceWatch,
     _announcer: Announcer,
     _usb: WindowsUsbDevices,
 }
@@ -161,10 +163,10 @@ impl FirstSetup {
         // The watching tasks are spawned inside the runtime.
         async_runtime::block_on(async {
             let usb = WindowsUsbDevices::start();
-            let guidance = GuidanceWatch::start(&usb);
-            let announcer = Announcer::start(guidance.clone(), TauriNotifier::new(app.clone()));
+            let watch = GuidanceWatch::start(&usb);
+            let announcer = Announcer::start(watch.car_thing(), TauriNotifier::new(app.clone()));
             Self {
-                guidance,
+                watch,
                 _announcer: announcer,
                 _usb: usb,
             }
@@ -215,36 +217,67 @@ fn state_icon(app_icon: &Image<'_>, state: ConnectionState) -> Image<'static> {
 /// how far an App update has got and the guidance a Car Thing calls for in
 /// the tooltip, until the connection is gone.
 async fn show_state(
-    mut state: watch::Receiver<ConnectionState>,
-    mut app_update: watch::Receiver<AppUpdateProgress>,
-    mut guidance: watch::Receiver<Option<Guidance>>,
+    state: watch::Receiver<ConnectionState>,
+    app_update: watch::Receiver<AppUpdateProgress>,
+    car_thing: watch::Receiver<Option<CarThing>>,
     tray_icon: TrayIcon,
     app_icon: Image<'static>,
 ) {
     let mut shown_icon = None;
+    follow_state(
+        state,
+        app_update,
+        car_thing,
+        |current, progress, guidance| {
+            // Only the connection changes the icon; the progress changes often.
+            if shown_icon != Some(current) {
+                shown_icon = Some(current);
+                if let Err(error) = tray_icon.set_icon(Some(state_icon(&app_icon, current))) {
+                    tracing::warn!(%error, "cannot show the connection state in the tray icon");
+                }
+            }
+            let tooltip = connection_icon::with_guidance(
+                connection_icon::tooltip(current, progress),
+                guidance,
+            );
+            if let Err(error) = tray_icon.set_tooltip(Some(tooltip)) {
+                tracing::warn!(%error, "cannot show the connection state in the tooltip");
+            }
+        },
+    )
+    .await;
+}
+
+/// Calls `show` with the connection state, the App update progress and the
+/// kind of guidance the plugged-in Car Thing calls for, at first and on each
+/// change of what they show, until the connection is gone. The Car Thing no longer
+/// being followed ends nothing: the rest goes on with the last one seen.
+async fn follow_state(
+    mut state: watch::Receiver<ConnectionState>,
+    mut app_update: watch::Receiver<AppUpdateProgress>,
+    mut car_thing: watch::Receiver<Option<CarThing>>,
+    mut show: impl FnMut(ConnectionState, AppUpdateProgress, Option<GuidanceKind>),
+) {
+    let mut car_thing_followed = true;
+    let mut last = None;
     loop {
         let current = *state.borrow_and_update();
         let progress = *app_update.borrow_and_update();
-        let guidance_kind = guidance.borrow_and_update().as_ref().map(Guidance::kind);
-        // Only the connection changes the icon; the progress changes often.
-        if shown_icon != Some(current) {
-            shown_icon = Some(current);
-            if let Err(error) = tray_icon.set_icon(Some(state_icon(&app_icon, current))) {
-                tracing::warn!(%error, "cannot show the connection state in the tray icon");
-            }
-        }
-        let tooltip = connection_icon::with_guidance(
-            connection_icon::tooltip(current, progress),
-            guidance_kind,
-        );
-        if let Err(error) = tray_icon.set_tooltip(Some(tooltip)) {
-            tracing::warn!(%error, "cannot show the connection state in the tooltip");
+        let guidance = car_thing
+            .borrow_and_update()
+            .and_then(Guidance::for_car_thing)
+            .map(|guidance| guidance.kind());
+        if last != Some((current, progress, guidance)) {
+            last = Some((current, progress, guidance));
+            show(current, progress, guidance);
         }
         let ended = tokio::select! {
             changed = state.changed() => changed.is_err(),
             changed = app_update.changed() => changed.is_err(),
-            // Ends with the USB watching too.
-            changed = guidance.changed() => changed.is_err(),
+            changed = car_thing.changed(), if car_thing_followed => {
+                car_thing_followed = changed.is_ok();
+                false
+            }
         };
         if ended {
             return;
@@ -281,5 +314,41 @@ async fn show_when_stopped(
     }
     if let Err(error) = tray_icon.set_tooltip(Some(connection_icon::stopped_tooltip(reason))) {
         tracing::warn!(%error, "cannot show why forwarding stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_state_is_still_shown_once_the_car_thing_is_no_longer_followed() {
+        let (state_sender, state) = watch::channel(ConnectionState::NoLink);
+        let (_progress, app_update) = watch::channel(AppUpdateProgress::Idle);
+        let (car_thing_sender, car_thing) = watch::channel(Some(CarThing::RecoveryMode));
+        let mut shown = Vec::new();
+        let following = follow_state(state, app_update, car_thing, |state, _, guidance| {
+            shown.push((state, guidance));
+        });
+        let changing = async {
+            tokio::task::yield_now().await;
+            drop(car_thing_sender);
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            state_sender.send_replace(ConnectionState::Connected);
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            drop(state_sender);
+        };
+        tokio::join!(following, changing);
+        assert_eq!(
+            shown,
+            [
+                (ConnectionState::NoLink, Some(GuidanceKind::Flash)),
+                (ConnectionState::Connected, Some(GuidanceKind::Flash)),
+            ]
+        );
     }
 }

@@ -15,10 +15,6 @@ publish.workspace = true
 # damaged one. Reading and sending it is the Tray core's.
 app-package.workspace = true
 clap.workspace = true
-futures-util.workspace = true
-# Lists the USB devices and hears them come and go, to tell the state of a
-# plugged-in Car Thing (no driver needed).
-nusb.workspace = true
 protocol.workspace = true
 serde.workspace = true
 tauri = { workspace = true, features = ["tray-icon"] }
@@ -38,9 +34,13 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tray-core.workspace = true
+# `Win32_Devices_*`: the USB devices the computer sees and hearing them come
+# and go (cfgmgr32), drivers or not.
 windows = { workspace = true, features = [
     "Media_Control",
     "Storage_Streams",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Media_Audio",
@@ -61,6 +61,8 @@ windows-future.workspace = true
 image.workspace = true
 serde_json.workspace = true
 test-support.workspace = true
+# Paused time for the USB follower's schedule.
+tokio = { workspace = true, features = ["test-util"] }
 
 # Not gated: build scripts run on the host, which can differ from the target,
 # so build.rs asks Cargo for the target instead (no Tauri system libraries

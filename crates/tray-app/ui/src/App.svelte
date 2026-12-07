@@ -159,25 +159,27 @@
 </script>
 
 {#snippet guide(guidance: Guidance, withTitle = true)}
-  {#if withTitle}
-    <h3>{guidance.title}</h3>
-  {/if}
-  {#each guidance.text as paragraph (paragraph)}
-    <p>{paragraph}</p>
-  {/each}
-  <ol>
-    {#each guidance.steps as step (step.text)}
-      <li>
-        {step.text}
-        {#if step.code}
-          <pre><code>{step.code}</code></pre>
-        {/if}
-      </li>
+  <div class="guide">
+    {#if withTitle}
+      <h3>{guidance.title}</h3>
+    {/if}
+    {#each guidance.text as paragraph, index (index)}
+      <p>{paragraph}</p>
     {/each}
-  </ol>
-  {#each guidance.notes as note (note)}
-    <p class="hint">{note}</p>
-  {/each}
+    <ol>
+      {#each guidance.steps as step, index (index)}
+        <li>
+          {step.text}
+          {#if step.code}
+            <pre><code>{step.code}</code></pre>
+          {/if}
+        </li>
+      {/each}
+    </ol>
+    {#each guidance.notes as note, index (index)}
+      <p>{note}</p>
+    {/each}
+  </div>
 {/snippet}
 
 <main>
@@ -421,23 +423,22 @@
     border: 2px solid Highlight;
     border-radius: 6px;
   }
-  h3 {
+  .guide h3 {
     font-size: 1rem;
     margin: 0 0 0.5rem;
   }
-  .first-setup p,
-  details p {
+  .guide p {
     margin: 0.5rem 0;
   }
-  ol {
+  .guide ol {
     margin: 0.5rem 0;
     padding-left: 1.4rem;
   }
-  li {
+  .guide li {
     margin: 0.4rem 0;
     overflow-wrap: anywhere;
   }
-  pre {
+  .guide pre {
     margin: 0.3rem 0 0;
     padding: 0.4rem 0.6rem;
     border: 1px solid GrayText;
@@ -446,13 +447,13 @@
     overflow-wrap: anywhere;
     user-select: all;
   }
-  code {
+  .guide code {
     font: 0.9em ui-monospace, 'Cascadia Mono', Consolas, monospace;
   }
-  details {
+  .not-seen {
     margin: 1rem 0 0;
   }
-  summary {
+  .not-seen summary {
     cursor: pointer;
     font-weight: 600;
   }
