@@ -1,0 +1,76 @@
+From ed50d621792254d9c9ae8c593836f92cc43f4022 Mon Sep 17 00:00:00 2001
+From: Jan-Eric-B <77332626+Jan-Eric-B@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 16:39:22 +0000
+Subject: [PATCH] drm/meson: clear osd1_enabled when the plane is disabled on a
+ bootloader handoff
+
+Patch 0004 (drm/meson: preserve display state across bootloader
+handoff) makes meson_plane_atomic_disable() point the OSD canvas at a
+zeroed fallback framebuffer and return early when bootloader_pipeline_up
+is set. The early return also skips the line mainline ends the function
+with, priv->viu.osd1_enabled = false.
+
+meson_crtc_atomic_flush() sets priv->viu.osd1_commit for the commit that
+carries the disable. At the next vsync meson_crtc_irq() sees
+osd1_enabled && osd1_commit and programs the OSD canvas again from
+priv->viu.osd1_addr, the address of the framebuffer that was just
+removed. That undoes the redirect within one frame, and the panel scans
+out the freed CMA pages (noise) until the next client commits its first
+frame. Every client exit shows it: a clean exit, a crash or a kill, for
+as long as nothing draws (for example while a crashing Device app is
+restarted for 60 seconds).
+
+Clear osd1_enabled in that branch, before touching the canvas so that no
+vsync can run in between, and point osd1_addr, osd1_stride and
+osd1_height at the fallback framebuffer too, so nothing programs a stale
+canvas while the plane is off. meson_plane_atomic_update() sets all four
+again on the next client first frame. meson_plane->enabled stays true,
+as patch 0004 intends.
+
+Applies on top of meta-superbird patches 0004 and 0017 (meson_plane.c).
+
+Upstream-Status: Inappropriate [fixes a downstream patch]
+---
+ drivers/gpu/drm/meson/meson_plane.c | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/meson/meson_plane.c b/drivers/gpu/drm/meson/meson_plane.c
+index fa80f42..7731891 100644
+--- a/drivers/gpu/drm/meson/meson_plane.c
++++ b/drivers/gpu/drm/meson/meson_plane.c
+@@ -426,13 +426,34 @@ static void meson_plane_atomic_disable(struct drm_plane *plane,
+ 	 * framebuffer.
+ 	 */
+ 	if (priv->bootloader_pipeline_up) {
+-		if (priv->fallback_fb_addr)
++		/*
++		 * Skipping the rest of this function must not skip the line
++		 * every disable ends with: osd1_enabled = false. While it
++		 * stays true, the next vsync's meson_crtc_irq() sees
++		 * osd1_enabled && osd1_commit (meson_crtc_atomic_flush() sets
++		 * the commit for this very disable) and programs the OSD
++		 * canvas again from osd1_addr, the framebuffer just removed
++		 * and freed, which undoes the redirect below within one
++		 * frame. Clear it first, so no vsync can run in between, and
++		 * point osd1_addr, osd1_stride and osd1_height at the
++		 * fallback as well, so nothing programs a stale canvas
++		 * while the plane is off. atomic_update sets them (and
++		 * osd1_enabled) again on the next client's first frame.
++		 */
++		priv->viu.osd1_enabled = false;
++
++		if (priv->fallback_fb_addr) {
++			priv->viu.osd1_addr = priv->fallback_fb_addr;
++			priv->viu.osd1_stride = priv->fallback_fb_stride;
++			priv->viu.osd1_height = priv->fallback_fb_height;
++
+ 			meson_canvas_config(priv->canvas, priv->canvas_id_osd1,
+ 					    priv->fallback_fb_addr,
+ 					    priv->fallback_fb_stride,
+ 					    priv->fallback_fb_height,
+ 					    MESON_CANVAS_WRAP_NONE,
+ 					    MESON_CANVAS_BLKMODE_LINEAR, 0);
++		}
+ 		return;
+ 	}
+ 
