@@ -68,12 +68,12 @@ A Device update that replaces only the Device app.
 One file holding a Device app build and an Ed25519 signature over its manifest (version, target, local protocol version, payload length and SHA-256). A Device takes it only when the signing key is one it trusts.
 _Avoid_: Bundle, image (for this file), update file
 
-**App update key**:
-The Ed25519 key pair that signs App update packages. The dev key is in the repo and only dev images trust it; release images must not trust it. The release key is kept outside the repo.
-_Avoid_: Release key (for the dev key), certificate
+**Device update key**:
+The Ed25519 key pair that signs App update packages and OS update packages alike (one key for both kinds, ADR-0011). The dev key is in the repo (`keys/dev/device-update.*`) and only dev images trust it; release images must not trust it. The release key is kept outside the repo.
+_Avoid_: App update key, Release key (for the dev key), certificate
 
 **OS update package**:
-One file (`.ttos`) holding a TinyThing OS build (the boot and root images of one Slot) and an Ed25519 signature over its manifest (version, hardware, each image's length and SHA-256), laid out like the App update package and signed with the same key (ADR-0011).
+One file (`.ttos`) holding a TinyThing OS build (the boot and root images of one Slot) and an Ed25519 signature over its manifest (version, hardware, each image's length and SHA-256), laid out like the App update package and signed with the same Device update key (ADR-0011). The OS it carries is known by the hash of its two image hashes.
 _Avoid_: SWUpdate package, image (for this file)
 
 **Trial**:

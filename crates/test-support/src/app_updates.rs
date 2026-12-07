@@ -35,7 +35,7 @@ use tokio::task::JoinHandle;
 /// otherwise.
 pub const BUILTIN_APP: &[u8] = b"the built-in Device app";
 
-/// The seed of the App update key the helper's Device daemon trusts.
+/// The seed of the Device update key the helper's Device daemon trusts.
 pub const TRUSTED_KEY_SEED: [u8; 32] = [7; 32];
 
 /// How a stand-in Device app behaves once started. Each one that connects
