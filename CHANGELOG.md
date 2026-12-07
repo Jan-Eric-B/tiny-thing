@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- TinyThing OS takes OS updates: the Device daemon runs with OS updates on and writes the boot environment, SWUpdate and the boot-time timer that marked every Slot good are gone, a trial guard reboots a TinyThing OS still on trial 10 minutes after boot, the kernel restarts 10 seconds after a panic (`panic=10`), and the boot partition of an OS update carries the boot logo. The first image with this must be Flashed.
 - The Device daemon keeps the booted Slot's boot tries fresh at every start, in place of the boot-time timer that marked every Slot good after a minute; a Slot on trial counts as good only once Confirmed. After an OS update, a Device app made for another Device daemon is replaced by the built-in one.
 - The Device always has the address 10.42.1.2 on its USB network, and the computer gets one of 10.42.1.3 to 10.42.1.6; until now the address depended on the Device's serial number. `tinything.local` still resolves.
 - The dev image shows no login prompt on the Device's screen, so button presses cannot reach one; the serial console stays.

@@ -1,7 +1,11 @@
 SUMMARY = "TinyThing OS runtime"
 DESCRIPTION = "meta-superbird's packagegroup-superbird-runtime without Bluetooth \
 (superbird-bluetooth, superbird-firmware, bluez5) and without audio \
-(superbird-audio, alsa-utils)."
+(superbird-audio, alsa-utils), and without SWUpdate (swupdate, swupdate-config, \
+ADR-0011) and superbird-slot-ok (the Device daemon keeps the booted Slot's tries \
+fresh and Confirms an OS trial itself, ticket 14). libubootenv-bin stays: the \
+Device daemon and the trial guard read and write the boot environment with \
+fw_printenv and fw_setenv."
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
 
@@ -23,11 +27,8 @@ RDEPENDS:${PN} = " \
     superbird-provision \
     superbird-fsck \
     superbird-factory-reset \
-    superbird-slot-ok \
     superbird-cpufreq-cap \
     opt-overlay \
-    swupdate \
-    swupdate-config \
     libubootenv-bin \
     zram \
     tzdata \

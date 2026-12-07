@@ -1,0 +1,11 @@
+[Unit]
+Description=Trial guard: 10 minutes after boot, end a TinyThing OS trial that was not Confirmed
+
+[Timer]
+# From boot, not from the last run: it fires once per boot. No Persistent=:
+# a missed run must not fire at the next boot's start.
+OnBootSec=10min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

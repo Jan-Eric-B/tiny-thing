@@ -17,6 +17,12 @@ Conflicts=superbird-als.service
 # ordering is already given, and stated here so it stays so.
 Wants=opt-overlay@tinything.service
 After=opt-overlay@tinything.service
+# OS updates read and write the boot environment (uboot.env on the env
+# partition, mounted at /mnt/uboot-env, see /etc/fw_env.config). Wants, not
+# Requires: without it the Device daemon still serves the Tray app and App
+# updates, and retries the boot environment until it is there.
+Wants=mnt-uboot\x2denv.mount
+After=mnt-uboot\x2denv.mount
 StartLimitIntervalSec=0
 
 [Service]
@@ -33,6 +39,16 @@ TimeoutStartSec=15s
 # restarted with systemctl, which the Device daemon may do as root (this unit
 # has no User= and no sandboxing). Crash reports go to the same folder as the
 # Device app's, so a rollback can name the newest of its reports.
+# OS updates (ticket 14, ADR-0011): --os-updates names the folder of the
+# update history on the data partition (both Slots share it; the Device daemon
+# creates it), and the same keys in --update-keys sign OS updates. The Device
+# daemon finds the rest itself: the Slot's partitions at
+# /dev/disk/by-partlabel/{boot,root}_{a,b}, the booted Slot from
+# superbird.slot= in /proc/cmdline, the boot environment through
+# /usr/bin/fw_printenv and fw_setenv (/etc/fw_env.config, the env partition
+# mounted at /mnt/uboot-env). It writes those and runs `systemctl reboot` as
+# root, which this unit is (no User= and no sandboxing: a User=, a read-only
+# /dev or /usr, ProtectSystem= or PrivateDevices= here would break OS updates).
 ExecStart=/usr/bin/device-daemon \
     --tray-interface uncm0 \
     --backlight /sys/class/backlight/backlight \
@@ -40,7 +56,9 @@ ExecStart=/usr/bin/device-daemon \
     --app-dir /opt/tinything \
     --builtin-app /usr/lib/tinything/device-app \
     --update-keys /usr/share/tinything/update-keys \
-    --app-supervisor systemd
+    --app-supervisor systemd \
+    --os-updates /var/lib/tinything/os \
+    --rebooter systemd
 Restart=always
 RestartSec=2
 

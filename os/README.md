@@ -166,13 +166,31 @@ In the image:
 | Device update keys | `/usr/share/tinything/update-keys/dev-device-update.pub`, the dev key from `keys/dev/` (recipe `tinything-update-keys-dev`, installed by the dev image only). The Device daemon (`--update-keys`) trusts every `*.pub` there, whatever its name, and refuses App and OS updates signed by another key. The dev key's secret half is in the repository: a release image (ticket 15) must not install this recipe and must ship its own key in the same folder |
 | Crash reports | `/var/lib/tinything/crashes`, on the data partition (kept across reboots) |
 
-The Device daemon runs with `--app-dir /opt/tinything --builtin-app /usr/lib/tinything/device-app --update-keys /usr/share/tinything/update-keys --app-supervisor systemd`; it restarts the Device app after an App update with `systemctl` (it runs as root, so no polkit rule is needed). Both programs write their Crash reports to `/var/lib/tinything/crashes`.
+The Device daemon runs with `--app-dir /opt/tinything --builtin-app /usr/lib/tinything/device-app --update-keys /usr/share/tinything/update-keys --app-supervisor systemd --os-updates /var/lib/tinything/os --rebooter systemd`; it restarts the Device app after an App update with `systemctl` (it runs as root, so no polkit rule is needed). Both programs write their Crash reports to `/var/lib/tinything/crashes`.
 
 Both units restart their program whenever it ends (`Restart=always`, no start limit) and whenever it hangs: they are `Type=notify` with `WatchdogSec=10s`, and each program sends `WATCHDOG=1` every 5 seconds from its own loop. systemd feeds the hardware watchdog (`RuntimeWatchdogSec=30s`), so a whole-system hang resets the Device. The Device daemon starts after the USB gadget and `systemd-backlight`, so its Backlight wins over the restored one, and conflicts with `superbird-als`, which would also drive the backlight. The Device app waits for nothing but the app partition, so its first screen does not wait for the network or the Device daemon. The system journal is kept in RAM only (at most 4 MiB); these settings are in the `tinything-system-config` recipe. The rotation is `Environment=SLINT_KMS_ROTATION=90` in `tinything-app.service`; to try another on a running Device without a new image: `mkdir -p /var/lib/tinything && echo SLINT_KMS_ROTATION=270 > /var/lib/tinything/device-app.env && systemctl restart tinything-app` (delete the file to go back).
 
 ### App update packages
 
 `just app-package` (from `os/`) signs a built Device app into an App update package with the dev key: it takes `target/aarch64-unknown-linux-musl/release/device-app` and writes `target/app-update/device-app-<version>.ttapp` (the version is the workspace version, which the Device app reports). It runs the packer of `crates/app-package` on the machine it runs on; `just app-package 0.1.1 /path/to/device-app /path/to/out.ttapp ../keys/dev/device-update.key` takes every part explicitly. The Tray app sends the package to a Device whose installed Device app differs from it; a dev image trusts the dev key, a release image only the release key.
+
+### OS updates
+
+`just os-package <boot.vfat> <squashfs>` (from `os/`) signs the boot and root images of a built TinyThing OS into an OS update package (`target/os-update/tinything-os-<version>.ttos`, ADR-0011) with the dev key. The build leaves both in `~/tinything-build/build/tmp/deploy/images/superbird/`: `boot.vfat` (the boot partition's FAT image: `extlinux/Image`, `extlinux/meson-g12a-superbird.dtb`, `extlinux/extlinux.conf` and `logo.bmp`, from the `superbird-boot-vfat` recipe, which a bbappend adds `logo.bmp` to) and `tinything-dev-image-superbird.squashfs` (the root; the wic's `root_a` holds the same files, only the squashfs header's time stamp differs). The version defaults to the workspace version, which must equal `DISTRO_VERSION` in `tinything.conf` (the OS's `VERSION_ID`, plain `major.minor.patch`): `release-tool cut` sets both. A dev image trusts the dev key, a release image only the release key.
+
+What the Device daemon needs from the image for OS updates, and where it comes from:
+
+| What | Where |
+| --- | --- |
+| Kernel command line with `superbird.slot=<a or b>` and `root=PARTLABEL=root_<slot> ro` | `extlinux.conf` from `superbird-extlinux`; U-Boot fills in `${slot}`. The root is the Slot's squashfs mounted by the kernel at `/`, with no overlay on it (`/etc`, `/var` and the rest are separate mounts and bind mounts, `/` itself is read-only) |
+| `panic=10` | Appended to the APPEND line by `recipes-bsp/superbird-extlinux/superbird-extlinux.bbappend`: a kernel panic reboots after 10 seconds |
+| `/etc/os-release` `VERSION_ID` | `DISTRO_VERSION` from `tinything.conf`, plain `0.1.0` |
+| `/usr/bin/fw_printenv`, `/usr/bin/fw_setenv` (a link), `/etc/fw_env.config` | `libubootenv-bin` and `superbird-base-files`; the configuration points at `/mnt/uboot-env/uboot.env`, the env partition mounted by `fstab`. `tinything-daemon.service` waits for that mount (`Wants=` and `After=`) |
+| Writing the Slot's partitions, the boot environment, `systemctl reboot` | The Device daemon runs as root without sandboxing, so `/dev/disk/by-partlabel/{boot,root}_{a,b}`, `/mnt/uboot-env` and `systemctl` are open to it. Keep it so: a `User=`, `ProtectSystem=` or `PrivateDevices=` in the unit breaks OS updates |
+| `superbird-slot-ok`, SWUpdate | Not in the image: the Device daemon keeps the booted Slot's tries fresh at every start and Confirms an OS trial itself |
+| Trial guard | `tinything-trial-guard.timer` fires 10 minutes after boot and runs `/usr/libexec/tinything-trial-guard`, which reboots when `tt_trial` (from `fw_printenv`) names the booted Slot: the trial was not Confirmed, for instance because the Device daemon never ran. After three unconfirmed boots U-Boot goes back to the other Slot |
+
+An image with these changes must be Flashed: the Device on the old image has the old kernel command line and still runs `superbird-slot-ok`, which would count a Slot on trial as healthy, and an OS update can only replace the Slot that is not running, so neither the Device daemon nor these units can arrive by update for the first time.
 
 ### By hand
 

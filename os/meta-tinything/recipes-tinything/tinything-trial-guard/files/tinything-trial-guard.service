@@ -1,0 +1,7 @@
+[Unit]
+Description=Reboot a TinyThing OS trial that was not Confirmed in time
+Documentation=https://github.com/Jan-Eric-B/tiny-thing/blob/main/docs/adr/0011-own-signed-os-update-package.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/tinything-trial-guard

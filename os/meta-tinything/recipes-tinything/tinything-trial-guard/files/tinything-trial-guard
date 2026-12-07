@@ -1,0 +1,41 @@
+#!/bin/sh
+# Trial guard (ticket 14, ADR-0011). After an OS update the Device boots the
+# new Slot on trial: the boot environment says `tt_trial=<slot>`. The Device
+# daemon clears it (Confirm) once the Device app has run healthily, or gives up
+# and reboots. If the Device daemon itself never gets that far (it cannot start,
+# or hangs before it decides), nothing else would end the trial, so this runs
+# about 10 minutes after boot (tinything-trial-guard.timer) and reboots a
+# Device whose trial is still open. U-Boot counts every unconfirmed boot and
+# falls back to the other Slot after the third.
+#
+# It only ever reboots, and only when tt_trial names the booted Slot
+# (superbird.slot= on the kernel command line). A boot environment it cannot
+# read, or a command line without a Slot, leaves the Device as it is.
+set -u
+
+slot=
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        superbird.slot=*) slot=${arg#superbird.slot=} ;;
+    esac
+done
+case "$slot" in
+    a|b) ;;
+    *) echo "tinything-trial-guard: no Slot on the kernel command line, leaving it"; exit 0 ;;
+esac
+
+# An unset or empty tt_trial (no trial, or Confirmed) is not an error; a
+# missing boot environment is, and does not justify a reboot.
+if ! trial=$(/usr/bin/fw_printenv -n tt_trial 2>/dev/null); then
+    echo "tinything-trial-guard: tt_trial is not set or the boot environment cannot be read, leaving it"
+    exit 0
+fi
+
+if [ "$trial" = "$slot" ]; then
+    msg="tinything-trial-guard: Slot $slot is still on trial 10 minutes after boot, rebooting"
+    echo "$msg"
+    # The journal is in RAM; the kernel log reaches ramoops (pstore) as well.
+    echo "<3>$msg" > /dev/kmsg 2>/dev/null
+    exec systemctl reboot
+fi
+echo "tinything-trial-guard: Slot $slot is not on trial (tt_trial='$trial')"

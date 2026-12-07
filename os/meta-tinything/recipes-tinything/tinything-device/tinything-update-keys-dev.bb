@@ -21,6 +21,13 @@ do_configure[noexec] = "1"
 do_compile[noexec] = "1"
 
 do_install() {
+    # TODO (ticket 16 D1): the release public key does not exist yet, so the
+    # dev image trusts only the dev key. Once there is one release key pair,
+    # install its public half here too (for example as
+    # release-device-update.pub; the Device daemon trusts every *.pub in the
+    # folder) so that a dev image can also take a release-signed OS or App
+    # update, and ticket 15's release image installs only that file.
+    #
     # The Device daemon trusts every *.pub in the folder; the name says which
     # key this is.
     install -d ${D}${datadir}/tinything/update-keys

@@ -1,7 +1,7 @@
 SUMMARY = "TinyThing OS dev image"
 DESCRIPTION = "Mainline kernel, systemd, USB network (CDC-NCM) at 10.42.1.2, \
 SSH by key, and the Device daemon and Device app started by systemd. \
-App updates are accepted when signed with the dev key. \
+App updates and OS updates are accepted when signed with the dev key. \
 No browser, no compositor, no Bluetooth, no audio."
 LICENSE = "MIT"
 
@@ -25,6 +25,7 @@ IMAGE_INSTALL = " \
     tinything-system-config \
     tinything-device-daemon \
     tinything-device-app \
+    tinything-trial-guard \
     tinything-update-keys-dev \
 "
 
@@ -74,4 +75,7 @@ do_image_wic[depends] += " \
 "
 
 # U-Boot ships separately for boot0/boot1, not packed into the wic GPT.
-EXTRA_IMAGEDEPENDS += "superbird-uboot"
+# superbird-boot-vfat deploys boot.vfat, the boot partition's FAT image, which
+# `just os-package` signs into an OS update package together with the
+# squashfs (ADR-0011).
+EXTRA_IMAGEDEPENDS += "superbird-uboot superbird-boot-vfat"
