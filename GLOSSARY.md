@@ -89,6 +89,10 @@ _Avoid_: Firmware (for the whole image), ROM
 One of the two places on the Device that each hold a complete TinyThing OS. The Device boots one and keeps the other as fallback.
 _Avoid_: Partition (for the whole slot), A/B side
 
+**Boot environment**:
+U-Boot's variables in `uboot.env` on the Device's env partition. They decide which Slot boots and how many boots it has left, and hold the Device daemon's trial marker for an OS update. A Flash resets them.
+_Avoid_: U-Boot env (in prose), bootloader settings
+
 **Confirm**:
 Marking a freshly booted Slot as good once the Device app has run healthily for a while. An unconfirmed Slot is abandoned after three failed boots and the other Slot is used again.
 _Avoid_: Mark good, commit
