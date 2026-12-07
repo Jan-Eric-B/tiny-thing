@@ -16,3 +16,12 @@
 ## Comments
 
 - 2026-12-07, user during the ticket 13 hand checks: two Tray apps started by mistake took the connection from each other in turn.
+
+- 2026-12-07, built: `tauri-plugin-single-instance` 2.5.5 (newest 2.x older than two weeks, 2026-10-28; needs tauri ^2.12, Cargo.lock has 2.12.7; pinned with `=` because `single_instance.rs` looks for the plugin's mutex by its name, `<identifier>-sim`), registered first in `shell::run` (`crates/tray-app/src/single_instance.rs`). The plugin runs while Tauri builds the app, so a second start ends inside it (exit code 0) before the session, the logs and the tray icon start; it hands its arguments to the running app, whose callback calls `settings_window::open` (what the tray menu's Settings... item calls). A second start with `--device-app-package` or `--os-package` first prints on stderr that a Tray app already runs and ignores them (the plugin leaves no chance to print afterwards, so `warn_when_options_are_ignored` probes the plugin's mutex with `OpenMutexW` before it; the wording is `ignored_options_notice`, unit tested). `--device` and `--simulator` are ignored too but not named in the notice (ticket scope). `RollingLog`'s note is updated.
+
+  Self-update path: the plugin's mutex is released by the operating system when the process ends, however it ends (the updater's `std::process::exit`, or the installer killing the process). Tauri's NSIS template (2.7.0) kills a running app in the Install section (`CheckIfAppIsRunning`, then a 500 ms sleep) before it copies the new exe, and starts the new one only in `.onInstSuccess`, so the old process, and with it the mutex, is gone before the new Tray app starts. Not run end to end here (no signed update available); it follows from that order.
+
+  By hand (release build, `cargo build --release -p tray-app`, the Car Thing connected or not):
+  1. Start `target\release\tray-app.exe`, then start it again. `tasklist /fi "imagename eq tray-app.exe"` lists one process; the running app's Settings window opens (or comes to the front if open); there is still one tray icon and the Device connection (icon and tooltip) does not blink.
+  2. From PowerShell: `Start-Process target\release\tray-app.exe -ArgumentList '--device-app-package','nonexistent.ttapp' -RedirectStandardError err.txt -Wait`, then read err.txt: it says a Tray app already runs and ignores `--device-app-package`; the exit code is 0 and no second process remains.
+  3. Quit from the tray icon's menu, start again: it starts normally (the guard was let go).

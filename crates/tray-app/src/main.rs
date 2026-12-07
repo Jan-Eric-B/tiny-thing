@@ -34,6 +34,8 @@ mod settings_window;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
+mod single_instance;
+#[cfg(windows)]
 mod tauri_notifier;
 #[cfg(windows)]
 mod views;

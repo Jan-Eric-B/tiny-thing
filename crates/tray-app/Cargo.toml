@@ -59,6 +59,7 @@ windows = { workspace = true, features = [
     "Win32_Networking_WinSock",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_System_Variant",
 ] }
@@ -69,12 +70,21 @@ windows-future.workspace = true
 # when the release configuration configures it. Its rustls is held back in
 # Cargo.lock: 0.23.47 and 0.23.48 are newer than two weeks, so 0.23.46.
 tauri-plugin-updater = "2.14.1"
+# One Tray app at a time (ticket 27): a second start tells the running one to
+# open its settings window and ends. 2.5.5 is the newest 2.x older than two
+# weeks (2026-10-28; 3.0.0 is alpha only) and needs tauri ^2.12, as in
+# Cargo.lock. Registered before every other plugin. Pinned: `single_instance`
+# looks for the plugin's mutex by the name this version gives it.
+tauri-plugin-single-instance = "=2.5.5"
 
 [target.'cfg(windows)'.dev-dependencies]
 # Encodes the small images the tests hand around as Artwork.
 image.workspace = true
 serde_json.workspace = true
 test-support.workspace = true
+# `Win32_Security`: CreateMutexW, which stands in for the single-instance
+# plugin's mutex in a test.
+windows = { workspace = true, features = ["Win32_Security"] }
 # Paused time for the USB follower's schedule.
 tokio = { workspace = true, features = ["test-util"] }
 

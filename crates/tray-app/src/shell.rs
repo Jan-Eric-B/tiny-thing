@@ -11,7 +11,7 @@ use crate::self_update::{DeviceUpdates, SelfUpdate, tauri_updater};
 use crate::settings_store::SettingsStore;
 use crate::tauri_notifier::TauriNotifier;
 use crate::windows_usb::WindowsUsbDevices;
-use crate::{bundled_app, bundled_os, connection_icon, logging, settings_window};
+use crate::{bundled_app, bundled_os, connection_icon, logging, settings_window, single_instance};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -66,6 +66,10 @@ pub enum ShellError {
 /// `os_package` is the TinyThing OS package `--os-package` names (`None`: the
 /// one next to the executable, if there is one; without a package no OS
 /// update is sent).
+///
+/// One Tray app runs at a time ([`single_instance`]): when another one runs,
+/// this call does not return. The other one opens its settings window and this
+/// process ends, before the session, the logs and the tray icon start.
 pub fn run(
     device: SocketAddr,
     default_device: SocketAddr,
@@ -77,7 +81,16 @@ pub fn run(
         cfg!(debug_assertions),
         context.config().plugins.0.contains_key("updater"),
     );
-    let app = tauri_updater::with_plugin(tauri::Builder::default(), self_updating)
+    // Before the plugin ends a second start, which says nothing afterwards.
+    single_instance::warn_when_options_are_ignored(
+        &context.config().identifier,
+        device_app_package,
+        os_package,
+    );
+    // The single-instance plugin first: it ends a second start while it is
+    // set up, so no other plugin and nothing after it runs then.
+    let builder = tauri::Builder::default().plugin(single_instance::plugin());
+    let app = tauri_updater::with_plugin(builder, self_updating)
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .args(commands::autostart_args(

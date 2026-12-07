@@ -31,9 +31,9 @@ const LOG_FILE_EXTENSION: &str = "log";
 /// files.
 ///
 /// One process at a time: two Tray apps writing to the same folder would race
-/// each other's renames and could lose lines or files. Nothing prevents a
-/// second Tray app from starting yet (a single-instance guard is for a later
-/// ticket); the Device daemon keeps its logs in RAM and is not concerned.
+/// each other's renames and could lose lines or files. The Tray app sees to it
+/// (its single-instance guard ends a second start before the logs open); the
+/// Device daemon keeps its logs in RAM and is not concerned.
 #[derive(Debug, Clone)]
 pub struct RollingLog {
     files: Arc<Mutex<Files>>,
