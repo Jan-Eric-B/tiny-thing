@@ -4,21 +4,39 @@
 //! libubootenv's `fw_printenv` and `fw_setenv`.
 
 use crate::os_update::boot_vars::EnvWrites;
+use crate::subprocess::run_at_most;
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 /// The boot environment.
+///
+/// Both calls block, on the Device for as long as a `fw_*` tool runs (at
+/// most [`FW_TIMEOUT`] each): the runner calls them off the Device daemon's
+/// thread (`spawn_blocking`). The Device daemon runs on one thread and must
+/// tell systemd every 5 seconds that it is alive (the Watchdog stops it after
+/// 10 seconds of silence).
 pub trait BootEnv: Send + Sync + std::fmt::Debug {
-    /// Every variable and its value.
+    /// Every variable and its value. Fails while the boot environment is
+    /// damaged (on the Device there is no default for Linux to fall back on).
     fn read(&self) -> io::Result<BTreeMap<String, String>>;
 
     /// Sets every variable of `writes` (an empty value deletes it) in one
-    /// write of the boot environment: after a failure, or power lost
-    /// meanwhile, either all of them are set or none.
+    /// write of the boot environment. After a failure the variables may be
+    /// as before or as written; a power loss during the write can instead
+    /// leave the boot environment damaged (one `uboot.env` without a
+    /// redundant copy, rewritten in place), so that U-Boot boots its default
+    /// environment: Slot A, none of the Device daemon's variables. The steps
+    /// are made for that ([`steps`](super::steps)).
     fn write(&self, writes: &EnvWrites) -> io::Result<()>;
 }
+
+/// How long a `fw_printenv` or `fw_setenv` may take before it is killed and
+/// counts as failed: it reads or writes one small file, so only a stuck
+/// storage takes longer.
+pub const FW_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest `name=value` line a `fw_setenv` script may hold: libubootenv
 /// reads it with `fgets` into 2048 bytes and would split a longer one.
@@ -36,6 +54,7 @@ pub struct FwEnv {
     printenv: PathBuf,
     setenv: PathBuf,
     config: Option<PathBuf>,
+    timeout: Duration,
 }
 
 impl Default for FwEnv {
@@ -62,7 +81,14 @@ impl FwEnv {
             printenv: printenv.into(),
             setenv: setenv.into(),
             config,
+            timeout: FW_TIMEOUT,
         }
+    }
+
+    /// The same tools, killed after `timeout` instead of [`FW_TIMEOUT`].
+    #[cfg(all(test, target_os = "linux"))]
+    fn with_timeout(self, timeout: Duration) -> Self {
+        Self { timeout, ..self }
     }
 
     fn command(&self, program: &Path) -> Command {
@@ -86,7 +112,12 @@ impl FwEnv {
 
 impl BootEnv for FwEnv {
     fn read(&self) -> io::Result<BTreeMap<String, String>> {
-        let output = self.printenv_command().stdin(Stdio::null()).output()?;
+        let output = run_at_most(
+            &mut self.printenv_command(),
+            b"",
+            self.timeout,
+            "fw_printenv",
+        )?;
         if !output.status.success() {
             return Err(io::Error::other(format!(
                 "fw_printenv failed ({}): {}",
@@ -102,16 +133,12 @@ impl BootEnv for FwEnv {
             return Ok(());
         }
         let script = script(writes)?;
-        let mut child = self
-            .setenv_command()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(script.as_bytes())?;
-        }
-        let output = child.wait_with_output()?;
+        let output = run_at_most(
+            &mut self.setenv_command(),
+            script.as_bytes(),
+            self.timeout,
+            "fw_setenv",
+        )?;
         if !output.status.success() {
             return Err(io::Error::other(format!(
                 "fw_setenv failed ({}): {}",
@@ -303,6 +330,7 @@ mod tests {
 mod linux_tests {
     use super::*;
     use crate::os_update::boot_vars::{self, BootVars};
+    use crate::os_update::slots::Booted;
     use protocol::{PackageIdentity, Sha256Hash, Slot, SoftwareVersion};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -361,6 +389,25 @@ mod linux_tests {
     }
 
     #[test]
+    fn a_tool_that_hangs_is_killed_and_fails_the_read_or_write() {
+        let folder = TempFolder::new("fw-env-hangs");
+        let printenv = tool(&folder, "fw_printenv", "exec sleep 30");
+        let setenv = tool(&folder, "fw_setenv", "exec sleep 30");
+        let env =
+            FwEnv::with_programs(printenv, setenv, None).with_timeout(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+
+        assert_eq!(env.read().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            env.write(&EnvWrites::from([("a", "1")]))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
     fn the_script_reaches_fw_setenv_on_its_standard_input() {
         let folder = TempFolder::new("fw-env-script");
         let seen = folder.path().join("seen");
@@ -415,7 +462,11 @@ mod linux_tests {
 
         assert_eq!(env.read().unwrap()["bootcmd"], "ab_boot");
 
-        env.write(&boot_vars::switch_to(Slot::B, os)).unwrap();
+        env.write(&boot_vars::switch_to(
+            Booted::assume(Slot::A).inactive(),
+            os,
+        ))
+        .unwrap();
         let switched = env.read().unwrap();
         assert_eq!(BootVars(&switched).active(), Slot::B);
         assert_eq!(BootVars(&switched).trial(), Some(Slot::B));
@@ -423,7 +474,8 @@ mod linux_tests {
         assert_eq!(BootVars(&switched).tries(Slot::B), 3);
         assert_eq!(switched["slot_a_tries"], "2");
 
-        env.write(&boot_vars::confirm(Slot::B)).unwrap();
+        env.write(&boot_vars::confirm(Booted::assume(Slot::B)))
+            .unwrap();
         let confirmed = env.read().unwrap();
         assert!(!confirmed.contains_key("tt_trial"));
         assert_eq!(BootVars(&confirmed).os(Slot::B), Some(os));
@@ -432,6 +484,9 @@ mod linux_tests {
         // read nor written.
         fs::write(&file, vec![0; 0x10000]).unwrap();
         assert!(env.read().is_err());
-        assert!(env.write(&boot_vars::confirm(Slot::B)).is_err());
+        assert!(
+            env.write(&boot_vars::confirm(Booted::assume(Slot::B)))
+                .is_err()
+        );
     }
 }

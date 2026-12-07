@@ -43,7 +43,9 @@ mod backlight;
 mod logs;
 mod newest_connection;
 pub mod os_update;
+mod persisted;
 mod ram_log;
+mod subprocess;
 mod tray_link;
 
 pub use app_update::{

@@ -17,11 +17,12 @@
 //! the same relative path.
 
 use super::state::UpdateState;
+use crate::persisted::{sync_folder, write_replacing};
 use app_package::Manifest;
 use protocol::{PackageIdentity, Sha256Hash};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -405,23 +406,6 @@ fn remove_if_there(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Writes `bytes` to a temporary file beside `path`, syncs it and renames it
-/// over `path`.
-fn write_replacing(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".new");
-    let temporary = PathBuf::from(temporary);
-    let mut file = File::create(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, path)?;
-    match path.parent() {
-        Some(parent) => sync_folder(parent),
-        None => Ok(()),
-    }
-}
-
 #[cfg(unix)]
 fn read_link(path: &Path) -> io::Result<PathBuf> {
     fs::read_link(path)
@@ -445,11 +429,6 @@ fn is_executable(metadata: &fs::Metadata) -> bool {
     metadata.permissions().mode() & 0o111 != 0
 }
 
-#[cfg(unix)]
-fn sync_folder(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
-}
-
 #[cfg(not(unix))]
 fn read_link(path: &Path) -> io::Result<PathBuf> {
     Ok(PathBuf::from(fs::read_to_string(path)?.trim()))
@@ -470,11 +449,6 @@ fn make_executable(_path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn is_executable(_metadata: &fs::Metadata) -> bool {
     true
-}
-
-#[cfg(not(unix))]
-fn sync_folder(_path: &Path) -> io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]

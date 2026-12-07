@@ -3,22 +3,75 @@
 //! which both Slots share ([`OsHistory`]). Which Slot boots and which one is
 //! on trial is not here but in the boot environment
 //! ([`boot_vars`](super::boot_vars)), which U-Boot reads.
+//!
+//! Every step saves the history before it writes the boot environment
+//! ([`Change::apply`](super::steps::Change::apply)), so the history always
+//! knows at least as much as the boot environment.
 
-use protocol::{FallbackReason, OsUpdateState, PackageIdentity, Sha256Hash};
+use crate::persisted::{self, FormatError};
+use protocol::{FallbackReason, OsUpdateState, PackageIdentity, Sha256Hash, Slot};
 use serde::{Deserialize, Serialize};
 
-/// The first byte of the `state` file: the format of what follows. A later
-/// format gets the next number, and this one stays readable.
-const FORMAT: u8 = 1;
+/// The first byte of the `state` file: the format of what follows. Format 1
+/// kept the update channel's `OsUpdateState`; it never left a development
+/// Device and reads as unreadable. A later format gets the next number, and
+/// this one stays readable.
+const FORMAT: u8 = 2;
 
 /// What the Device daemon keeps about OS updates.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OsHistory {
     /// Where the last OS update has got to, reported while no other is under
     /// way.
-    pub(crate) outcome: OsUpdateState,
+    pub(crate) outcome: OsOutcome,
     /// TinyThing OS packages that fell back; refused from then on.
     pub(crate) failed: Vec<FailedOs>,
+}
+
+/// Where the last OS update has got to, with the Slot it was written into:
+/// that Slot holds its TinyThing OS until the next OS update writes it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum OsOutcome {
+    /// None yet (also after a history that could not be read).
+    #[default]
+    Idle,
+    /// `os` is written into `slot` and read back; the switch to it is under
+    /// way (saved before the boot environment names `slot`).
+    Switching { os: PackageIdentity, slot: Slot },
+    /// `slot` booted `os` on trial.
+    Trial { os: PackageIdentity, slot: Slot },
+    /// `os` in `slot` is Confirmed.
+    Confirmed { os: PackageIdentity, slot: Slot },
+    /// `os` in `slot` fell back for `reason`.
+    FellBack {
+        os: PackageIdentity,
+        slot: Slot,
+        reason: FallbackReason,
+    },
+}
+
+impl OsOutcome {
+    /// The last OS update's package and the Slot it was written into.
+    pub(crate) fn last(self) -> Option<(PackageIdentity, Slot)> {
+        match self {
+            Self::Idle => None,
+            Self::Switching { os, slot }
+            | Self::Trial { os, slot }
+            | Self::Confirmed { os, slot }
+            | Self::FellBack { os, slot, .. } => Some((os, slot)),
+        }
+    }
+
+    /// The outcome as the Device status reports it.
+    pub(crate) fn status(self) -> OsUpdateState {
+        match self {
+            Self::Idle => OsUpdateState::Idle,
+            Self::Switching { os, .. } => OsUpdateState::Installed { os },
+            Self::Trial { os, .. } => OsUpdateState::Trial { os },
+            Self::Confirmed { os, .. } => OsUpdateState::Confirmed { os },
+            Self::FellBack { os, reason, .. } => OsUpdateState::FellBack { os, reason },
+        }
+    }
 }
 
 /// A TinyThing OS package that fell back.
@@ -28,74 +81,97 @@ pub(crate) struct FailedOs {
     pub(crate) reason: FallbackReason,
 }
 
-/// A `state` file that is not one this Device daemon can read.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum HistoryError {
-    /// Empty, or a format this Device daemon does not know (`None`: empty).
-    #[error("an OS state of unknown format {0:?}")]
-    Format(Option<u8>),
-    /// The format byte is right, what follows is not.
-    #[error("a damaged OS state: {0}")]
-    Damaged(String),
-}
-
 impl OsHistory {
     pub(crate) fn failed_before(&self, sha256: Sha256Hash) -> bool {
         self.failed.iter().any(|failed| failed.os.sha256 == sha256)
     }
 
-    /// The OS update the outcome says is under way: written and switched to
-    /// (Installed), or booted and on trial.
-    pub(crate) fn in_flight(&self) -> Option<PackageIdentity> {
+    /// The package the last OS update wrote into `slot`, if it was `slot`.
+    pub(crate) fn last_in(&self, slot: Slot) -> Option<PackageIdentity> {
+        self.outcome
+            .last()
+            .filter(|&(_, last)| last == slot)
+            .map(|(os, _)| os)
+    }
+
+    /// The OS update under way, if the outcome says one is: switching to its
+    /// Slot, or booted on trial.
+    pub(crate) fn in_flight(&self) -> Option<(PackageIdentity, Slot)> {
         match self.outcome {
-            OsUpdateState::Installed { os } | OsUpdateState::Trial { os } => Some(os),
+            OsOutcome::Switching { os, slot } | OsOutcome::Trial { os, slot } => Some((os, slot)),
             _ => None,
         }
     }
 
-    /// `os` is written and switched to; the Device reboots into it.
+    /// `os` is written into `slot`, which the boot environment is about to
+    /// name.
     #[must_use]
-    pub(crate) fn installed(&self, os: PackageIdentity) -> Self {
-        self.with_outcome(OsUpdateState::Installed { os })
+    pub(crate) fn switching(&self, os: PackageIdentity, slot: Slot) -> Self {
+        self.with_outcome(OsOutcome::Switching { os, slot })
     }
 
-    /// The Device booted `os` on trial.
+    /// `slot` booted `os` on trial.
     #[must_use]
-    pub(crate) fn on_trial(&self, os: PackageIdentity) -> Self {
-        self.with_outcome(OsUpdateState::Trial { os })
+    pub(crate) fn on_trial(&self, os: PackageIdentity, slot: Slot) -> Self {
+        self.with_outcome(OsOutcome::Trial { os, slot })
     }
 
-    /// `os` is Confirmed: kept, and no longer counted as failed.
+    /// `os` in `slot` is Confirmed: kept, and no longer counted as failed.
     #[must_use]
-    pub(crate) fn confirmed(&self, os: PackageIdentity) -> Self {
-        let mut next = self.with_outcome(OsUpdateState::Confirmed { os });
+    pub(crate) fn confirmed(&self, os: PackageIdentity, slot: Slot) -> Self {
+        let mut next = self.with_outcome(OsOutcome::Confirmed { os, slot });
         next.failed.retain(|failed| failed.os.sha256 != os.sha256);
         next
     }
 
-    /// `os` fell back for `reason`; recorded as failed unless the boot
-    /// environment was reset (`os` was not judged).
+    /// `os` in `slot` fell back for `reason`; recorded as failed unless the
+    /// boot environment was reset (`os` was not judged).
     #[must_use]
-    pub(crate) fn fell_back(&self, os: PackageIdentity, reason: FallbackReason) -> Self {
-        let mut next = self.with_outcome(OsUpdateState::FellBack { os, reason });
+    pub(crate) fn fell_back(
+        &self,
+        os: PackageIdentity,
+        slot: Slot,
+        reason: FallbackReason,
+    ) -> Self {
+        let mut next = self.with_outcome(OsOutcome::FellBack { os, slot, reason });
         if reason != FallbackReason::BootEnvReset && !self.failed_before(os.sha256) {
             next.failed.push(FailedOs { os, reason });
         }
         next
     }
 
+    /// `os` in `slot` fell back: for the reason the outcome already gives,
+    /// else for `otherwise`. So a step cut short and taken again keeps the
+    /// reason it was first taken for.
+    #[must_use]
+    pub(crate) fn fell_back_or(
+        &self,
+        os: PackageIdentity,
+        slot: Slot,
+        otherwise: FallbackReason,
+    ) -> Self {
+        let reason = self.fell_back_for(os).unwrap_or(otherwise);
+        self.fell_back(os, slot, reason)
+    }
+
+    /// Nothing to report: the last OS update is no longer what runs.
+    #[must_use]
+    pub(crate) fn idle(&self) -> Self {
+        self.with_outcome(OsOutcome::Idle)
+    }
+
     /// The reason `os` fell back for, if the outcome already says it did.
     pub(crate) fn fell_back_for(&self, os: PackageIdentity) -> Option<FallbackReason> {
         match self.outcome {
-            OsUpdateState::FellBack { os: fell, reason } if fell.sha256 == os.sha256 => {
-                Some(reason)
-            }
+            OsOutcome::FellBack {
+                os: fell, reason, ..
+            } if fell.sha256 == os.sha256 => Some(reason),
             _ => None,
         }
     }
 
     #[must_use]
-    fn with_outcome(&self, outcome: OsUpdateState) -> Self {
+    fn with_outcome(&self, outcome: OsOutcome) -> Self {
         Self {
             outcome,
             ..self.clone()
@@ -104,26 +180,12 @@ impl OsHistory {
 
     /// The `state` file's bytes: [`FORMAT`], then the history (postcard).
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = vec![FORMAT];
-        // Plain data; postcard fails only on types it cannot encode.
-        bytes.extend(postcard::to_stdvec(self).unwrap_or_default());
-        bytes
+        persisted::encode(FORMAT, self)
     }
 
     /// Reads a `state` file's bytes.
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, HistoryError> {
-        match bytes.split_first() {
-            Some((&FORMAT, rest)) => match postcard::take_from_bytes::<Self>(rest) {
-                Ok((history, [])) => Ok(history),
-                Ok((_, extra)) => Err(HistoryError::Damaged(format!(
-                    "{} bytes after the OS state",
-                    extra.len()
-                ))),
-                Err(error) => Err(HistoryError::Damaged(error.to_string())),
-            },
-            Some((&format, _)) => Err(HistoryError::Format(Some(format))),
-            None => Err(HistoryError::Format(None)),
-        }
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
+        persisted::decode(FORMAT, bytes)
     }
 }
 
@@ -142,9 +204,9 @@ mod tests {
     #[test]
     fn a_fall_back_is_recorded_as_failed_once() {
         let history = OsHistory::default()
-            .installed(os(1))
-            .fell_back(os(1), FallbackReason::AppUnhealthy)
-            .fell_back(os(1), FallbackReason::NeverConfirmed);
+            .switching(os(1), Slot::B)
+            .fell_back(os(1), Slot::B, FallbackReason::AppUnhealthy)
+            .fell_back(os(1), Slot::B, FallbackReason::NeverConfirmed);
 
         assert_eq!(
             history.failed,
@@ -155,8 +217,30 @@ mod tests {
         );
         assert_eq!(
             history.outcome,
-            OsUpdateState::FellBack {
+            OsOutcome::FellBack {
                 os: os(1),
+                slot: Slot::B,
+                reason: FallbackReason::NeverConfirmed
+            }
+        );
+    }
+
+    #[test]
+    fn a_fall_back_taken_again_keeps_its_first_reason() {
+        let given_up = OsHistory::default().fell_back(os(1), Slot::A, FallbackReason::AppUnhealthy);
+
+        assert_eq!(
+            given_up.fell_back_or(os(1), Slot::A, FallbackReason::NeverConfirmed),
+            given_up
+        );
+        assert_eq!(
+            OsHistory::default()
+                .on_trial(os(1), Slot::A)
+                .fell_back_or(os(1), Slot::A, FallbackReason::NeverConfirmed)
+                .outcome,
+            OsOutcome::FellBack {
+                os: os(1),
+                slot: Slot::A,
                 reason: FallbackReason::NeverConfirmed
             }
         );
@@ -164,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_reset_boot_environment_is_not_counted_against_the_os() {
-        let history = OsHistory::default().fell_back(os(1), FallbackReason::BootEnvReset);
+        let history = OsHistory::default().fell_back(os(1), Slot::A, FallbackReason::BootEnvReset);
 
         assert!(!history.failed_before(os(1).sha256));
         assert_eq!(
@@ -176,35 +260,94 @@ mod tests {
     #[test]
     fn a_confirm_keeps_the_os_and_forgets_it_failed() {
         let history = OsHistory::default()
-            .fell_back(os(1), FallbackReason::AppUnhealthy)
-            .fell_back(os(2), FallbackReason::AppUnhealthy)
-            .on_trial(os(1))
-            .confirmed(os(1));
+            .fell_back(os(1), Slot::B, FallbackReason::AppUnhealthy)
+            .fell_back(os(2), Slot::B, FallbackReason::AppUnhealthy)
+            .on_trial(os(1), Slot::B)
+            .confirmed(os(1), Slot::B);
 
         assert!(!history.failed_before(os(1).sha256));
         assert!(history.failed_before(os(2).sha256));
-        assert_eq!(history.outcome, OsUpdateState::Confirmed { os: os(1) });
+        assert_eq!(
+            history.outcome,
+            OsOutcome::Confirmed {
+                os: os(1),
+                slot: Slot::B
+            }
+        );
         assert_eq!(history.in_flight(), None);
     }
 
     #[test]
-    fn installed_and_on_trial_are_in_flight() {
+    fn switching_and_on_trial_are_in_flight() {
         assert_eq!(
-            OsHistory::default().installed(os(1)).in_flight(),
-            Some(os(1))
+            OsHistory::default().switching(os(1), Slot::A).in_flight(),
+            Some((os(1), Slot::A))
         );
         assert_eq!(
-            OsHistory::default().on_trial(os(1)).in_flight(),
-            Some(os(1))
+            OsHistory::default().on_trial(os(1), Slot::B).in_flight(),
+            Some((os(1), Slot::B))
         );
         assert_eq!(OsHistory::default().in_flight(), None);
     }
 
     #[test]
+    fn the_last_update_names_its_slot_whatever_its_outcome() {
+        for history in [
+            OsHistory::default().switching(os(1), Slot::B),
+            OsHistory::default().on_trial(os(1), Slot::B),
+            OsHistory::default().confirmed(os(1), Slot::B),
+            OsHistory::default().fell_back(os(1), Slot::B, FallbackReason::NeverConfirmed),
+        ] {
+            assert_eq!(history.last_in(Slot::B), Some(os(1)), "{history:?}");
+            assert_eq!(history.last_in(Slot::A), None, "{history:?}");
+        }
+        assert_eq!(OsHistory::default().last_in(Slot::A), None);
+    }
+
+    #[test]
+    fn the_status_reports_a_switch_as_installed() {
+        let reason = FallbackReason::AppUnhealthy;
+        for (outcome, status) in [
+            (OsOutcome::Idle, OsUpdateState::Idle),
+            (
+                OsOutcome::Switching {
+                    os: os(1),
+                    slot: Slot::A,
+                },
+                OsUpdateState::Installed { os: os(1) },
+            ),
+            (
+                OsOutcome::Trial {
+                    os: os(1),
+                    slot: Slot::A,
+                },
+                OsUpdateState::Trial { os: os(1) },
+            ),
+            (
+                OsOutcome::Confirmed {
+                    os: os(1),
+                    slot: Slot::A,
+                },
+                OsUpdateState::Confirmed { os: os(1) },
+            ),
+            (
+                OsOutcome::FellBack {
+                    os: os(1),
+                    slot: Slot::A,
+                    reason,
+                },
+                OsUpdateState::FellBack { os: os(1), reason },
+            ),
+        ] {
+            assert_eq!(outcome.status(), status);
+        }
+    }
+
+    #[test]
     fn a_history_reads_back_as_written_and_starts_with_its_format() {
         let history = OsHistory::default()
-            .fell_back(os(1), FallbackReason::NeverConfirmed)
-            .installed(os(2));
+            .fell_back(os(1), Slot::B, FallbackReason::NeverConfirmed)
+            .switching(os(2), Slot::B);
 
         let bytes = history.to_bytes();
 
@@ -214,14 +357,15 @@ mod tests {
 
     #[test]
     fn a_damaged_or_foreign_history_is_unreadable() {
-        let bytes = OsHistory::default().installed(os(1)).to_bytes();
+        let bytes = OsHistory::default().switching(os(1), Slot::A).to_bytes();
 
         assert!(OsHistory::from_bytes(&bytes[..bytes.len() - 1]).is_err());
         assert!(OsHistory::from_bytes(&[bytes.as_slice(), &[0]].concat()).is_err());
-        assert_eq!(OsHistory::from_bytes(&[]), Err(HistoryError::Format(None)));
+        assert_eq!(OsHistory::from_bytes(&[]), Err(FormatError::Format(None)));
+        // Format 1 (the update channel's state, before the Slots were kept).
         assert_eq!(
-            OsHistory::from_bytes(&[2, 0, 0]),
-            Err(HistoryError::Format(Some(2)))
+            OsHistory::from_bytes(&[1, 0, 0]),
+            Err(FormatError::Format(Some(1)))
         );
     }
 }

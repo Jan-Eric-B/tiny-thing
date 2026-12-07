@@ -4,6 +4,7 @@
 //! App update is a pure change of it here; the disk follows the state
 //! (`disk::reconcile`), never the other way round.
 
+use crate::persisted::{self, FormatError};
 use protocol::{AppUpdateState, PackageIdentity, RollbackReason, Sha256Hash};
 use serde::{Deserialize, Serialize};
 
@@ -48,17 +49,6 @@ pub(crate) struct FailedApp {
     pub(crate) reason: RollbackReason,
     /// The newest Crash report of the Device app when it was rolled back.
     pub(crate) crash_report: Option<String>,
-}
-
-/// A `state` file that is not one this Device daemon can read.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum StateError {
-    /// Empty, or a format this Device daemon does not know (`None`: empty).
-    #[error("a state of unknown format {0:?}")]
-    Format(Option<u8>),
-    /// The format byte is right, what follows is not.
-    #[error("a damaged state: {0}")]
-    Damaged(String),
 }
 
 impl UpdateState {
@@ -160,26 +150,12 @@ impl UpdateState {
 
     /// The `state` file's bytes: [`FORMAT`], then the state (postcard).
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = vec![FORMAT];
-        // Plain data; postcard fails only on types it cannot encode.
-        bytes.extend(postcard::to_stdvec(self).unwrap_or_default());
-        bytes
+        persisted::encode(FORMAT, self)
     }
 
     /// Reads a `state` file's bytes.
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, StateError> {
-        match bytes.split_first() {
-            Some((&FORMAT, rest)) => match postcard::take_from_bytes::<Self>(rest) {
-                Ok((state, [])) => Ok(state),
-                Ok((_, extra)) => Err(StateError::Damaged(format!(
-                    "{} bytes after the state",
-                    extra.len()
-                ))),
-                Err(error) => Err(StateError::Damaged(error.to_string())),
-            },
-            Some((&format, _)) => Err(StateError::Format(Some(format))),
-            None => Err(StateError::Format(None)),
-        }
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
+        persisted::decode(FORMAT, bytes)
     }
 }
 
@@ -311,7 +287,7 @@ mod tests {
         for old in [&[0_u8, 0, 0][..], &[1, 0, 1, 0, 7, 0]] {
             assert_eq!(
                 UpdateState::from_bytes(old),
-                Err(StateError::Format(Some(old[0])))
+                Err(FormatError::Format(Some(old[0])))
             );
         }
     }
@@ -322,6 +298,6 @@ mod tests {
 
         assert!(UpdateState::from_bytes(&bytes[..bytes.len() - 1]).is_err());
         assert!(UpdateState::from_bytes(&[bytes.as_slice(), &[0]].concat()).is_err());
-        assert_eq!(UpdateState::from_bytes(&[]), Err(StateError::Format(None)));
+        assert_eq!(UpdateState::from_bytes(&[]), Err(FormatError::Format(None)));
     }
 }

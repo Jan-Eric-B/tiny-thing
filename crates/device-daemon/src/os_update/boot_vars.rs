@@ -20,6 +20,7 @@
 //!
 //! An empty value deletes a variable, for U-Boot and for `fw_setenv`.
 
+use crate::os_update::slots::{Booted, Inactive};
 use protocol::{PackageIdentity, Sha256Hash, Slot, SoftwareVersion};
 use std::collections::BTreeMap;
 
@@ -49,6 +50,15 @@ impl EnvWrites {
 
     fn set(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.0.insert(name.into(), value.into());
+        self
+    }
+
+    /// Without the variables `vars` holds as written already (an empty
+    /// value: not there).
+    #[must_use]
+    pub(crate) fn unless_set(mut self, vars: BootVars<'_>) -> Self {
+        self.0
+            .retain(|name, value| vars.0.get(name).map_or("", String::as_str) != value);
         self
     }
 
@@ -125,7 +135,8 @@ impl BootVars<'_> {
 
 /// Switch to `slot`, just written with `os`: it boots next, on trial, with
 /// fresh tries.
-pub(crate) fn switch_to(slot: Slot, os: PackageIdentity) -> EnvWrites {
+pub(crate) fn switch_to(slot: Inactive, os: PackageIdentity) -> EnvWrites {
+    let slot = slot.slot();
     EnvWrites::default()
         .set(SLOT_ACTIVE, letter(slot))
         .set(tries_var(slot), FRESH_TRIES.to_string())
@@ -133,41 +144,48 @@ pub(crate) fn switch_to(slot: Slot, os: PackageIdentity) -> EnvWrites {
         .set(os_var(slot), identity(os))
 }
 
-/// Confirm `slot` (the booted Slot, on trial): kept, with fresh tries.
-pub(crate) fn confirm(slot: Slot) -> EnvWrites {
+/// Confirm `slot` (on trial): kept, with fresh tries.
+pub(crate) fn confirm(slot: Booted) -> EnvWrites {
     EnvWrites::default()
-        .set(tries_var(slot), FRESH_TRIES.to_string())
+        .set(tries_var(slot.slot()), FRESH_TRIES.to_string())
         .set(TRIAL, "")
 }
 
-/// Give up `slot` (the booted Slot, on trial): the other Slot boots next,
-/// with fresh tries, and `slot` has none left. `tt_trial` stays, so the
-/// next boot sees a trial that ended without a Confirm.
-pub(crate) fn give_up(slot: Slot) -> EnvWrites {
-    let old = other(slot);
+/// Give up `slot` (on trial): the other Slot boots next, with fresh tries,
+/// and `slot` has none left. `tt_trial` stays, so the next boot sees a
+/// trial that ended without a Confirm.
+pub(crate) fn give_up(slot: Booted) -> EnvWrites {
+    let old = other(slot.slot());
     EnvWrites::default()
         .set(SLOT_ACTIVE, letter(old))
         .set(tries_var(old), FRESH_TRIES.to_string())
-        .set(tries_var(slot), "0")
+        .set(tries_var(slot.slot()), "0")
 }
 
-/// Before an OS update writes into `slot` (the one not booted): the booted
-/// Slot is the one U-Boot boots, and `slot` no longer names a package.
-pub(crate) fn before_writing(slot: Slot) -> EnvWrites {
+/// Put `slot` on trial again with `os`, which wrote it: after a reset boot
+/// environment lost the trial of the Slot that booted.
+pub(crate) fn trial_back(slot: Booted, os: PackageIdentity) -> EnvWrites {
+    let slot = slot.slot();
     EnvWrites::default()
-        .set(SLOT_ACTIVE, letter(other(slot)))
-        .set(os_var(slot), "")
+        .set(SLOT_ACTIVE, letter(slot))
+        .set(TRIAL, letter(slot))
+        .set(os_var(slot), identity(os))
 }
 
-/// Keep `slot` (the booted Slot, not on trial): fresh tries, as long as it
-/// keeps booting. Nothing when it has them already.
-pub(crate) fn keep(vars: BootVars<'_>, slot: Slot) -> EnvWrites {
-    let fresh = FRESH_TRIES.to_string();
-    if vars.get(&tries_var(slot)) == Some(fresh.as_str()) {
-        EnvWrites::default()
-    } else {
-        EnvWrites::default().set(tries_var(slot), fresh)
-    }
+/// Before an OS update writes into `slot`: the booted Slot is the one
+/// U-Boot boots, and `slot` no longer names a package.
+pub(crate) fn before_writing(slot: Inactive) -> EnvWrites {
+    EnvWrites::default()
+        .set(SLOT_ACTIVE, letter(other(slot.slot())))
+        .set(os_var(slot.slot()), "")
+}
+
+/// Keep `slot` (not on trial): it boots next, with fresh tries, as long as
+/// it keeps booting.
+pub(crate) fn keep(slot: Booted) -> EnvWrites {
+    EnvWrites::default()
+        .set(SLOT_ACTIVE, letter(slot.slot()))
+        .set(tries_var(slot.slot()), FRESH_TRIES.to_string())
 }
 
 /// `writes` and then `tt_trial` deleted.
@@ -272,7 +290,7 @@ mod tests {
     #[test]
     fn a_switch_makes_the_new_slot_active_on_trial_with_fresh_tries_and_names_its_os() {
         assert_eq!(
-            switch_to(Slot::B, OS),
+            switch_to(Booted::assume(Slot::A).inactive(), OS),
             EnvWrites::from([
                 ("slot_active", "b"),
                 ("slot_b_tries", "3"),
@@ -285,7 +303,7 @@ mod tests {
     #[test]
     fn a_confirm_gives_fresh_tries_and_ends_the_trial() {
         assert_eq!(
-            confirm(Slot::A),
+            confirm(Booted::assume(Slot::A)),
             EnvWrites::from([("slot_a_tries", "3"), ("tt_trial", "")])
         );
     }
@@ -293,7 +311,7 @@ mod tests {
     #[test]
     fn giving_up_makes_the_old_slot_active_and_leaves_the_trial_slot_no_tries() {
         assert_eq!(
-            give_up(Slot::B),
+            give_up(Booted::assume(Slot::B)),
             EnvWrites::from([
                 ("slot_active", "a"),
                 ("slot_a_tries", "3"),
@@ -305,28 +323,55 @@ mod tests {
     #[test]
     fn before_writing_a_slot_the_other_one_is_active_and_the_slot_names_no_os() {
         assert_eq!(
-            before_writing(Slot::A),
+            before_writing(Booted::assume(Slot::B).inactive()),
             EnvWrites::from([("slot_active", "b"), ("tt_os_a", "")])
         );
     }
 
     #[test]
-    fn keeping_a_slot_resets_its_tries_unless_they_are_fresh() {
-        let worn = env(&[("slot_b_tries", "2")]);
-        let fresh = env(&[("slot_b_tries", "3")]);
+    fn keeping_a_slot_makes_it_active_with_fresh_tries() {
+        assert_eq!(
+            keep(Booted::assume(Slot::B)),
+            EnvWrites::from([("slot_active", "b"), ("slot_b_tries", "3")])
+        );
+    }
+
+    #[test]
+    fn putting_a_trial_back_names_the_slot_active_on_trial_with_its_os() {
+        assert_eq!(
+            trial_back(Booted::assume(Slot::A), OS),
+            EnvWrites::from([
+                ("slot_active", "a"),
+                ("tt_trial", "a"),
+                ("tt_os_a", OS_TEXT),
+            ])
+        );
+    }
+
+    #[test]
+    fn writes_already_in_the_environment_are_dropped() {
+        let vars = env(&[
+            ("slot_b_tries", "3"),
+            ("slot_active", "a"),
+            ("tt_trial", ""),
+        ]);
+        let writes = EnvWrites::from([
+            ("slot_b_tries", "3"),
+            ("slot_active", "b"),
+            ("tt_trial", ""),
+            ("tt_os_b", ""),
+            ("slot_a_tries", "3"),
+        ]);
 
         assert_eq!(
-            keep(BootVars(&worn), Slot::B),
-            EnvWrites::from([("slot_b_tries", "3")])
+            writes.unless_set(BootVars(&vars)),
+            EnvWrites::from([("slot_active", "b"), ("slot_a_tries", "3")])
         );
-        assert!(keep(BootVars(&fresh), Slot::B).is_empty());
-        // Unset counts as 3 for U-Boot, but is written anyway.
-        assert!(!keep(BootVars(&env(&[])), Slot::B).is_empty());
     }
 
     #[test]
     fn the_os_a_switch_names_reads_back() {
-        let writes = switch_to(Slot::A, OS);
+        let writes = switch_to(Booted::assume(Slot::B).inactive(), OS);
         let env = env(&writes.iter().collect::<Vec<_>>());
 
         assert_eq!(BootVars(&env).os(Slot::A), Some(OS));

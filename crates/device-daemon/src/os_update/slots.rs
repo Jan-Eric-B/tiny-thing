@@ -1,7 +1,12 @@
 //! The Slots on the Device's eMMC: which one booted, and the partitions of
 //! each (`boot_<x>`, the kernel's vfat, and `root_<x>`, the squashfs root),
 //! which an OS update streams its payload into and reads back.
+//!
+//! Only the Slot not booted is ever written: [`SlotDevices::booted`] gives a
+//! [`Booted`], only that gives the [`Inactive`] one, and the writer and the
+//! read-back take only an [`Inactive`].
 
+use crate::os_update::boot_vars;
 use protocol::{Sha256Hash, Slot};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -18,6 +23,38 @@ const ALIGN: usize = 4096;
 
 /// How much the read-back reads at a time.
 const READ_SIZE: usize = 1024 * 1024;
+
+/// The Slot that booted, as [`SlotDevices::booted`] found it: the steps
+/// that change a booted Slot's standing (Confirm, give up, keep) take it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Booted(Slot);
+
+/// The Slot that did not boot: the only one an OS update writes into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Inactive(Slot);
+
+impl Booted {
+    pub(crate) fn slot(self) -> Slot {
+        self.0
+    }
+
+    /// The other Slot, which did not boot.
+    pub(crate) fn inactive(self) -> Inactive {
+        Inactive(boot_vars::other(self.0))
+    }
+
+    /// `slot` taken as booted, for tests of the pure parts.
+    #[cfg(test)]
+    pub(crate) fn assume(slot: Slot) -> Self {
+        Self(slot)
+    }
+}
+
+impl Inactive {
+    pub(crate) fn slot(self) -> Slot {
+        self.0
+    }
+}
 
 /// One of a Slot's two partitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,17 +115,14 @@ impl SlotDevices {
             SlotPart::Boot => "boot",
             SlotPart::Root => "root",
         };
-        let slot = match slot {
-            Slot::A => "a",
-            Slot::B => "b",
-        };
-        self.partitions.join(format!("{part}_{slot}"))
+        self.partitions
+            .join(format!("{part}_{}", boot_vars::letter(slot)))
     }
 
     /// The Slot that booted: the one the kernel command line names, if the
     /// root file system is on its root partition. `None` when the command
     /// line names none, or the root is elsewhere, or either cannot be read.
-    pub(crate) fn booted(&self) -> Option<Slot> {
+    pub(crate) fn booted(&self) -> Option<Booted> {
         let cmdline = fs::read_to_string(&self.cmdline).ok()?;
         let slot = cmdline_slot(&cmdline)?;
         let partition = self.partition(SlotPart::Root, slot);
@@ -97,18 +131,60 @@ impl SlotDevices {
             MountedRoot::RecordedIn(record) => fs::read_to_string(record)
                 .is_ok_and(|recorded| Path::new(recorded.trim()) == partition),
         };
-        mounted.then_some(slot)
+        mounted.then_some(Booted(slot))
     }
 
     /// Writes `slot`'s `part` from its start, chunk by chunk.
-    pub(crate) fn writer(&self, part: SlotPart, slot: Slot) -> io::Result<PartitionWriter> {
-        PartitionWriter::open(&self.partition(part, slot))
+    pub(crate) fn writer(&self, part: SlotPart, slot: Inactive) -> io::Result<PartitionWriter> {
+        PartitionWriter::open(&self.partition(part, slot.0))
     }
 
     /// The SHA-256 of the first `len` bytes of `slot`'s `part`, read from the
     /// storage itself (O_DIRECT on Linux, past the page cache).
-    pub(crate) fn read_back(&self, part: SlotPart, slot: Slot, len: u64) -> io::Result<Sha256Hash> {
-        read_back(&self.partition(part, slot), len)
+    ///
+    /// Blocks for as long as the storage takes (about 77 MB for a whole OS
+    /// update): the runner calls it off the Device daemon's thread
+    /// (`spawn_blocking`), which must keep telling systemd it is alive
+    /// (the Watchdog, 10 s). A read cannot be cut short; a storage that hangs
+    /// hangs the blocking task, not the Device daemon.
+    pub(crate) fn read_back(
+        &self,
+        part: SlotPart,
+        slot: Inactive,
+        len: u64,
+    ) -> io::Result<Sha256Hash> {
+        let mut hasher = Sha256::new();
+        read_direct(&self.partition(part, slot.0), 0, len, |bytes| {
+            hasher.update(bytes);
+        })?;
+        Ok(Sha256Hash(hasher.finalize().into()))
+    }
+
+    /// Whether every byte of `slot`'s `part` from `from` to its end is zero,
+    /// read from the storage itself as [`read_back`](Self::read_back) reads
+    /// (and off the Device daemon's thread like it). The boot partition's
+    /// image is trimmed after its last non-zero block, so its partition must
+    /// hold zeros after it ([`PartitionWriter::zero_tail`]) to be the image
+    /// the package names.
+    pub(crate) fn tail_is_zero(
+        &self,
+        part: SlotPart,
+        slot: Inactive,
+        from: u64,
+    ) -> io::Result<bool> {
+        let path = self.partition(part, slot.0);
+        let end = File::open(&path)?.seek(SeekFrom::End(0))?;
+        let Some(len) = end.checked_sub(from) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} ends before {from}", path.display()),
+            ));
+        };
+        let mut zero = true;
+        read_direct(&path, from, len, |bytes| {
+            zero &= bytes.iter().all(|&byte| byte == 0);
+        })?;
+        Ok(zero)
     }
 }
 
@@ -118,11 +194,7 @@ fn cmdline_slot(cmdline: &str) -> Option<Slot> {
     let mut named = cmdline
         .split_whitespace()
         .filter_map(|word| word.strip_prefix(SLOT_WORD))
-        .map(|value| match value {
-            "a" => Some(Slot::A),
-            "b" => Some(Slot::B),
-            _ => None,
-        });
+        .map(boot_vars::parse_slot);
     let first = named.next()??;
     named.all(|slot| slot == Some(first)).then_some(first)
 }
@@ -183,21 +255,43 @@ impl PartitionWriter {
         Ok(())
     }
 
-    /// Flushes what was written to the storage; how much that is.
+    /// Writes zeros from the end of what was written to the end of the
+    /// partition, so nothing of an older image is left after it. What
+    /// [`finish`](Self::finish) reports stays the image's length.
+    pub(crate) fn zero_tail(&mut self) -> io::Result<()> {
+        let zeros = vec![0_u8; READ_SIZE];
+        let mut at = self.written;
+        while at < self.capacity {
+            let take =
+                usize::try_from(self.capacity - at).map_or(READ_SIZE, |left| left.min(READ_SIZE));
+            self.file.write_all(&zeros[..take])?;
+            at += take as u64;
+        }
+        Ok(())
+    }
+
+    /// Flushes what was written to the storage; how much that is (the
+    /// image, without a [`zero_tail`](Self::zero_tail)).
     pub(crate) fn finish(self) -> io::Result<u64> {
         self.file.sync_all()?;
         Ok(self.written)
     }
 }
 
-fn read_back(path: &Path, len: u64) -> io::Result<Sha256Hash> {
+/// Reads `len` bytes of the file at `path` from `from` on, past the page
+/// cache where the system can (O_DIRECT), and hands them to `visit` in
+/// order. Reads start at a block boundary; the bytes before `from` in the
+/// first block are skipped.
+fn read_direct(path: &Path, from: u64, len: u64, mut visit: impl FnMut(&[u8])) -> io::Result<()> {
     let mut file = open_direct(path)?;
+    let start = from - from % ALIGN as u64;
+    file.seek(SeekFrom::Start(start))?;
     let mut storage = vec![0_u8; READ_SIZE + ALIGN];
-    let start = storage.as_ptr().align_offset(ALIGN);
+    let offset = storage.as_ptr().align_offset(ALIGN);
     let buffer = storage
-        .get_mut(start..start + READ_SIZE)
+        .get_mut(offset..offset + READ_SIZE)
         .ok_or_else(|| io::Error::other("no aligned buffer"))?;
-    let mut hasher = Sha256::new();
+    let mut skip = from - start;
     let mut left = len;
     while left > 0 {
         let read = match file.read(buffer) {
@@ -210,8 +304,11 @@ fn read_back(path: &Path, len: u64) -> io::Result<Sha256Hash> {
                 format!("{} ends {left} bytes short", path.display()),
             ));
         }
-        let take = usize::try_from(left).map_or(read, |left| left.min(read));
-        hasher.update(&buffer[..take]);
+        let skipped = usize::try_from(skip).map_or(read, |skip| skip.min(read));
+        skip -= skipped as u64;
+        let fresh = &buffer[skipped..read];
+        let take = usize::try_from(left).map_or(fresh.len(), |left| left.min(fresh.len()));
+        visit(&fresh[..take]);
         left -= take as u64;
         if left > 0 && read % ALIGN != 0 {
             // The next read would start unaligned.
@@ -221,7 +318,7 @@ fn read_back(path: &Path, len: u64) -> io::Result<Sha256Hash> {
             )));
         }
     }
-    Ok(Sha256Hash(hasher.finalize().into()))
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -242,6 +339,11 @@ fn open_direct(path: &Path) -> io::Result<File> {
 mod tests {
     use super::*;
     use test_support::TempFolder;
+
+    /// `slot`, as the Slot not booted.
+    fn inactive(slot: Slot) -> Inactive {
+        Booted::assume(boot_vars::other(slot)).inactive()
+    }
 
     #[test]
     fn the_command_line_names_the_booted_slot() {
@@ -313,16 +415,16 @@ mod tests {
     #[test]
     fn the_booted_slot_is_known_only_when_the_root_is_on_its_partition() {
         let (_folder, agree) = fake(16, "superbird.slot=b", Some(Slot::B));
-        assert_eq!(agree.booted(), Some(Slot::B));
+        assert_eq!(agree.booted().map(Booted::slot), Some(Slot::B));
 
         let (_folder, disagree) = fake(16, "superbird.slot=b", Some(Slot::A));
-        assert_eq!(disagree.booted(), None);
+        assert_eq!(disagree.booted().map(Booted::slot), None);
 
         let (_folder, unrecorded) = fake(16, "superbird.slot=a", None);
-        assert_eq!(unrecorded.booted(), None);
+        assert_eq!(unrecorded.booted().map(Booted::slot), None);
 
         let (_folder, unnamed) = fake(16, "quiet", Some(Slot::A));
-        assert_eq!(unnamed.booted(), None);
+        assert_eq!(unnamed.booted().map(Booted::slot), None);
     }
 
     #[test]
@@ -330,7 +432,7 @@ mod tests {
         let (folder, devices) = fake(16, "superbird.slot=a", Some(Slot::A));
         fs::remove_file(folder.path().join("cmdline")).unwrap();
 
-        assert_eq!(devices.booted(), None);
+        assert_eq!(devices.booted().map(Booted::slot), None);
     }
 
     #[test]
@@ -344,14 +446,14 @@ mod tests {
             MountedRoot::At(folder.path().to_owned()),
         );
 
-        assert_eq!(fakes.booted(), Some(Slot::A));
-        assert_eq!(devices.booted(), None);
+        assert_eq!(fakes.booted().map(Booted::slot), Some(Slot::A));
+        assert_eq!(devices.booted().map(Booted::slot), None);
     }
 
     #[test]
     fn a_writer_streams_into_the_partition_from_its_start_and_leaves_the_rest() {
         let (_folder, devices) = fake(10_000, "", None);
-        let mut writer = devices.writer(SlotPart::Root, Slot::B).unwrap();
+        let mut writer = devices.writer(SlotPart::Root, inactive(Slot::B)).unwrap();
 
         writer.write(b"squash").unwrap();
         writer.write(b"fs").unwrap();
@@ -369,7 +471,7 @@ mod tests {
     #[test]
     fn a_writer_refuses_what_does_not_fit_and_writes_none_of_it() {
         let (_folder, devices) = fake(10, "", None);
-        let mut writer = devices.writer(SlotPart::Boot, Slot::A).unwrap();
+        let mut writer = devices.writer(SlotPart::Boot, inactive(Slot::A)).unwrap();
         writer.write(b"12345678").unwrap();
 
         let error = writer.write(b"abc").unwrap_err();
@@ -386,7 +488,7 @@ mod tests {
         let (folder, devices) = fake(10, "", None);
         fs::remove_file(devices.partition(SlotPart::Boot, Slot::B)).unwrap();
 
-        assert!(devices.writer(SlotPart::Boot, Slot::B).is_err());
+        assert!(devices.writer(SlotPart::Boot, inactive(Slot::B)).is_err());
         assert!(!devices.partition(SlotPart::Boot, Slot::B).exists());
         drop(folder);
     }
@@ -397,19 +499,21 @@ mod tests {
         let size = READ_SIZE * 2 + ALIGN * 4;
         let (_folder, devices) = fake(size, "", None);
         let image: Vec<u8> = (0..READ_SIZE + 12_345).map(|i| (i % 251) as u8).collect();
-        let mut writer = devices.writer(SlotPart::Root, Slot::A).unwrap();
+        let mut writer = devices.writer(SlotPart::Root, inactive(Slot::A)).unwrap();
         for chunk in image.chunks(64 * 1024) {
             writer.write(chunk).unwrap();
         }
         writer.finish().unwrap();
 
         let hash = devices
-            .read_back(SlotPart::Root, Slot::A, image.len() as u64)
+            .read_back(SlotPart::Root, inactive(Slot::A), image.len() as u64)
             .unwrap();
 
         assert_eq!(hash, Sha256Hash(Sha256::digest(&image).into()));
         assert_eq!(
-            devices.read_back(SlotPart::Root, Slot::A, 0).unwrap(),
+            devices
+                .read_back(SlotPart::Root, inactive(Slot::A), 0)
+                .unwrap(),
             Sha256Hash(Sha256::digest(b"").into())
         );
     }
@@ -419,10 +523,89 @@ mod tests {
         let (_folder, devices) = fake(ALIGN * 2, "", None);
 
         let error = devices
-            .read_back(SlotPart::Boot, Slot::B, ALIGN as u64 * 2 + 1)
+            .read_back(SlotPart::Boot, inactive(Slot::B), ALIGN as u64 * 2 + 1)
             .unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_zeroed_tail_leaves_the_image_and_zeros_after_it() {
+        // An older, longer image there first; a size not a whole number of
+        // reads.
+        let size = READ_SIZE + ALIGN * 3;
+        let (_folder, devices) = fake(size, "", None);
+        let mut writer = devices.writer(SlotPart::Boot, inactive(Slot::B)).unwrap();
+        writer.write(b"vfat image").unwrap();
+
+        writer.zero_tail().unwrap();
+
+        assert_eq!(writer.finish().unwrap(), 10);
+        let content = fs::read(devices.partition(SlotPart::Boot, Slot::B)).unwrap();
+        assert_eq!(content.len(), size);
+        assert_eq!(&content[..10], b"vfat image");
+        assert!(content[10..].iter().all(|&byte| byte == 0));
+        assert!(
+            devices
+                .tail_is_zero(SlotPart::Boot, inactive(Slot::B), 10)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_tail_with_one_byte_of_an_older_image_is_not_zero() {
+        let size = READ_SIZE * 2 + ALIGN * 2;
+        for (from, stale) in [
+            (0, size - 1),
+            (10, 10),
+            (ALIGN as u64 + 1, ALIGN + 1),
+            (ALIGN as u64 + 1, READ_SIZE + 7),
+            (READ_SIZE as u64, size - 1),
+        ] {
+            let (_folder, devices) = fake(size, "", None);
+            let path = devices.partition(SlotPart::Boot, Slot::A);
+            let mut content = vec![0_u8; size];
+            // Bytes before `from` do not count.
+            if from > 0 {
+                content[usize::try_from(from).unwrap() - 1] = 0xee;
+            }
+            fs::write(&path, &content).unwrap();
+            assert!(
+                devices
+                    .tail_is_zero(SlotPart::Boot, inactive(Slot::A), from)
+                    .unwrap(),
+                "{from}"
+            );
+
+            content[stale] = 0xee;
+            fs::write(&path, &content).unwrap();
+
+            assert!(
+                !devices
+                    .tail_is_zero(SlotPart::Boot, inactive(Slot::A), from)
+                    .unwrap(),
+                "{from} {stale}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tail_from_the_partitions_end_is_empty_and_past_it_is_refused() {
+        let (_folder, devices) = fake(ALIGN * 2, "", None);
+        let end = ALIGN as u64 * 2;
+
+        assert!(
+            devices
+                .tail_is_zero(SlotPart::Root, inactive(Slot::A), end)
+                .is_ok()
+        );
+        assert_eq!(
+            devices
+                .tail_is_zero(SlotPart::Root, inactive(Slot::A), end + 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     /// The Device's check against this Linux machine's own root: a folder
@@ -459,8 +642,18 @@ mod tests {
         let devices = SlotDevices::new(&partitions, &cmdline, MountedRoot::At("/".into()));
 
         fs::write(&cmdline, "ro superbird.slot=a").unwrap();
-        assert_eq!(devices.booted(), Some(Slot::A), "root {}", root.display());
+        assert_eq!(
+            devices.booted().map(Booted::slot),
+            Some(Slot::A),
+            "root {}",
+            root.display()
+        );
         fs::write(&cmdline, "ro superbird.slot=b").unwrap();
-        assert_eq!(devices.booted(), None, "other {}", other.display());
+        assert_eq!(
+            devices.booted().map(Booted::slot),
+            None,
+            "other {}",
+            other.display()
+        );
     }
 }

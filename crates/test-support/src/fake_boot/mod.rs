@@ -88,18 +88,29 @@ impl FakeBoot {
         self.state().env.clone()
     }
 
-    /// Sets `vars` as `fw_setenv` would (an empty value deletes); a damaged
-    /// boot environment is left as it is.
-    pub fn set(&self, vars: &[(&str, &str)]) {
-        if let Some(env) = self.state().env.as_mut() {
-            for (name, value) in vars {
-                if value.is_empty() {
-                    env.remove(*name);
-                } else {
-                    env.insert((*name).to_owned(), (*value).to_owned());
-                }
+    /// Writes `vars` as `fw_setenv` would (an empty value deletes), all at
+    /// once; fails, writing nothing, while the boot environment is damaged.
+    /// What [`BootEnv::write`] does.
+    pub fn write_vars(&self, vars: &[(&str, &str)]) -> io::Result<()> {
+        let mut state = self.state();
+        let env = state
+            .env
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Cannot read environment"))?;
+        for (name, value) in vars {
+            if value.is_empty() {
+                env.remove(*name);
+            } else {
+                env.insert((*name).to_owned(), (*value).to_owned());
             }
         }
+        Ok(())
+    }
+
+    /// Sets `vars` for a test's setup, as [`write_vars`](Self::write_vars)
+    /// does; a damaged boot environment is left as it is.
+    pub fn set(&self, vars: &[(&str, &str)]) {
+        let _ = self.write_vars(vars);
     }
 
     /// Damages `uboot.env` (its CRC no longer matches): Linux can neither
@@ -135,12 +146,7 @@ impl FakeBoot {
 
     /// The file of `slot`'s `part`.
     pub fn partition(&self, part: SlotPart, slot: Slot) -> PathBuf {
-        let part = match part {
-            SlotPart::Boot => "boot",
-            SlotPart::Root => "root",
-        };
-        self.partitions_path()
-            .join(format!("{part}_{}", uboot::letter(slot)))
+        self.slot_devices().partition(part, slot)
     }
 
     /// The folder everything is in.
@@ -160,11 +166,7 @@ impl BootEnv for FakeBoot {
     }
 
     fn write(&self, writes: &EnvWrites) -> io::Result<()> {
-        if self.env().is_none() {
-            return Err(io::Error::other("Cannot read environment"));
-        }
-        self.set(&writes.iter().collect::<Vec<_>>());
-        Ok(())
+        self.write_vars(&writes.iter().collect::<Vec<_>>())
     }
 }
 

@@ -1,10 +1,11 @@
 //! Who starts the Device app again after the Device daemon switched it
 //! (ADR-0010): systemd on the Device, nobody in the Simulator, a fake in tests.
 
+use crate::subprocess::wait_at_most;
 use std::fmt;
 use std::io;
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// How long a `systemctl` call may take before it counts as failed: with
 /// `--no-block` it returns at once, unless systemd itself does not answer.
@@ -54,7 +55,7 @@ impl SystemdSupervisor {
             .arg(&self.unit)
             .stdin(Stdio::null())
             .spawn()?;
-        let status = wait_at_most(&mut child, SYSTEMCTL_TIMEOUT)?;
+        let status = wait_at_most(&mut child, SYSTEMCTL_TIMEOUT, "systemctl")?;
         if status.success() {
             Ok(())
         } else {
@@ -64,26 +65,6 @@ impl SystemdSupervisor {
                 self.unit
             )))
         }
-    }
-}
-
-/// Waits for `child` to end, killing it after `timeout`.
-fn wait_at_most(child: &mut std::process::Child, timeout: Duration) -> io::Result<ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
-        }
-        if Instant::now() >= deadline {
-            // Gone already, or killed now; either way it is reaped.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("systemctl did not end within {timeout:?}"),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
