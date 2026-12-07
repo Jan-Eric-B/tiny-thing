@@ -68,6 +68,10 @@ _Avoid_: Bundle, image (for this file), update file
 The Ed25519 key pair that signs App update packages. The dev key is in the repo and only dev images trust it; release images must not trust it. The release key is kept outside the repo.
 _Avoid_: Release key (for the dev key), certificate
 
+**OS update package**:
+One file (`.ttos`) holding a TinyThing OS build (the boot and root images of one Slot) and an Ed25519 signature over its manifest (version, hardware, each image's length and SHA-256), laid out like the App update package and signed with the same key (ADR-0011).
+_Avoid_: SWUpdate package, image (for this file)
+
 **Trial**:
 The first minute after an App update, in which the new Device app must connect to the Device daemon, report the version its package states, report that its event loop has run its first round (`Drawn`, sent with `READY=1`; it does not prove that a frame reached the display) and then stay connected for 30 seconds; otherwise it is rolled back.
 
