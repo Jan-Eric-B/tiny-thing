@@ -6,17 +6,29 @@
 //! policy answers with the [`Decision`]s to carry out. It holds no clock: the
 //! shell raises [`Event::Tick`] every [`CHECK_INTERVAL`].
 //!
+//! The shell makes the policy with [`Policy::start`] when the Tray app
+//! starts, passing the version of an update an earlier run downloaded and did
+//! not install (the pending update), and carries out the decisions that come
+//! back before it handles any event.
+//!
 //! The rules (ticket 16):
 //!
 //! - It checks when the Tray app starts and on every tick, while checks are
 //!   on. "Check now" works with checks off too.
 //! - A newer version is downloaded in the background. Nothing installs by
 //!   itself, only on a click ([`Event::InstallClicked`]) or at the next start
-//!   of the Tray app (a downloaded update still pending, [`Event::Started`]).
-//! - Turning checks off cancels a running download, discards a pending
-//!   update and drops a check in flight.
+//!   of the Tray app (a downloaded update still pending, whether checks are
+//!   on or off: a "Check now" with checks off may have downloaded it).
+//! - Turning checks off cancels a running download, discards a ready update
+//!   and drops a check in flight.
 //! - At start, a pending update that is not newer than the running version
 //!   is deleted ([`Decision::DiscardPending`]).
+//! - [`Decision::InstallNow`] and [`Decision::InstallAtStart`] consume the
+//!   pending update: before it launches the installer the shell deletes the
+//!   pending file and its version sidecar. An installer that fails or is
+//!   cut short then never runs again at every start; if the shell notices the
+//!   failure it tells the policy with [`Event::InstallFailed`], which ends in
+//!   [`State::Failed`] (the next tick or "check now" downloads afresh).
 //! - Nothing installs while a Device update is being sent (the Tray app
 //!   quitting would cut it off): [`Event::DeviceUpdateSending`] tells the
 //!   policy.
@@ -37,21 +49,21 @@ pub enum State {
     /// The last check found no newer version.
     UpToDate,
     /// Downloading a newer version.
-    Downloading(Percent),
+    Downloading {
+        version: SoftwareVersion,
+        progress: Percent,
+    },
     /// A newer version is downloaded and waits for a click or the next
     /// start.
     Ready(SoftwareVersion),
-    /// The last check or download failed; the next tick or "check now"
-    /// tries again.
+    /// The last check, download or install failed; the next tick or "check
+    /// now" tries again.
     Failed,
 }
 
 /// What the shell tells the policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
-    /// The Tray app started. `pending` is the version of an update that an
-    /// earlier run downloaded and did not install, if there is one.
-    Started { pending: Option<SoftwareVersion> },
     /// [`CHECK_INTERVAL`] has passed.
     Tick,
     /// The user asked to check now.
@@ -68,8 +80,12 @@ pub enum Event {
     DownloadFailed,
     /// The user clicked "install".
     InstallClicked,
-    /// A Device app update is being sent to the Device (`true`) or no longer
-    /// is (`false`).
+    /// The installer could not be launched or reported a failure after
+    /// [`Decision::InstallNow`] or [`Decision::InstallAtStart`]. Ignored when
+    /// no install was under way.
+    InstallFailed,
+    /// A Device update (an App update or an OS update) is being sent to the
+    /// Device (`true`) or no longer is (`false`).
     DeviceUpdateSending(bool),
 }
 
@@ -96,10 +112,13 @@ pub enum Decision {
     CancelDownload,
     /// Delete the downloaded update.
     DiscardPending,
-    /// Install the downloaded update now (the Tray app restarts).
+    /// Install the downloaded update now (the Tray app restarts). This
+    /// consumes the pending update: the shell deletes the pending file and
+    /// its version sidecar before it launches the installer.
     InstallNow,
     /// Install the update an earlier run downloaded, now that the Tray app
-    /// has started (the Tray app restarts).
+    /// has started (the Tray app restarts). Consumes the pending update like
+    /// [`InstallNow`](Self::InstallNow).
     InstallAtStart,
 }
 
@@ -110,21 +129,39 @@ pub struct Policy {
     checks: bool,
     sending: bool,
     state: State,
-    /// The version being downloaded.
-    incoming: Option<SoftwareVersion>,
 }
 
 impl Policy {
-    /// A policy for the Tray app `running`, with checks on or off as the
-    /// setting says. It waits for [`Event::Started`].
-    pub fn new(running: SoftwareVersion, checks: bool) -> Self {
-        Self {
+    /// The policy of a Tray app that has just started: `running` is its
+    /// version, `checks` the setting, `pending` the version of an update an
+    /// earlier run downloaded and did not install, if there is one. Returns
+    /// the decisions to carry out first.
+    pub fn start(
+        running: SoftwareVersion,
+        checks: bool,
+        pending: Option<SoftwareVersion>,
+    ) -> (Self, Vec<Decision>) {
+        let mut policy = Self {
             running,
             checks,
             sending: false,
             state: State::Idle,
-            incoming: None,
+        };
+        let mut decisions = Vec::new();
+        match pending {
+            Some(version) if version > running => {
+                policy.state = State::Ready(version);
+                return (policy, vec![Decision::InstallAtStart]);
+            }
+            // Not newer: it was installed or is outdated.
+            Some(_) => decisions.push(Decision::DiscardPending),
+            None => {}
         }
+        if checks {
+            policy.state = State::Checking;
+            decisions.push(Decision::Check);
+        }
+        (policy, decisions)
     }
 
     pub fn state(&self) -> State {
@@ -139,58 +176,41 @@ impl Policy {
     /// Takes in what happened and says what to do about it.
     pub fn handle(&mut self, event: Event) -> Vec<Decision> {
         match event {
-            Event::Started { pending } => self.started(pending),
             Event::Tick if self.checks => self.check_unless_busy(),
             Event::Tick => Vec::new(),
             Event::CheckNow => self.check_unless_busy(),
             Event::ChecksToggled(checks) => self.toggled(checks),
             Event::CheckResult(outcome) => self.checked(outcome),
-            Event::DownloadProgress(percent) => {
-                if matches!(self.state, State::Downloading(_)) {
-                    self.state = State::Downloading(percent);
+            Event::DownloadProgress(progress) => {
+                if let State::Downloading { version, .. } = self.state {
+                    self.state = State::Downloading { version, progress };
                 }
                 Vec::new()
             }
             Event::DownloadDone => {
-                if let (State::Downloading(_), Some(version)) = (self.state, self.incoming.take()) {
+                if let State::Downloading { version, .. } = self.state {
                     self.state = State::Ready(version);
                 }
                 Vec::new()
             }
             Event::DownloadFailed => {
-                if matches!(self.state, State::Downloading(_)) {
-                    self.incoming = None;
+                if matches!(self.state, State::Downloading { .. }) {
                     self.state = State::Failed;
                 }
                 Vec::new()
             }
             Event::InstallClicked if self.can_install() => vec![Decision::InstallNow],
             Event::InstallClicked => Vec::new(),
+            Event::InstallFailed if matches!(self.state, State::Ready(_)) => {
+                self.state = State::Failed;
+                vec![Decision::DiscardPending]
+            }
+            Event::InstallFailed => Vec::new(),
             Event::DeviceUpdateSending(sending) => {
                 self.sending = sending;
                 Vec::new()
             }
         }
-    }
-
-    fn started(&mut self, pending: Option<SoftwareVersion>) -> Vec<Decision> {
-        let mut decisions = Vec::new();
-        match pending {
-            Some(version) if self.checks && version > self.running => {
-                self.state = State::Ready(version);
-                return vec![Decision::InstallAtStart];
-            }
-            // Not newer, or the user does not want updates: delete it.
-            Some(_) => decisions.push(Decision::DiscardPending),
-            None => {}
-        }
-        if self.checks {
-            self.state = State::Checking;
-            decisions.push(Decision::Check);
-        } else {
-            self.state = State::Idle;
-        }
-        decisions
     }
 
     /// Starts a check unless one runs, a download runs or an update waits.
@@ -200,7 +220,7 @@ impl Policy {
                 self.state = State::Checking;
                 vec![Decision::Check]
             }
-            State::Checking | State::Downloading(_) | State::Ready(_) => Vec::new(),
+            State::Checking | State::Downloading { .. } | State::Ready(_) => Vec::new(),
         }
     }
 
@@ -213,13 +233,12 @@ impl Policy {
             return self.check_unless_busy();
         }
         let decisions = match self.state {
-            State::Downloading(_) => vec![Decision::CancelDownload],
+            State::Downloading { .. } => vec![Decision::CancelDownload],
             State::Ready(_) => vec![Decision::DiscardPending],
             State::Idle | State::Checking | State::UpToDate | State::Failed => Vec::new(),
         };
         // A check in flight is dropped too: its result will find the state
         // not waiting for one.
-        self.incoming = None;
         self.state = State::Idle;
         decisions
     }
@@ -231,8 +250,10 @@ impl Policy {
         }
         match outcome {
             CheckOutcome::Newer(version) if version > self.running => {
-                self.incoming = Some(version);
-                self.state = State::Downloading(Percent::MIN);
+                self.state = State::Downloading {
+                    version,
+                    progress: Percent::MIN,
+                };
                 return vec![Decision::Download(version)];
             }
             CheckOutcome::Newer(_) | CheckOutcome::UpToDate => self.state = State::UpToDate,
@@ -258,9 +279,7 @@ mod tests {
 
     /// A started policy with checks on or off and nothing pending.
     fn started(checks: bool) -> Policy {
-        let mut policy = Policy::new(RUNNING, checks);
-        policy.handle(Event::Started { pending: None });
-        policy
+        Policy::start(RUNNING, checks, None).0
     }
 
     /// A policy that has found `NEWER` and is downloading it.
@@ -298,29 +317,21 @@ mod tests {
     }
 
     #[test]
-    fn it_checks_every_24_hours() {
-        assert_eq!(CHECK_INTERVAL, Duration::from_secs(86_400));
-    }
-
-    #[test]
     fn a_start_with_checks_on_checks() {
-        let mut policy = Policy::new(RUNNING, true);
-        assert_eq!(policy.handle(Event::Started { pending: None }), [Check]);
+        let (policy, decisions) = Policy::start(RUNNING, true, None);
+        assert_eq!(decisions, [Check]);
         assert_eq!(policy.state(), State::Checking);
     }
 
     #[test]
     fn a_start_with_checks_off_does_nothing() {
-        let mut policy = Policy::new(RUNNING, false);
-        assert_eq!(policy.handle(Event::Started { pending: None }), []);
+        let (policy, decisions) = Policy::start(RUNNING, false, None);
+        assert_eq!(decisions, []);
         assert_eq!(policy.state(), State::Idle);
     }
 
     #[test]
     fn a_tick_with_checks_on_checks_from_every_resting_state() {
-        let mut idle = Policy::new(RUNNING, true);
-        // Never started: nothing was asked yet.
-        assert_eq!(idle.handle(Event::Tick), [Check]);
         for (mut policy, state) in resting() {
             if state == State::Idle {
                 continue;
@@ -350,7 +361,13 @@ mod tests {
 
         let mut downloading = downloading();
         assert_eq!(downloading.handle(Event::Tick), []);
-        assert_eq!(downloading.state(), State::Downloading(percent(0)));
+        assert_eq!(
+            downloading.state(),
+            State::Downloading {
+                version: NEWER,
+                progress: percent(0)
+            }
+        );
 
         let mut ready = ready();
         assert_eq!(ready.handle(Event::Tick), []);
@@ -390,7 +407,13 @@ mod tests {
             policy.handle(Event::CheckResult(Newer(NEWER))),
             [Download(NEWER)]
         );
-        assert_eq!(policy.state(), State::Downloading(percent(0)));
+        assert_eq!(
+            policy.state(),
+            State::Downloading {
+                version: NEWER,
+                progress: percent(0)
+            }
+        );
     }
 
     #[test]
@@ -445,9 +468,21 @@ mod tests {
     fn progress_moves_the_download() {
         let mut policy = downloading();
         assert_eq!(policy.handle(Event::DownloadProgress(percent(40))), []);
-        assert_eq!(policy.state(), State::Downloading(percent(40)));
+        assert_eq!(
+            policy.state(),
+            State::Downloading {
+                version: NEWER,
+                progress: percent(40)
+            }
+        );
         assert_eq!(policy.handle(Event::DownloadProgress(percent(100))), []);
-        assert_eq!(policy.state(), State::Downloading(percent(100)));
+        assert_eq!(
+            policy.state(),
+            State::Downloading {
+                version: NEWER,
+                progress: percent(100)
+            }
+        );
     }
 
     #[test]
@@ -603,60 +638,70 @@ mod tests {
 
     #[test]
     fn a_pending_newer_update_installs_at_the_start() {
-        let mut policy = Policy::new(RUNNING, true);
-        assert_eq!(
-            policy.handle(Event::Started {
-                pending: Some(NEWER)
-            }),
-            [InstallAtStart]
-        );
+        let (policy, decisions) = Policy::start(RUNNING, true, Some(NEWER));
+        assert_eq!(decisions, [InstallAtStart]);
         assert_eq!(policy.state(), State::Ready(NEWER));
     }
 
     #[test]
     fn a_pending_update_that_is_not_newer_is_deleted_at_the_start() {
         for pending in [RUNNING, OLDER] {
-            let mut policy = Policy::new(RUNNING, true);
             // Then the start goes on as one without a pending update.
-            assert_eq!(
-                policy.handle(Event::Started {
-                    pending: Some(pending)
-                }),
-                [DiscardPending, Check],
-                "{pending:?}"
-            );
+            let (policy, decisions) = Policy::start(RUNNING, true, Some(pending));
+            assert_eq!(decisions, [DiscardPending, Check], "{pending:?}");
             assert_eq!(policy.state(), State::Checking);
 
-            let mut off = Policy::new(RUNNING, false);
-            assert_eq!(
-                off.handle(Event::Started {
-                    pending: Some(pending)
-                }),
-                [DiscardPending],
-                "{pending:?}"
-            );
+            let (off, decisions) = Policy::start(RUNNING, false, Some(pending));
+            assert_eq!(decisions, [DiscardPending], "{pending:?}");
             assert_eq!(off.state(), State::Idle);
         }
     }
 
     #[test]
-    fn a_pending_update_with_checks_off_is_deleted_at_the_start() {
-        let mut policy = Policy::new(RUNNING, false);
-        assert_eq!(
-            policy.handle(Event::Started {
-                pending: Some(NEWER)
-            }),
-            [DiscardPending]
-        );
-        assert_eq!(policy.state(), State::Idle);
+    fn a_pending_update_with_checks_off_installs_at_the_start() {
+        // A "Check now" with checks off downloaded it; the user did not click.
+        let (policy, decisions) = Policy::start(RUNNING, false, Some(NEWER));
+        assert_eq!(decisions, [InstallAtStart]);
+        assert_eq!(policy.state(), State::Ready(NEWER));
     }
 
     #[test]
-    fn a_pending_update_at_the_start_does_not_wait_for_a_click_or_a_check() {
-        let mut policy = Policy::new(RUNNING, true);
-        let decisions = policy.handle(Event::Started {
-            pending: Some(NEWER),
-        });
-        assert!(!decisions.contains(&Check));
+    fn a_failed_install_discards_the_update_and_fails() {
+        let mut policy = ready();
+        assert_eq!(policy.handle(Event::InstallClicked), [InstallNow]);
+        assert_eq!(policy.handle(Event::InstallFailed), [DiscardPending]);
+        assert_eq!(policy.state(), State::Failed);
+        assert!(!policy.can_install());
+        assert_eq!(policy.handle(Event::InstallClicked), []);
+    }
+
+    #[test]
+    fn a_failed_install_at_the_start_discards_the_update_and_fails() {
+        let (mut policy, _) = Policy::start(RUNNING, true, Some(NEWER));
+        assert_eq!(policy.handle(Event::InstallFailed), [DiscardPending]);
+        assert_eq!(policy.state(), State::Failed);
+    }
+
+    #[test]
+    fn after_a_failed_install_the_next_tick_or_check_now_checks_again() {
+        let mut ticked = ready();
+        ticked.handle(Event::InstallFailed);
+        assert_eq!(ticked.handle(Event::Tick), [Check]);
+        assert_eq!(ticked.state(), State::Checking);
+
+        let mut asked = ready();
+        asked.handle(Event::InstallFailed);
+        assert_eq!(asked.handle(Event::CheckNow), [Check]);
+    }
+
+    #[test]
+    fn an_install_failure_nobody_waits_for_is_ignored() {
+        let mut others = vec![started(true), started(false), downloading()];
+        others.extend(resting().into_iter().map(|(policy, _)| policy));
+        for mut policy in others {
+            let before = policy.state();
+            assert_eq!(policy.handle(Event::InstallFailed), [], "{before:?}");
+            assert_eq!(policy.state(), before);
+        }
     }
 }

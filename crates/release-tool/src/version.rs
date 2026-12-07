@@ -1,4 +1,10 @@
 //! The two values of a release: its version and its date.
+//!
+//! [`Version`] has the same shape as `protocol::SoftwareVersion` (three
+//! numbers, no suffix) but is its own type on purpose: the protocol crate
+//! pulls in tokio and postcard, which a build-time tool that only edits text
+//! files should not compile. The shape (and so the workspace version the
+//! Device reports) is what the two must agree on.
 
 use crate::Error;
 use std::fmt;

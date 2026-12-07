@@ -6,22 +6,31 @@
 //! release-tool [--root <dir>] check-tag <vX.Y.Z>
 //! ```
 //!
-//! `--root` is the repository root with Cargo.toml and CHANGELOG.md (the
-//! current folder by default). Run it through Cargo, from the root:
+//! `--root` is the repository root with Cargo.toml, CHANGELOG.md and
+//! `os/meta-tinything/conf/distro/tinything.conf` (the current folder by
+//! default). Run it through Cargo, from the root:
 //!
 //! ```text
 //! cargo run -p release-tool -- cut 0.1.0
 //! cargo update -w
 //! ```
 //!
-//! - `cut` sets `[workspace.package] version` in Cargo.toml, moves the
-//!   CHANGELOG's `## [Unreleased]` section into `## [X.Y.Z] - date` (today's
-//!   UTC date unless `--date` says another), leaves an empty Unreleased and
-//!   rewrites the compare links at the bottom (`[Unreleased]: .../compare/vX.Y.Z...HEAD`,
+//! - `cut` sets `[workspace.package] version` in Cargo.toml and
+//!   `DISTRO_VERSION` in tinything.conf (the OS version the Device reports,
+//!   which must follow the workspace version), moves the CHANGELOG's
+//!   `## [Unreleased]` section into `## [X.Y.Z] - date` (today's UTC date
+//!   unless `--date` says another), leaves an empty Unreleased and rewrites
+//!   the compare links at the bottom (`[Unreleased]: .../compare/vX.Y.Z...HEAD`,
 //!   `[X.Y.Z]: .../compare/vPREVIOUS...vX.Y.Z`, or `.../releases/tag/vX.Y.Z`
 //!   for the first release). It does not touch Cargo.lock: run `cargo update
-//!   -w` afterwards, then commit and tag `vX.Y.Z`. Nothing is written when
-//!   anything is wrong. The CHANGELOG is rewritten with LF line endings.
+//!   -w` afterwards, then commit and tag `vX.Y.Z`. The CHANGELOG is rewritten
+//!   with LF line endings.
+//!
+//!   Nothing is written when the input is wrong. The three files are first
+//!   written to `<name>.tmp` files and only then renamed into place, so a
+//!   failure while writing leaves every file as it was. A rename that fails
+//!   (a read-only or locked file) can still leave the files renamed before it
+//!   changed; the message names the file that failed.
 //! - `notes` prints the body of a section (the release notes of a release);
 //!   `--unreleased` prints the Unreleased section, which may be empty.
 //! - `check-tag` succeeds only when the tag is `v` plus the workspace version
@@ -31,7 +40,8 @@
 
 use clap::{Args, Parser, Subcommand};
 use release_tool::{
-    Date, Section, Version, body, check_tag, cut, set_workspace_version, workspace_repository,
+    DISTRO_CONF_PATH, Date, Section, Version, body, check_tag, cut, set_distro_version,
+    set_workspace_version, workspace_repository,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,8 +60,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Bumps the workspace version and moves Unreleased into the new
-    /// version's section.
+    /// Bumps the workspace version and the OS version, and moves Unreleased
+    /// into the new version's section.
     Cut {
         version: Version,
         /// The release date; today (UTC) by default.
@@ -65,14 +75,25 @@ enum Command {
     CheckTag { tag: String },
 }
 
+/// Exactly one of a version and `--unreleased`: clap enforces it, so a
+/// missing version means Unreleased.
 #[derive(Args)]
+#[group(required = true, multiple = false)]
 struct NotesArgs {
     /// The version whose section to print.
-    #[arg(required_unless_present = "unreleased", conflicts_with = "unreleased")]
     version: Option<Version>,
     /// Print the Unreleased section instead.
     #[arg(long)]
     unreleased: bool,
+}
+
+impl From<NotesArgs> for Section {
+    fn from(args: NotesArgs) -> Self {
+        match args.version {
+            Some(version) => Self::Release(version),
+            None => Self::Unreleased,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -91,6 +112,7 @@ fn run(root: &Path, command: Command) -> Result<(), String> {
     let changelog = root.join("CHANGELOG.md");
     match command {
         Command::Cut { version, date } => {
+            let distro_conf = root.join(DISTRO_CONF_PATH);
             let date = date.unwrap_or_else(|| Date::from_system_time(SystemTime::now()));
             let manifest = read(&cargo_toml)?;
             let cut_changelog = cut(
@@ -102,21 +124,19 @@ fn run(root: &Path, command: Command) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
             let bumped =
                 set_workspace_version(&manifest, version).map_err(|error| error.to_string())?;
-            write(&cargo_toml, &bumped)?;
-            write(&changelog, &cut_changelog)?;
+            let bumped_conf = set_distro_version(&read(&distro_conf)?, version)
+                .map_err(|error| error.to_string())?;
+            write_all(&[
+                (&cargo_toml, &bumped),
+                (&distro_conf, &bumped_conf),
+                (&changelog, &cut_changelog),
+            ])?;
             println!(
                 "Cut {version} ({date}). Now run `cargo update -w` to bring Cargo.lock along, then commit and tag v{version}."
             );
         }
-        Command::Notes(NotesArgs {
-            version,
-            unreleased,
-        }) => {
-            let section = match version {
-                Some(version) if !unreleased => Section::Release(version),
-                _ => Section::Unreleased,
-            };
-            let notes = body(&read(&changelog)?, section).map_err(|error| error.to_string())?;
+        Command::Notes(args) => {
+            let notes = body(&read(&changelog)?, args.into()).map_err(|error| error.to_string())?;
             if !notes.is_empty() {
                 println!("{notes}");
             }
@@ -133,6 +153,37 @@ fn read(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
 }
 
-fn write(path: &Path, text: &str) -> Result<(), String> {
-    fs::write(path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))
+/// `<path>.tmp`, next to `path` so the rename stays on one volume.
+fn temporary(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
+/// Writes every file to its temporary file, then renames them into place.
+/// Nothing changes if a write fails; see the module's notes on a rename.
+fn write_all(files: &[(&Path, &str)]) -> Result<(), String> {
+    let mut staged: Vec<(PathBuf, &Path)> = Vec::new();
+    for &(path, text) in files {
+        let temporary = temporary(path);
+        if let Err(error) = fs::write(&temporary, text) {
+            let _ = fs::remove_file(&temporary);
+            discard(&staged);
+            return Err(format!("cannot write {}: {error}", temporary.display()));
+        }
+        staged.push((temporary, path));
+    }
+    for (done, (temporary, path)) in staged.iter().enumerate() {
+        if let Err(error) = fs::rename(temporary, path) {
+            discard(&staged[done..]);
+            return Err(format!("cannot replace {}: {error}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn discard(staged: &[(PathBuf, &Path)]) {
+    for (temporary, _) in staged {
+        let _ = fs::remove_file(temporary);
+    }
 }

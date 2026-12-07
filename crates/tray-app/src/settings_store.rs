@@ -15,8 +15,6 @@ use tray_core::settings::{DeviceSettings, SettingsFile, TraySettings};
 pub struct SettingsStore {
     file: SettingsFile,
     live: watch::Sender<DeviceSettings>,
-    /// Whether the Tray app checks for updates of itself.
-    check_updates: watch::Sender<bool>,
     /// The settings as last saved (or loaded). Held from the change to the end
     /// of the save, so changes and saves happen in one order and the file
     /// never holds an older change than the Device or the Tray app has
@@ -37,7 +35,6 @@ impl SettingsStore {
             Self {
                 file,
                 live,
-                check_updates: watch::Sender::new(saved.check_updates),
                 applying: Mutex::new(saved),
             },
             connection,
@@ -51,7 +48,10 @@ impl SettingsStore {
 
     /// Whether the Tray app checks for updates of itself.
     pub fn check_updates(&self) -> bool {
-        *self.check_updates.borrow()
+        self.applying
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .check_updates
     }
 
     /// Applies `settings` to the Device without saving them: for a slider
@@ -80,7 +80,6 @@ impl SettingsStore {
     /// [`apply`](Self::apply).
     pub fn set_check_updates(&self, check_updates: bool) -> io::Result<()> {
         let mut applying = self.applying.lock().unwrap_or_else(PoisonError::into_inner);
-        self.check_updates.send_replace(check_updates);
         applying.check_updates = check_updates;
         self.file.save(&applying)
     }

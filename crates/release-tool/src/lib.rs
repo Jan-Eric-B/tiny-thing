@@ -2,10 +2,12 @@
 
 mod cargo_toml;
 mod changelog;
+mod distro_conf;
 mod version;
 
 pub use cargo_toml::{set_workspace_version, workspace_repository, workspace_version};
 pub use changelog::{Section, body, cut};
+pub use distro_conf::{DISTRO_CONF_PATH, distro_version, set_distro_version};
 pub use version::{Date, Version};
 
 /// Why a release command cannot go on. The message is what the command prints.
@@ -29,6 +31,8 @@ pub enum Error {
     TagMismatch { tag: String, workspace: Version },
     #[error("Cargo.toml has no `{0}` in its [workspace.package] table")]
     NoWorkspaceField(&'static str),
+    #[error("the distro configuration has no `DISTRO_VERSION = \"X.Y.Z\"` line")]
+    NoDistroVersion,
 }
 
 /// Checks that `tag` (`vX.Y.Z`) is the workspace version and that the

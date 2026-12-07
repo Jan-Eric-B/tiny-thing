@@ -4,20 +4,30 @@
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
 
+use release_tool::{DISTRO_CONF_PATH, Date};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::SystemTime;
 use tempfile::TempDir;
+
+/// The distro configuration: the OS's version is written here too.
+const DISTRO_CONF: &str =
+    "DISTRO = \"tinything\"\nDISTRO_VERSION = \"0.1.0\"\nDISTRO_NAME = \"TinyThing OS\"\n";
 
 const CARGO_TOML: &str = "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nrepository = \"https://example.test/o/r\"\n";
 
 const CHANGELOG: &str = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- A thing.\n\n[Unreleased]: https://example.test/o/r/commits/main\n";
 
-/// A repository root with a Cargo.toml and a CHANGELOG.md.
+/// A repository root with a Cargo.toml, a CHANGELOG.md and the distro
+/// configuration.
 fn root() -> TempDir {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("Cargo.toml"), CARGO_TOML).unwrap();
     fs::write(root.path().join("CHANGELOG.md"), CHANGELOG).unwrap();
+    let conf = root.path().join(DISTRO_CONF_PATH);
+    fs::create_dir_all(conf.parent().unwrap()).unwrap();
+    fs::write(conf, DISTRO_CONF).unwrap();
     root
 }
 
@@ -43,7 +53,7 @@ fn read(root: &Path, name: &str) -> String {
 }
 
 #[test]
-fn cut_bumps_the_version_and_moves_unreleased_into_the_new_section() {
+fn cut_bumps_every_version_source_and_moves_unreleased_into_the_new_section() {
     let root = root();
 
     let output = run(root.path(), &["cut", "0.2.0", "--date", "2026-12-07"]);
@@ -52,6 +62,11 @@ fn cut_bumps_the_version_and_moves_unreleased_into_the_new_section() {
     assert_eq!(
         read(root.path(), "Cargo.toml"),
         CARGO_TOML.replace("0.1.0", "0.2.0")
+    );
+    // The OS version the Device reports follows the workspace version.
+    assert_eq!(
+        read(root.path(), DISTRO_CONF_PATH),
+        DISTRO_CONF.replace("0.1.0", "0.2.0")
     );
     assert_eq!(
         read(root.path(), "CHANGELOG.md"),
@@ -68,7 +83,9 @@ fn cut_bumps_the_version_and_moves_unreleased_into_the_new_section() {
 fn cut_without_a_date_uses_today() {
     let root = root();
 
+    let before = Date::from_system_time(SystemTime::now());
     let output = run(root.path(), &["cut", "0.2.0"]);
+    let after = Date::from_system_time(SystemTime::now());
 
     assert!(output.status.success(), "{}", stderr(&output));
     let changelog = read(root.path(), "CHANGELOG.md");
@@ -76,29 +93,13 @@ fn cut_without_a_date_uses_today() {
         .lines()
         .find(|line| line.starts_with("## [0.2.0] - "))
         .unwrap();
-    let date = heading.strip_prefix("## [0.2.0] - ").unwrap();
-    assert!(date.parse::<DateShape>().is_ok(), "{date:?}");
-}
-
-/// Only checks that a text looks like `YYYY-MM-DD` (the tool's own parser is
-/// tested in the library).
-struct DateShape;
-
-impl std::str::FromStr for DateShape {
-    type Err = ();
-
-    fn from_str(text: &str) -> Result<Self, ()> {
-        let bytes = text.as_bytes();
-        let shaped = bytes.len() == 10
-            && bytes.iter().enumerate().all(|(at, byte)| {
-                if at == 4 || at == 7 {
-                    *byte == b'-'
-                } else {
-                    byte.is_ascii_digit()
-                }
-            });
-        if shaped { Ok(Self) } else { Err(()) }
-    }
+    let date: Date = heading
+        .strip_prefix("## [0.2.0] - ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Either side of midnight UTC, if the run straddled it.
+    assert!(date == before || date == after, "{date}");
 }
 
 #[test]
@@ -110,17 +111,10 @@ fn a_failed_cut_changes_no_file() {
             .success()
     );
     let changelog = read(root.path(), "CHANGELOG.md");
-    let changelog = changelog.replacen(
-        "## [Unreleased]
-",
-        "## [Unreleased]
-
-- Next.
-",
-        1,
-    );
+    let changelog = changelog.replacen("## [Unreleased]\n", "## [Unreleased]\n\n- Next.\n", 1);
     fs::write(root.path().join("CHANGELOG.md"), &changelog).unwrap();
     let manifest = read(root.path(), "Cargo.toml");
+    let conf = read(root.path(), DISTRO_CONF_PATH);
 
     let output = run(root.path(), &["cut", "0.1.5", "--date", "2026-12-08"]);
 
@@ -133,6 +127,36 @@ fn a_failed_cut_changes_no_file() {
     );
     assert_eq!(read(root.path(), "Cargo.toml"), manifest);
     assert_eq!(read(root.path(), "CHANGELOG.md"), changelog);
+    assert_eq!(read(root.path(), DISTRO_CONF_PATH), conf);
+}
+
+#[test]
+fn a_cut_that_cannot_write_changes_no_file() {
+    let root = root();
+    // A folder where the CHANGELOG's temporary file should go: writing it
+    // fails after the tool has prepared the other files.
+    fs::create_dir(root.path().join("CHANGELOG.md.tmp")).unwrap();
+
+    let output = run(root.path(), &["cut", "0.2.0", "--date", "2026-12-07"]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("CHANGELOG.md.tmp"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(read(root.path(), "Cargo.toml"), CARGO_TOML);
+    assert_eq!(read(root.path(), "CHANGELOG.md"), CHANGELOG);
+    assert_eq!(read(root.path(), DISTRO_CONF_PATH), DISTRO_CONF);
+    // No temporary file is left behind.
+    assert!(!root.path().join("Cargo.toml.tmp").exists());
+    assert!(
+        !root
+            .path()
+            .join(DISTRO_CONF_PATH)
+            .with_extension("conf.tmp")
+            .exists()
+    );
 }
 
 #[test]
@@ -248,5 +272,16 @@ fn a_missing_file_is_named_in_the_message() {
         stderr(&output).contains("CHANGELOG.md"),
         "{}",
         stderr(&output)
+    );
+}
+
+#[test]
+fn notes_takes_a_version_or_unreleased_but_not_both() {
+    let root = root();
+
+    assert!(
+        !run(root.path(), &["notes", "0.1.0", "--unreleased"])
+            .status
+            .success()
     );
 }

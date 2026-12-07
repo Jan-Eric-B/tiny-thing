@@ -615,6 +615,19 @@ mod drift {
         );
     }
 
+    /// The OS package's version defaults to the workspace version, and the
+    /// OS reports `DISTRO_VERSION` as its `VERSION_ID`: if they differ, the
+    /// Tray app sends the same OS update again and again.
+    #[test]
+    fn the_os_version_is_the_workspace_version() {
+        let conf = read_from_repository("os/meta-tinything/conf/distro/tinything.conf");
+        assert_eq!(
+            quoted_value(&conf, "DISTRO_VERSION", " = "),
+            env!("CARGO_PKG_VERSION"),
+            "`release-tool cut` sets both"
+        );
+    }
+
     #[test]
     fn the_flashthing_version_is_the_one_the_build_vm_pins() {
         let script = read_from_repository("os/scripts/host-setup.sh");

@@ -169,11 +169,7 @@ pub fn cut(
             })
             .map(|&line| line.to_owned()),
     );
-    Ok(out.join(
-        "
-",
-    ) + "
-")
+    Ok(out.join("\n") + "\n")
 }
 
 /// The body of `section`: everything between its heading and the next one,
@@ -185,10 +181,7 @@ pub fn body(changelog: &str, section: Section) -> Result<String, Error> {
     let (heading, end) = layout
         .section(&label)
         .ok_or_else(|| Error::NoSection(label.clone()))?;
-    let body = layout.trimmed(heading + 1, end).join(
-        "
-",
-    );
+    let body = layout.trimmed(heading + 1, end).join("\n");
     if body.is_empty() && section != Section::Unreleased {
         return Err(Error::EmptySection(label));
     }
