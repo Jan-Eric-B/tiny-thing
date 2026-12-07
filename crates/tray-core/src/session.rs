@@ -38,9 +38,10 @@ const VOLUME_QUEUE: usize = 16;
 const ARTWORK_REQUEST_QUEUE: usize = 4;
 
 /// How long nothing playing is held back after something played. Some
-/// players clear the title for a moment during a song change; when the next
-/// title follows within this time, the Device never shows the gap. Short
-/// enough that stopping a player still shows on the Device promptly.
+/// players clear the title or close their Media session for a moment during
+/// a song change; when the next title follows within this time, the Device
+/// never shows the gap (the Clock, which shows at once for nothing playing).
+/// Short enough that closing a player still shows on the Device promptly.
 pub const NOTHING_PLAYING_HOLD: Duration = Duration::from_millis(500);
 
 /// How far a reported position may be from where the Device has moved it on

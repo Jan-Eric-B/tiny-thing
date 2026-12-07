@@ -37,10 +37,23 @@ impl Face {
     }
 }
 
+/// What Now Playing has, as far as the Clock goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    /// A song shows and plays.
+    Playing,
+    /// A song shows and does not play (paused or stopped, or the Device not
+    /// Connected), or nothing has been reported yet.
+    Paused,
+    /// Nothing to show: no Media session, or one without a title.
+    Nothing,
+}
+
 /// The computer's Clock, and whether the Clock screen or Now Playing shows:
 /// the Clock once the computer's Clock is known and either the back button
-/// chose it or nothing has played (nothing, or paused) for `idle_after`; Now
-/// Playing otherwise.
+/// chose it, Now Playing has had nothing to show since it last gave way to
+/// the Clock, or a song shown has not played for `idle_after`; Now Playing
+/// otherwise.
 #[derive(Debug)]
 pub struct ClockScreen {
     idle_after: Duration,
@@ -49,18 +62,24 @@ pub struct ClockScreen {
     clock: Option<(Clock, Instant)>,
     /// Chosen with the back button; stays until the back button again.
     chosen: bool,
-    /// Since when nothing has played; `None` while something plays.
-    idle_since: Option<Instant>,
+    activity: Activity,
+    /// When the Clock shows by itself, should nothing play until then: at
+    /// once with nothing to show, `idle_after` after a song shown stopped
+    /// playing; `None` while something plays.
+    idle_until: Option<Instant>,
 }
 
 impl ClockScreen {
-    /// No Clock known yet, and nothing has played since `now`.
+    /// No Clock known yet, and nothing reported since `now`: the Clock may
+    /// show `idle_after` from now, so the Now Playing that the Device daemon
+    /// kept does not have to beat the computer's Clock to the screen.
     pub fn new(idle_after: Duration, now: Instant) -> Self {
         Self {
             idle_after,
             clock: None,
             chosen: false,
-            idle_since: Some(now),
+            activity: Activity::Paused,
+            idle_until: Some(now + idle_after),
         }
     }
 
@@ -69,13 +88,20 @@ impl ClockScreen {
         self.clock = Some((clock, now));
     }
 
-    /// Whether something plays from `now` on.
-    pub fn playing(&mut self, playing: bool, now: Instant) {
-        if playing {
-            self.idle_since = None;
-        } else if self.idle_since.is_none() {
-            self.idle_since = Some(now);
+    /// What Now Playing has from `now` on: playing ends the Clock that shows
+    /// by itself, a song that stops playing or appears paused starts the
+    /// count of `idle_after` towards it, and nothing to show brings it at
+    /// once.
+    pub fn activity(&mut self, activity: Activity, now: Instant) {
+        if activity == self.activity {
+            return;
         }
+        self.activity = activity;
+        self.idle_until = match activity {
+            Activity::Playing => None,
+            Activity::Paused => Some(now + self.idle_after),
+            Activity::Nothing => Some(now),
+        };
     }
 
     /// The back button, at `now`: the Clock gives way to Now Playing, which
@@ -87,8 +113,8 @@ impl ClockScreen {
         }
         if self.shows(now) {
             self.chosen = false;
-            if self.idle_since.is_some() {
-                self.idle_since = Some(now);
+            if self.idle_until.is_some() {
+                self.idle_until = Some(now + self.idle_after);
             }
         } else {
             self.chosen = true;
@@ -110,13 +136,13 @@ impl ClockScreen {
         if self.shows(now) {
             Some(now + clock.until_next_minute())
         } else {
-            self.idle_until().filter(|&until| until > now)
+            self.idle_until.filter(|&until| until > now)
         }
     }
 
     /// Whether the Clock shows at `now`.
     fn shows(&self, now: Instant) -> bool {
-        self.clock.is_some() && (self.chosen || self.idle_until().is_some_and(|until| now >= until))
+        self.clock.is_some() && (self.chosen || self.idle_until.is_some_and(|until| now >= until))
     }
 
     /// The computer's Clock as it is at `now`; `None` while it is not known.
@@ -124,10 +150,5 @@ impl ClockScreen {
         self.clock
             .as_ref()
             .map(|(clock, arrived)| clock.clone().aged(now.saturating_duration_since(*arrived)))
-    }
-
-    /// When the Clock shows by itself, should nothing play until then.
-    fn idle_until(&self) -> Option<Instant> {
-        self.idle_since.map(|since| since + self.idle_after)
     }
 }

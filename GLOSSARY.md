@@ -120,7 +120,7 @@ _Avoid_: Heartbeat (for this check), keep-alive
 ### Screens
 
 **Clock**:
-The Device screen that shows the computer's time and date, large. It shows when nothing has played for two minutes or when the back button chooses it, and only once the Device has been Connected since it started.
+The Device screen that shows the computer's time and date, large. It shows at once when nothing plays (no Media session, or one without a title), when a song has been paused or stopped for two minutes, or when the back button chooses it, and only once the Device has been Connected since it started.
 _Avoid_: Idle screen, screensaver, standby
 
 ### Screen and settings

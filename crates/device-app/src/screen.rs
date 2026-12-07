@@ -3,7 +3,7 @@
 
 use crate::artworks::{Artworks, Shown, TakenIn};
 use crate::backlight::{ScreenBacklight, Woke};
-use crate::clock_face::ClockScreen;
+use crate::clock_face::{Activity, ClockScreen};
 use crate::input::DeviceAction;
 use crate::line_scroll::{Line, LineScroll};
 use crate::play_pause::PlayPause;
@@ -746,13 +746,21 @@ impl State {
     /// Takes in whether anything plays: the play/pause state shown is
     /// playing, and the Device is Connected, as what the computer last
     /// reported as playing may long have stopped otherwise. Playing ends the
-    /// Clock that shows for nothing playing; anything else starts the count
-    /// towards it ([`IDLE_AFTER`]).
+    /// Clock that shows for nothing playing; a song shown that does not play
+    /// starts the count towards it ([`IDLE_AFTER`]); nothing to show (no
+    /// Media session) brings it at once ([`Activity`]). A song that waits
+    /// for its Artwork after nothing has not shown yet, so the Clock stays
+    /// until it does.
     fn update_idle(self: &Rc<Self>) {
         let playing =
             self.play_pause.borrow().shown() == PlaybackState::Playing && self.connected.get();
+        let activity = match *self.on_screen.borrow() {
+            OnScreen::Nothing { .. } => Activity::Nothing,
+            OnScreen::Song { .. } | OnScreen::NotYet if playing => Activity::Playing,
+            OnScreen::Song { .. } | OnScreen::NotYet => Activity::Paused,
+        };
         let now = self.now();
-        self.clock_screen.borrow_mut().playing(playing, now);
+        self.clock_screen.borrow_mut().activity(activity, now);
         self.backlight.playing(playing);
         self.show_screen();
     }

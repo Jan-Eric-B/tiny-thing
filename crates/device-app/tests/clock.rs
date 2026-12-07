@@ -1,5 +1,6 @@
 //! Seam 3 (Slint testing backend), with a fake clock: the Clock screen shows
-//! after two minutes in which nothing has played, or when the back button
+//! at once when Now Playing has nothing to show (no Media session), after two
+//! minutes in which a song shown has not played, or when the back button
 //! chooses it, and only once the Device has the computer's Clock; it keeps
 //! running after the connection drops.
 
@@ -7,7 +8,7 @@
 #![allow(clippy::unwrap_used)]
 
 use device_app::AppWindow;
-use device_app::screen::{IDLE_AFTER, Screen};
+use device_app::screen::{ARTWORK_WAIT, IDLE_AFTER, Screen};
 use i_slint_backend_testing::ElementHandle;
 use protocol::local::DaemonMessage;
 use protocol::{Clock, DateText, HourCycle, InputAction, NowPlaying, PlaybackState, UtcOffset};
@@ -125,16 +126,26 @@ impl Harness {
             .is_some()
     }
 
-    /// Nothing plays for the two minutes, and the Clock shows.
+    /// The song shown is paused for the two minutes, and the Clock shows.
     fn idle(&self) {
-        self.report(None);
+        self.report(Some(PlaybackState::Paused));
         self.advance(IDLE_AFTER);
         assert!(self.clock().is_some(), "no Clock after {IDLE_AFTER:?} idle");
     }
 }
 
 #[test]
-fn the_clock_shows_after_two_minutes_in_which_nothing_has_played() {
+fn with_no_media_session_the_clock_shows_at_once() {
+    let harness = Harness::new();
+    harness.connect();
+
+    harness.report(None);
+
+    assert_eq!(harness.clock().as_deref(), Some("14:05"));
+}
+
+#[test]
+fn a_player_that_goes_away_while_playing_gives_way_to_the_clock_at_once() {
     let harness = Harness::new();
     harness.connect();
     harness.report(Some(PlaybackState::Playing));
@@ -142,12 +153,128 @@ fn the_clock_shows_after_two_minutes_in_which_nothing_has_played() {
     assert_eq!(harness.clock(), None, "a Clock while playing");
 
     harness.report(None);
+
+    // 13:05:30 UTC, 10 minutes on, at UTC+1.
+    assert_eq!(harness.clock().as_deref(), Some("14:15"));
+}
+
+#[test]
+fn a_song_left_paused_for_a_minute_gives_way_to_the_clock_at_once_when_its_player_goes_away() {
+    let harness = Harness::new();
+    harness.connect();
+    harness.report(Some(PlaybackState::Paused));
+    harness.advance(Duration::from_secs(60));
+    assert_eq!(harness.clock(), None);
+
+    harness.report(None);
+
+    assert_eq!(harness.clock().as_deref(), Some("14:06"));
+}
+
+#[test]
+fn a_media_session_appearing_brings_now_playing_back_for_two_minutes_while_paused() {
+    let harness = Harness::new();
+    harness.connect();
+    harness.report(None);
+    assert!(harness.clock().is_some());
+
+    harness.report(Some(PlaybackState::Paused));
+    // A new song waits for its own Artwork, at most this long, before it
+    // shows; the Clock stays until then, so the screen never goes black.
+    harness.advance(ARTWORK_WAIT);
+    assert_eq!(harness.clock(), None);
+    assert!(harness.shows("Teardrop"));
+
+    // The two minutes count from when the song shows.
     harness.advance(IDLE_AFTER - SECOND);
+    assert_eq!(harness.clock(), None);
+    harness.advance(SECOND);
+    assert_eq!(harness.clock().as_deref(), Some("14:07"));
+}
+
+#[test]
+fn a_media_session_that_plays_brings_now_playing_back_for_good() {
+    let harness = Harness::new();
+    harness.connect();
+    harness.report(None);
+
+    harness.report(Some(PlaybackState::Playing));
+    harness.advance(ARTWORK_WAIT);
+    assert_eq!(harness.clock(), None);
+    assert!(harness.shows("Teardrop"));
+
+    harness.advance(Duration::from_secs(600));
+    assert_eq!(harness.clock(), None);
+}
+
+#[test]
+fn a_dial_press_with_no_media_session_leaves_the_clock() {
+    let harness = Harness::new();
+    harness.connect();
+    harness.report(None);
+
+    harness.press_key(Key::Return);
+
+    // Sent all the same: the computer decides whether anything plays.
+    assert_eq!(harness.sent.take(), [InputAction::PlayPause]);
+    assert!(
+        harness.clock().is_some(),
+        "nothing to show, yet the Clock went"
+    );
+}
+
+#[test]
+fn with_no_media_session_the_back_button_switches_between_the_clock_and_now_playing() {
+    let harness = Harness::new();
+    harness.connect();
+    harness.report(None);
+    assert_eq!(harness.clock().as_deref(), Some("14:05"));
+
+    harness.press_back();
+    assert_eq!(harness.clock(), None);
+    assert_eq!(harness.sent.take(), []);
+
+    harness.press_back();
+    assert_eq!(harness.clock().as_deref(), Some("14:05"));
+}
+
+#[test]
+fn leaving_the_clock_for_no_media_session_with_the_back_button_counts_two_minutes() {
+    let harness = Harness::new();
+    harness.connect();
+    harness.report(None);
+
+    harness.press_back();
+    harness.advance(IDLE_AFTER - SECOND);
+    assert_eq!(harness.clock(), None);
+    // Nothing reported again (a new connection, say) changes nothing.
+    harness.report(None);
     assert_eq!(harness.clock(), None);
 
     harness.advance(SECOND);
-    // 13:05:30 UTC, 10 minutes and 2 on, at UTC+1.
-    assert_eq!(harness.clock().as_deref(), Some("14:17"));
+    assert_eq!(harness.clock().as_deref(), Some("14:07"));
+}
+
+#[test]
+fn with_no_media_session_the_clock_shows_as_soon_as_the_device_is_connected() {
+    let harness = Harness::new();
+    harness.report(None);
+    assert_eq!(harness.clock(), None);
+
+    harness.connect();
+
+    assert_eq!(harness.clock().as_deref(), Some("14:05"));
+}
+
+#[test]
+fn before_any_now_playing_arrives_the_clock_waits_the_two_minutes() {
+    let harness = Harness::new();
+    harness.connect();
+
+    harness.advance(IDLE_AFTER - SECOND);
+    assert_eq!(harness.clock(), None);
+    harness.advance(SECOND);
+    assert!(harness.clock().is_some());
 }
 
 #[test]

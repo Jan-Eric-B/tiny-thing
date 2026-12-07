@@ -48,7 +48,7 @@ TinyThing: a Tray app on the computer and TinyThing OS with its own software on 
 14. As a listener, I want to turn the dial to change the Volume in small steps, so that I can adjust loudness from the Device.
 15. As a listener, I want the Device to show the Volume level briefly while I turn the dial, so that I know where it is.
 16. As a listener, I want buttons 1, 2 and 3 to be previous, play/pause and next, so that I can skip without looking.
-17. As a listener, I want the back button to switch between the Now Playing screen and the clock screen, so that I can choose what the Device shows.
+17. As a listener, I want the back button to switch between the Now Playing screen and the clock screen, also when no player is open, so that I can choose what the Device shows.
 18. As a listener, I want on-screen buttons for previous, play/pause and next, so that I can use touch as well.
 19. As a listener, I want to tap the progress bar to seek, so that I can jump within a song.
 20. As a listener, I want my input to take effect immediately on the Device and be corrected only if the computer disagrees, so that controls feel instant.
@@ -56,7 +56,7 @@ TinyThing: a Tray app on the computer and TinyThing OS with its own software on 
 
 ### Idle and offline
 
-22. As a desk user, I want a large clock when nothing has played for two minutes, so that the Device stays useful while idle.
+22. As a desk user, I want a large clock at once when no player is open (nothing playing), and when a song has been paused or stopped for two minutes, so that the Device stays useful while idle and never shows an empty screen.
 23. As a desk user, I want the clock to show the computer's time and time zone, so that it is correct even though the Device has no internet.
 24. As a desk user, I want the Device to show no clock rather than a wrong one before it has ever been Connected since boot, so that it never misleads me.
 25. As a desk user, I want the clock to keep running when the connection drops, together with a small "not connected" hint, so that a drop is visible but not alarming.
@@ -152,7 +152,7 @@ The decisions and their reasons that are expensive to reverse are recorded as AD
 
 ### Device screens and input
 
-- Screens: Now Playing; Clock (after 2 minutes with nothing playing, or chosen with the back button); Not connected hint layered over the Clock. No clock before the first time since boot that the Device is Connected.
+- Screens: Now Playing; Clock (at once when nothing plays, that is no Media session or one without a title; after 2 minutes with a song paused or stopped, or the Device not Connected; or chosen with the back button); Not connected hint layered over the Clock. No clock before the first time since boot that the Device is Connected.
 - Input: dial turn = Volume ±2 %; dial press = play/pause; buttons 1/2/3 = previous / play-pause / next; button 4 = screen off/on; back button = toggle Now Playing / Clock; touch = on-screen controls and seek on the progress bar. Input is applied optimistically on the Device and corrected by the next state from the Tray app.
 
 ### Updates
