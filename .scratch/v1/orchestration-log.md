@@ -220,3 +220,4 @@ Run started 2026-12-07 from "Next session (written 2026-12-06, end of day)". Use
 - Main checks after e7be1f5 + a6329e1: green (1197 tests, clippy, fmt).
 - Fix C done (Opus, high; context ~347k, over the guideline: split P4 into P4a/P4b): cherry-picked cleanly as b5fde26. Answers to its questions and the P4 split in ticket 14. Fix B (ticket 16 review; Sonnet, high) started in ../tt-16fix at b5fde26. Worktree tt-14fix removed.
 - Main checks after b5fde26: green (1231 tests, clippy, fmt).
+- Build limit relaxed to three worktrees (each target about 30 GB without incremental; 224 GB free). Ticket 14 P4a (BeginOs path; Opus, high) started in ../tt-14p4 at 70ea57b, beside Fix D and Fix B.
