@@ -127,9 +127,9 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         set_device_settings,
         preview_device_settings,
         watch_status,
-        self_update::check_now,
-        self_update::install_now,
-        self_update::watch_self_update,
+        self_update::commands::check_now,
+        self_update::commands::install_now,
+        self_update::commands::watch_self_update,
     ]
 }
 
@@ -168,7 +168,10 @@ pub async fn set_check_updates(
     enabled: bool,
 ) -> Result<(), CommandError> {
     let saved = store.set_check_updates(enabled);
-    self_update.checks_toggled(enabled);
+    if let Err(error) = self_update.checks_toggled(enabled) {
+        // A build that does not update itself has nothing to turn on or off.
+        tracing::debug!(%error, "the update service did not hear the toggle");
+    }
     if let Err(error) = saved {
         tracing::error!(%error, "cannot save the update checks setting");
         return Err(CommandError(format!(
@@ -253,30 +256,38 @@ pub async fn preview_device_settings(
 
 /// Sends the current state of the connection to the Device through
 /// `on_status` at once and every change after it, until the window is
-/// destroyed (sending to a destroyed window still succeeds, so the window
-/// is watched).
+/// destroyed.
 #[tauri::command]
 pub async fn watch_status(
     window: WebviewWindow,
     status: State<'_, StatusWatch>,
     on_status: Channel<StatusView>,
 ) -> Result<(), CommandError> {
+    stream_status(
+        status.inner().clone(),
+        |status| on_status.send(status).is_ok(),
+        destroyed(&window),
+    )
+    .await;
+    Ok(())
+}
+
+/// Completes when `window` is destroyed. A command that streams to the
+/// window stops then: sending to a destroyed window still succeeds, so the
+/// window itself is watched.
+pub fn destroyed(window: &WebviewWindow) -> impl Future<Output = ()> + use<> {
     let destroyed = Arc::new(Notify::new());
     window.on_window_event({
         let destroyed = Arc::clone(&destroyed);
         move |event| {
             if matches!(event, WindowEvent::Destroyed) {
+                // Kept until awaited, so a window destroyed before the first
+                // poll is not missed.
                 destroyed.notify_one();
             }
         }
     });
-    stream_status(
-        status.inner().clone(),
-        |status| on_status.send(status).is_ok(),
-        destroyed.notified(),
-    )
-    .await;
-    Ok(())
+    async move { destroyed.notified().await }
 }
 
 /// Calls `send` with the status for the current connection state, Device

@@ -3,21 +3,21 @@
 //! the passive install mode). A build without that configuration, and every
 //! debug build, does not update itself.
 
-use super::{PendingStore, Release, SelfUpdate, Updater, UpdaterError};
+use super::{DeviceUpdates, PendingStore, Release, SelfUpdate, Updater, UpdaterError};
 use crate::shell::TRAY_ICON;
-use protocol::{Percent, SoftwareVersion};
-use tauri::{AppHandle, Context, Manager, Runtime, async_runtime};
+use protocol::Percent;
+use tauri::{AppHandle, Manager, Runtime, async_runtime};
 use tauri_plugin_updater::{Update, UpdaterExt};
-use tokio::sync::watch;
-use tray_core::app_update::AppUpdateProgress;
 
-/// The folder of the pending update in the app's local data folder.
+/// The folder of the pending update in the app's local data folder. The
+/// uninstaller deletes it (`windows/hooks.nsh`).
 const PENDING_FOLDER: &str = "self-update";
 
-/// Whether this build updates itself: a release build whose configuration
-/// has the updater's (the release configuration's).
-pub fn configured<R: Runtime>(context: &Context<R>) -> bool {
-    !cfg!(debug_assertions) && context.config().plugins.0.contains_key("updater")
+/// Whether this build updates itself: not a `debug` build, and one whose
+/// configuration has the updater's (`has_updater`: the release
+/// configuration's).
+pub fn configured(debug: bool, has_updater: bool) -> bool {
+    !debug && has_updater
 }
 
 /// `builder` with the updater plugin when `configured`: the plugin fails to
@@ -31,14 +31,15 @@ pub fn with_plugin<R: Runtime>(builder: tauri::Builder<R>, configured: bool) -> 
 }
 
 /// Starts the self-update service ([`super::start`]) when the build is
-/// `configured`, with checks on or off (`checks`) and following the App
-/// update `progress`. A pending update installs here, before the Tray app
-/// shows anything; on success the process ends.
+/// `configured`, with checks on or off (`checks`) and reading the
+/// connection's Device updates (`devices`) before it installs. A pending
+/// update installs here, before the Tray app shows anything; on success the
+/// process ends.
 pub fn start(
     app: &AppHandle,
     configured: bool,
     checks: bool,
-    progress: watch::Receiver<AppUpdateProgress>,
+    devices: DeviceUpdates,
 ) -> SelfUpdate {
     let running = tray_core::TRAY_APP_VERSION;
     if !configured {
@@ -60,11 +61,13 @@ pub fn start(
         }
     };
     // The service's tasks are spawned inside the runtime.
-    async_runtime::block_on(async {
-        let self_update = super::start(updater, PendingStore::new(folder), running, checks);
-        self_update.follow_device_updates(progress);
-        self_update
-    })
+    async_runtime::block_on(super::start(
+        updater,
+        PendingStore::new(folder),
+        running,
+        checks,
+        devices,
+    ))
 }
 
 struct TauriUpdater {
@@ -97,8 +100,8 @@ impl TauriUpdater {
     /// `release`.
     fn update(&self, release: &Release) -> Result<Update, UpdaterError> {
         self.updater
-            .restore_update(release.manifest.clone())?
-            .ok_or_else(|| UpdaterError(format!("{} is not newer any more", release.version)))
+            .restore_update(release.manifest().clone())?
+            .ok_or_else(|| UpdaterError(format!("{} is not newer any more", release.version())))
     }
 }
 
@@ -113,13 +116,7 @@ impl Updater for TauriUpdater {
         let Some(update) = self.updater.check().await? else {
             return Ok(None);
         };
-        let version = update.version.parse::<SoftwareVersion>().map_err(|error| {
-            UpdaterError(format!("the release version {}: {error}", update.version))
-        })?;
-        Ok(Some(Release {
-            version,
-            manifest: update.raw_json,
-        }))
+        Release::from_manifest(update.raw_json).map(Some)
     }
 
     async fn download(
@@ -214,6 +211,53 @@ mod tests {
         let mut share = DownloadShare::default();
         assert_eq!(share.add(10, None), None);
         assert_eq!(share.add(10, Some(0)), None);
+    }
+
+    #[test]
+    fn only_a_release_build_with_the_updater_configured_updates_itself() {
+        assert!(configured(false, true));
+        assert!(!configured(true, true));
+        assert!(!configured(false, false));
+        assert!(!configured(true, false));
+    }
+
+    fn config(json: &str) -> serde_json::Value {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn only_the_release_configuration_configures_the_updater() {
+        let plain = config(include_str!("../../tauri.conf.json"));
+        assert_eq!(plain.pointer("/plugins/updater"), None);
+        assert_eq!(plain.pointer("/bundle/createUpdaterArtifacts"), None);
+
+        let release = config(include_str!("../../tauri.release.conf.json"));
+        let endpoints = release
+            .pointer("/plugins/updater/endpoints")
+            .and_then(serde_json::Value::as_array)
+            .unwrap();
+        assert!(!endpoints.is_empty());
+        for endpoint in endpoints {
+            assert!(
+                endpoint.as_str().unwrap().starts_with("https://"),
+                "{endpoint}"
+            );
+        }
+        assert_eq!(
+            release.pointer("/plugins/updater/requireSignedVersion"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            release.pointer("/bundle/createUpdaterArtifacts"),
+            Some(&serde_json::Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn the_uninstaller_deletes_the_pending_folder() {
+        let hooks = include_str!("../../windows/hooks.nsh");
+        let folder = format!(r#"RMDir /r "$LOCALAPPDATA\${{BUNDLEID}}\{PENDING_FOLDER}""#);
+        assert!(hooks.contains(&folder), "{folder}");
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use crate::commands::{self, StatusWatch};
 use crate::diagnostics::DiagnosticsSource;
 use crate::forwarding::{Stopped, forward_to_device};
-use crate::self_update::tauri_updater;
+use crate::self_update::{DeviceUpdates, tauri_updater};
 use crate::settings_store::SettingsStore;
 use crate::tauri_notifier::TauriNotifier;
 use crate::windows_usb::WindowsUsbDevices;
@@ -66,7 +66,10 @@ pub fn run(
     device_app_package: Option<&Path>,
 ) -> Result<i32, ShellError> {
     let context = tauri::generate_context!();
-    let self_updating = tauri_updater::configured(&context);
+    let self_updating = tauri_updater::configured(
+        cfg!(debug_assertions),
+        context.config().plugins.0.contains_key("updater"),
+    );
     let app = tauri_updater::with_plugin(tauri::Builder::default(), self_updating)
         .plugin(
             tauri_plugin_autostart::Builder::new()
@@ -102,7 +105,10 @@ pub fn run(
         app.handle(),
         self_updating,
         store.check_updates(),
-        app_update.clone(),
+        DeviceUpdates {
+            app: app_update.clone(),
+            os: connection.os_update(),
+        },
     );
     app.manage(self_update);
     // Lives until the Tray app quits: dropping it stops the watching.
