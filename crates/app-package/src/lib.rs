@@ -242,24 +242,13 @@ impl Package {
     /// Whether the payload is what the manifest states: within
     /// [`MAX_PAYLOAD_LEN`], of the stated length and with the stated hash. A
     /// Device refuses a package that fails this (as damaged or too large), so
-    /// a program that sends one can find out first. Says nothing about the
-    /// signature: that needs a trusted key ([`Verifier`]).
+    /// a program that sends one can find out first: it runs the same check
+    /// the [`Verifier`] makes of the payload, with the same answers. Says
+    /// nothing about the signature: that needs a trusted key.
     pub fn check_payload(&self) -> Result<(), VerifyError> {
-        let payload_len = self.payload.len() as u64;
-        if payload_len > MAX_PAYLOAD_LEN {
-            return Err(VerifyError::TooLarge { payload_len });
-        }
-        let manifest = self.manifest();
-        if payload_len != manifest.payload_len {
-            return Err(VerifyError::Length {
-                expected: manifest.payload_len,
-                received: payload_len,
-            });
-        }
-        if Sha256Hash(Sha256::digest(&self.payload).into()) != manifest.payload_sha256 {
-            return Err(VerifyError::HashMismatch);
-        }
-        Ok(())
+        let mut check = PayloadCheck::new(self.manifest().clone())?;
+        check.update(&self.payload)?;
+        check.finish().map(drop)
     }
 }
 
@@ -314,9 +303,7 @@ fn signed_bytes(manifest: &[u8]) -> Vec<u8> {
 /// is refused; there is no recovering a Verifier.
 #[derive(Debug)]
 pub struct Verifier {
-    manifest: Manifest,
-    received: u64,
-    hasher: Sha256,
+    payload: PayloadCheck,
 }
 
 impl Verifier {
@@ -337,7 +324,45 @@ impl Verifier {
                 &Signature::from_bytes(&signed.signature),
             )
             .map_err(|_| VerifyError::BadSignature)?;
-        let manifest = signed.manifest.clone();
+        Ok(Self {
+            payload: PayloadCheck::new(signed.manifest.clone())?,
+        })
+    }
+
+    /// The manifest, signature checked; length and hash are checked at
+    /// [`Verifier::finish`].
+    #[must_use]
+    pub fn manifest(&self) -> &Manifest {
+        &self.payload.manifest
+    }
+
+    /// The next part of the payload. A payload that runs past its announced
+    /// length is refused here, as soon as it does.
+    pub fn update(&mut self, chunk: &[u8]) -> Result<(), VerifyError> {
+        self.payload.update(chunk)
+    }
+
+    /// The end of the payload: checks its length and hash, and hands back the
+    /// manifest it now matches.
+    pub fn finish(self) -> Result<Manifest, VerifyError> {
+        self.payload.finish()
+    }
+}
+
+/// The check of a payload against its manifest, shared by the Device (the
+/// [`Verifier`], as the payload arrives) and the sender
+/// ([`Package::check_payload`], before it sends): the announced length is
+/// within [`MAX_PAYLOAD_LEN`], the payload does not run past it, and at the
+/// end it has that length and hash.
+#[derive(Debug)]
+struct PayloadCheck {
+    manifest: Manifest,
+    received: u64,
+    hasher: Sha256,
+}
+
+impl PayloadCheck {
+    fn new(manifest: Manifest) -> Result<Self, VerifyError> {
         if manifest.payload_len > MAX_PAYLOAD_LEN {
             return Err(VerifyError::TooLarge {
                 payload_len: manifest.payload_len,
@@ -350,16 +375,7 @@ impl Verifier {
         })
     }
 
-    /// The manifest, signature checked; length and hash are checked at
-    /// [`Verifier::finish`].
-    #[must_use]
-    pub fn manifest(&self) -> &Manifest {
-        &self.manifest
-    }
-
-    /// The next part of the payload. A payload that runs past its announced
-    /// length is refused here, as soon as it does.
-    pub fn update(&mut self, chunk: &[u8]) -> Result<(), VerifyError> {
+    fn update(&mut self, chunk: &[u8]) -> Result<(), VerifyError> {
         let received = self.received + chunk.len() as u64;
         if received > self.manifest.payload_len {
             return Err(VerifyError::Length {
@@ -372,9 +388,7 @@ impl Verifier {
         Ok(())
     }
 
-    /// The end of the payload: checks its length and hash, and hands back the
-    /// manifest it now matches.
-    pub fn finish(self) -> Result<Manifest, VerifyError> {
+    fn finish(self) -> Result<Manifest, VerifyError> {
         if self.received != self.manifest.payload_len {
             return Err(VerifyError::Length {
                 expected: self.manifest.payload_len,

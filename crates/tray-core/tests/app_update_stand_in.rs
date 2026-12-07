@@ -574,10 +574,11 @@ async fn after_a_reconnect_the_status_decides_again_and_a_refusal_stops_it_again
 /// The Device shows a refusal from an earlier try when this Tray app starts
 /// sending, and repeats it while the Begin travels (other fields changed):
 /// the transfer goes on, and the progress is not cut to "Sending 100 %" or to
-/// failed.
+/// failed. The package is large enough that the transfer is still under way
+/// when the repeated refusal arrives.
 #[tokio::test]
 async fn an_old_refusal_repeated_before_the_begin_is_handled_does_not_cut_the_transfer() {
-    let package = package(150 * 1024);
+    let package = package(200 * 64 * 1024);
     let old_refusal = UpdateStatus {
         app_update: AppUpdateState::Refused {
             reason: RefusedReason::Storage,
@@ -599,17 +600,12 @@ async fn an_old_refusal_repeated_before_the_begin_is_handled_does_not_cut_the_tr
     );
 
     // The same refusal (same `begins`), as the Device daemon sends it when
-    // another field changed before it handled the Begin, then what it would
-    // show for a half transfer.
+    // another field changed before it handled the Begin.
     device.report(UpdateStatus {
         installed_app: Some(PackageIdentity {
             version: OLD,
             sha256: Sha256Hash([2; 32]),
         }),
-        ..old_refusal.clone()
-    });
-    device.report(UpdateStatus {
-        app_update: AppUpdateState::Receiving,
         ..old_refusal
     });
 

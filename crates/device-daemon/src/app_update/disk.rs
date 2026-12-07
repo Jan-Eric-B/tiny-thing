@@ -87,6 +87,13 @@ pub(crate) fn follow(dir: &AppDir, prepared: &Prepared) -> io::Result<Opened> {
     })
 }
 
+/// Saves that the restart `state` left due (`state.restart`) went through:
+/// the step the runner takes once the supervisor has restarted the Device
+/// app. A failed save only means one restart more at the next start.
+pub(crate) fn restart_done(dir: &AppDir, state: &UpdateState) -> io::Result<()> {
+    dir.save_state(&state.restarted())
+}
+
 /// [`prepare`], then [`follow`]: a whole start, for tests.
 #[cfg(test)]
 pub(crate) fn open(dir: &AppDir, crashes: Option<&CrashDir>) -> io::Result<Opened> {
@@ -396,7 +403,7 @@ mod tests {
         if let Ok(opened) = open(dir, None)
             && opened.state.restart
         {
-            let _ = dir.save_state(&opened.state.restarted());
+            let _ = restart_done(dir, &opened.state);
         }
     }
 

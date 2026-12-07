@@ -167,3 +167,53 @@ fn without_trusted_keys_every_package_is_refused() {
         Some(VerifyError::NoTrustedKeys)
     );
 }
+
+/// A package whose signed manifest announces `payload_len` bytes and whose
+/// file carries `payload`.
+fn package_announcing(payload_len: u64, payload: &[u8]) -> Package {
+    let manifest = Manifest {
+        version: SoftwareVersion::new(0, 3, 0),
+        target: "aarch64-unknown-linux-musl".into(),
+        payload_len,
+        payload_sha256: Sha256Hash([0; 32]),
+        local_protocol: LocalProtocolVersion(4),
+    };
+    let mut file = SignedManifest::sign(manifest, &dev_key()).to_bytes();
+    file.extend_from_slice(payload);
+    Package::read_from(file.as_slice()).unwrap()
+}
+
+/// `Package::check_payload` (what a sender checks before it sends) gives the
+/// error a Device gives for the same package, whatever is wrong with it.
+#[test]
+fn a_sender_checks_the_payload_as_a_device_does() {
+    let intact = Package::build(payload(), info(), &dev_key());
+    let mut flipped = payload();
+    flipped[0] ^= 1;
+    let mut damaged = Package::build(payload(), info(), &dev_key())
+        .payload()
+        .to_vec();
+    damaged.truncate(damaged.len() - 1);
+    let packages = [
+        intact,
+        // The manifest names a hash of other bytes.
+        package_announcing(flipped.len() as u64, &flipped),
+        // Oversized manifest, short payload: too large, found at Begin.
+        package_announcing(MAX_PAYLOAD_LEN + 1, b"short"),
+        // The manifest says more than the file carries.
+        package_announcing(damaged.len() as u64 + 1, &damaged),
+        // The file carries more than the manifest says.
+        package_announcing(10, &payload()),
+    ];
+    for package in packages {
+        let device = begin_trusting(&dev_key(), &package).and_then(|mut verifier| {
+            verifier.update(package.payload())?;
+            verifier.finish().map(drop)
+        });
+        let device = device.map_err(|error| std::mem::discriminant(&error));
+        let sender = package
+            .check_payload()
+            .map_err(|error| std::mem::discriminant(&error));
+        assert_eq!(sender, device, "{:?}", package.manifest());
+    }
+}

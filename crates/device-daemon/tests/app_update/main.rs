@@ -137,6 +137,13 @@ fn trial(status: &UpdateStatus) -> bool {
     matches!(status.app_update, AppUpdateState::Trial { .. })
 }
 
+/// On trial, and the Device app on trial is the one installed: the new
+/// Device app was started (the status shows the trial from the moment the
+/// install starts, ADR-0009).
+fn trial_started(status: &UpdateStatus) -> bool {
+    matches!(status.app_update, AppUpdateState::Trial { app } if status.installed_app == Some(app))
+}
+
 fn rolled_back(status: &UpdateStatus) -> bool {
     matches!(status.app_update, AppUpdateState::RolledBack { .. })
 }
@@ -224,7 +231,7 @@ async fn daemon_with_new_app_installed() -> AppUpdateDaemon {
     daemon.supervisor().script(NEW_APP, StandIn::Good(NEW));
     let mut client = ChannelClient::connect(daemon.tray_address()).await;
     client.send_package(&package).await;
-    client.status_where(trial).await;
+    client.status_where(trial_started).await;
     drop(client);
     seconds_pass(32).await;
     status_soon(daemon.tray_address(), idle).await;

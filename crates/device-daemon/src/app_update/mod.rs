@@ -98,7 +98,8 @@ pub(crate) enum Phase {
     Unavailable,
     /// Nothing under way: a package may begin.
     Idle,
-    /// A package arrived whole and is being installed.
+    /// A package arrived whole and is being installed (the status shows its
+    /// Trial already).
     Installing,
     /// A new Device app is on trial.
     Trial,
@@ -129,7 +130,9 @@ pub struct AppUpdates {
 #[derive(Debug)]
 struct Inner {
     trusted_keys: TrustedKeys,
-    app_dir: AppDir,
+    /// `None` without App updates ([`AppUpdates::unavailable`]): nothing is
+    /// ever staged then.
+    app_dir: Option<AppDir>,
     /// The Device status; App updates own its `installed_app` and
     /// `app_update`.
     status: watch::Sender<DeviceStatus>,
@@ -152,6 +155,8 @@ pub(crate) struct Staged {
 pub(crate) struct Begun {
     pub(crate) verifier: Verifier,
     pub(crate) generation: u64,
+    /// Where the package is staged.
+    pub(crate) dir: AppDir,
 }
 
 impl AppUpdates {
@@ -165,7 +170,7 @@ impl AppUpdates {
         let updates = Self {
             inner: Arc::new(Inner {
                 trusted_keys: config.trusted_keys,
-                app_dir: config.app_dir,
+                app_dir: Some(config.app_dir.clone()),
                 status,
                 gate: watch::Sender::new(Gate {
                     phase: Phase::Opening,
@@ -175,20 +180,25 @@ impl AppUpdates {
                 staged,
             }),
         };
-        let runner = Runner::new(updates.clone(), config.supervisor, config.crashes, received);
+        let runner = Runner::new(
+            updates.clone(),
+            config.app_dir,
+            config.supervisor,
+            config.crashes,
+            received,
+        );
         (updates, runner)
     }
 
     /// No App updates (a Device daemon without an app folder): every one is
     /// refused as unsupported, as when the folder cannot be used. There is
-    /// no runner, so the phase stays [`Phase::Unavailable`] and nothing
-    /// ever reaches the empty `app_dir`.
+    /// no runner, so the phase stays [`Phase::Unavailable`], and no folder.
     pub(crate) fn unavailable(status: watch::Sender<DeviceStatus>) -> Self {
         let (staged, _) = mpsc::unbounded_channel();
         Self {
             inner: Arc::new(Inner {
                 trusted_keys: TrustedKeys::none(),
-                app_dir: AppDir::new(PathBuf::new(), PathBuf::new()),
+                app_dir: None,
                 status,
                 gate: watch::Sender::new(Gate {
                     phase: Phase::Unavailable,
@@ -206,10 +216,6 @@ impl AppUpdates {
         let mut gate = self.inner.gate.subscribe();
         // The sender lives as long as `self`.
         let _ = gate.wait_for(|gate| gate.phase != Phase::Opening).await;
-    }
-
-    pub(crate) fn dir(&self) -> &AppDir {
-        &self.inner.app_dir
     }
 
     fn set_status(&self, change: impl FnOnce(&mut UpdateStatus)) {
@@ -232,25 +238,9 @@ impl AppUpdates {
     /// signature was not checked), except while an update is under way: its
     /// state stays in the status, and the Tray app waits for it.
     pub(crate) fn refuse(&self, reason: RefusedReason, app: Option<PackageIdentity>) {
-        self.set_status(|status| self.show_refusal(status, reason, app));
-    }
-
-    fn show_refusal(
-        &self,
-        status: &mut UpdateStatus,
-        reason: RefusedReason,
-        app: Option<PackageIdentity>,
-    ) {
-        if self.phase().under_way() {
-            tracing::warn!(
-                ?reason,
-                ?app,
-                "App update refused; another one is under way"
-            );
-            return;
-        }
-        tracing::warn!(?reason, ?app, "App update refused");
-        status.app_update = AppUpdateState::Refused { reason, app };
+        // Read before the status is locked.
+        let under_way = self.phase().under_way();
+        self.set_status(|status| show_refusal(status, under_way, reason, app));
     }
 
     /// Publishes the answer to a Begin: `change`, with the Begin counted
@@ -273,16 +263,18 @@ impl AppUpdates {
                 Some(begun)
             }
             Err((reason, app)) => {
-                self.answer_begin(|status| self.show_refusal(status, reason, app));
+                let under_way = self.phase().under_way();
+                self.answer_begin(|status| show_refusal(status, under_way, reason, app));
                 None
             }
         }
     }
 
     fn check_begin(&self, head: &[u8]) -> Result<Begun, (RefusedReason, Option<PackageIdentity>)> {
-        if self.phase() == Phase::Unavailable {
-            return Err((RefusedReason::Unsupported, None));
-        }
+        let dir = match &self.inner.app_dir {
+            Some(dir) if self.phase() != Phase::Unavailable => dir,
+            _ => return Err((RefusedReason::Unsupported, None)),
+        };
         let signed = SignedManifest::from_bytes(head).map_err(|error| {
             tracing::info!(%error, "not a Device app package head");
             (RefusedReason::Malformed, None)
@@ -317,6 +309,7 @@ impl AppUpdates {
         Ok(Begun {
             verifier,
             generation,
+            dir: dir.clone(),
         })
     }
 
@@ -343,6 +336,30 @@ impl AppUpdates {
             .send(staged)
             .map_err(|mpsc::error::SendError(staged)| (staged, RefusedReason::Storage))
     }
+}
+
+/// Reports a refusal of the package `app` in `status`, unless an update is
+/// `under_way` (the phase, read by the caller before it locked the status):
+/// then the status keeps showing that update, Trial from the moment its
+/// install starts, and the Tray app waits for it. A refusal is hidden only
+/// behind a status that shows the update: hidden behind Receiving, it would
+/// look like an accepted Begin (ADR-0009).
+fn show_refusal(
+    status: &mut UpdateStatus,
+    under_way: bool,
+    reason: RefusedReason,
+    app: Option<PackageIdentity>,
+) {
+    if under_way {
+        tracing::warn!(
+            ?reason,
+            ?app,
+            "App update refused; another one is under way"
+        );
+        return;
+    }
+    tracing::warn!(?reason, ?app, "App update refused");
+    status.app_update = AppUpdateState::Refused { reason, app };
 }
 
 /// Which Device app the package with `manifest` carries.

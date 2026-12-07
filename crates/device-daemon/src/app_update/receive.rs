@@ -91,7 +91,7 @@ impl UpdateReceiver {
             return;
         };
         let updates = self.updates.clone();
-        let dir = updates.dir().clone();
+        let dir = begun.dir;
         let app = identity_of(begun.verifier.manifest());
         let mut receiving = Receiving {
             updates,

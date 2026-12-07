@@ -8,9 +8,12 @@ use super::disk::{self, CommitError, Install, PrepareError};
 use super::health::LinkEvent;
 use super::state::UpdateState;
 use super::trial::{Decision, Trial, TrialEvent};
-use super::{AppSupervisor, AppUpdates, Phase, Staged, blocking, identity_of, remove_staged};
+use super::{
+    AppDir, AppSupervisor, AppUpdates, Phase, Staged, blocking, identity_of, remove_staged,
+};
 use device_crash::CrashDir;
 use protocol::{AppUpdateState, PackageIdentity, RefusedReason, RollbackReason};
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +31,7 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 #[derive(Debug)]
 pub(crate) struct Runner {
     updates: AppUpdates,
+    dir: AppDir,
     supervisor: Arc<dyn AppSupervisor>,
     crashes: Option<CrashDir>,
     staged: mpsc::UnboundedReceiver<Staged>,
@@ -39,12 +43,14 @@ pub(crate) struct Runner {
 impl Runner {
     pub(super) fn new(
         updates: AppUpdates,
+        dir: AppDir,
         supervisor: Arc<dyn AppSupervisor>,
         crashes: Option<CrashDir>,
         staged: mpsc::UnboundedReceiver<Staged>,
     ) -> Self {
         Self {
             updates,
+            dir,
             supervisor,
             crashes,
             staged,
@@ -109,15 +115,18 @@ impl Runner {
     /// that cannot be written are tried again until they work. `None` when
     /// the folder cannot be used.
     async fn open(&mut self, events: &mut broadcast::Receiver<LinkEvent>) -> Option<Option<Trial>> {
-        // Ok(Err(..)): the folder cannot be used.
-        let prepared = until_done("cannot get App updates ready", || {
-            let dir = self.updates.dir().clone();
+        // A state that cannot be read is tried again; a folder that cannot be
+        // used is given up on.
+        let prepared = until_done_or_given_up("cannot get App updates ready", || {
+            let dir = self.dir.clone();
             let crashes = self.crashes.clone();
             async move {
                 match blocking(move || disk::prepare(&dir, crashes.as_ref())).await {
-                    Ok(Ok(prepared)) => Ok(Ok(prepared)),
-                    Ok(Err(PrepareError::NotRead(error))) => Err(error),
-                    Ok(Err(PrepareError::Unusable(error))) | Err(error) => Ok(Err(error)),
+                    Ok(Ok(prepared)) => Ok(prepared),
+                    Ok(Err(PrepareError::NotRead(error))) => Err(Attempt::Retry(error)),
+                    Ok(Err(PrepareError::Unusable(error))) | Err(error) => {
+                        Err(Attempt::Fatal(error))
+                    }
                 }
             }
         })
@@ -125,13 +134,13 @@ impl Runner {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                tracing::error!(%error, app_dir = %self.updates.dir().root().display(), "cannot prepare App updates; refusing them");
+                tracing::error!(%error, app_dir = %self.dir.root().display(), "cannot prepare App updates; refusing them");
                 self.updates.publish(|gate| gate.phase = Phase::Unavailable);
                 return None;
             }
         };
         let opened = until_done("cannot switch the Device app", || {
-            let dir = self.updates.dir().clone();
+            let dir = self.dir.clone();
             let prepared = prepared.clone();
             async move { blocking(move || disk::follow(&dir, &prepared)).await? }
         })
@@ -177,7 +186,13 @@ impl Runner {
                 .set_status(|status| status.app_update = AppUpdateState::Idle);
             return None;
         }
-        let dir = self.updates.dir().clone();
+        // From here the status shows the trial, also while the install and
+        // the restarts take their time: a Begin refused meanwhile stays
+        // hidden behind it, and a Tray app sees that its Begin was not
+        // taken (ADR-0009). Nothing awaits between the phase and this.
+        self.updates
+            .set_status(|status| status.app_update = AppUpdateState::Trial { app });
+        let dir = self.dir.clone();
         let state = self.state.clone();
         let installed = blocking(move || disk::install(&dir, &state, &staged))
             .await
@@ -229,7 +244,7 @@ impl Runner {
     /// The new Device app passed its trial: keep it.
     async fn pass(&mut self) {
         let next = self.state.passed();
-        let dir = self.updates.dir().clone();
+        let dir = self.dir.clone();
         let saved = next.clone();
         if let Err(error) = blocking(move || disk::commit(&dir, &saved))
             .await
@@ -278,7 +293,7 @@ impl Runner {
     /// do not follow the state, must not stay. Cleaning up never fails it.
     async fn commit_until_done(&mut self, next: UpdateState) {
         until_done("cannot switch the Device app", || {
-            let dir = self.updates.dir().clone();
+            let dir = self.dir.clone();
             let saved = next.clone();
             async move {
                 blocking(move || disk::commit(&dir, &saved))
@@ -292,7 +307,7 @@ impl Runner {
 
     /// The Device app that runs, or would run.
     async fn installed(&self) -> Option<PackageIdentity> {
-        let dir = self.updates.dir().clone();
+        let dir = self.dir.clone();
         let state = self.state.clone();
         let builtin = self.builtin;
         blocking(move || disk::installed_identity(&dir, &state, builtin))
@@ -311,16 +326,15 @@ impl Runner {
         })
         .await;
         if self.state.restart {
-            let next = self.state.restarted();
-            let dir = self.updates.dir().clone();
-            let saved = next.clone();
-            match blocking(move || dir.save_state(&saved)).await {
+            let dir = self.dir.clone();
+            let state = self.state.clone();
+            match blocking(move || disk::restart_done(&dir, &state)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) | Err(error) => {
                     tracing::warn!(%error, "cannot note that the Device app was restarted");
                 }
             }
-            self.state = next;
+            self.state = self.state.restarted();
         }
     }
 
@@ -333,6 +347,14 @@ impl Runner {
     }
 }
 
+/// How a failed attempt of [`until_done_or_given_up`] goes on.
+enum Attempt<R, F> {
+    /// Try again after a wait.
+    Retry(R),
+    /// Give up, with this error.
+    Fatal(F),
+}
+
 /// Runs `attempt` until it succeeds, logging each failure as `what` and
 /// waiting [`FIRST_RETRY_WAIT`] after the first, twice as long after each
 /// one after it, up to [`MAX_RETRY_WAIT`]: for steps that must not be
@@ -342,11 +364,35 @@ where
     E: fmt::Display,
     F: Future<Output = Result<T, E>>,
 {
+    let done = until_done_or_given_up::<T, E, Infallible, _>(what, || {
+        let next = attempt();
+        async { next.await.map_err(Attempt::Retry) }
+    })
+    .await;
+    match done {
+        Ok(done) => done,
+        Err(never) => match never {},
+    }
+}
+
+/// [`until_done`] for an attempt that may also fail for good
+/// ([`Attempt::Fatal`]), which ends the tries with that error.
+async fn until_done_or_given_up<T, R, G, F>(
+    what: &str,
+    mut attempt: impl FnMut() -> F,
+) -> Result<T, G>
+where
+    R: fmt::Display,
+    F: Future<Output = Result<T, Attempt<R, G>>>,
+{
     let mut wait = FIRST_RETRY_WAIT;
     loop {
         match attempt().await {
-            Ok(done) => return done,
-            Err(error) => tracing::error!(%error, ?wait, "{what}; trying again"),
+            Ok(done) => return Ok(done),
+            Err(Attempt::Fatal(error)) => return Err(error),
+            Err(Attempt::Retry(error)) => {
+                tracing::error!(%error, ?wait, "{what}; trying again");
+            }
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(MAX_RETRY_WAIT);

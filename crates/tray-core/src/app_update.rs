@@ -1,71 +1,20 @@
 //! App updates from the Tray app's side: whether the Device gets the Device
 //! app bundled in the Tray app, and sending it.
 
-use app_package::{MAX_PAYLOAD_LEN, Package, PackageError, VerifyError};
+mod bundled;
+mod decision;
+#[cfg(test)]
+mod fixtures;
+
+pub use bundled::{BundledApp, BundledAppError};
+pub use decision::{Action, decide};
+
+use decision::ends_sending;
 use protocol::{
-    AppUpdateState, MAX_UPDATE_CHUNK, OsUpdateState, PackageHead, PackageIdentity, Percent,
-    RefusedReason, RollbackReason, SoftwareVersion, TooLong, UpdateChunk, UpdatePart, UpdateStatus,
+    AppUpdateState, MAX_UPDATE_CHUNK, PackageIdentity, Percent, RefusedReason, RollbackReason,
+    SoftwareVersion, UpdateChunk, UpdatePart, UpdateStatus,
 };
-use std::io::Read;
-use std::path::Path;
-use std::sync::Arc;
 use tokio::sync::watch;
-
-/// The Device app package bundled in the Tray app, ready to send. Clones
-/// share the package.
-#[derive(Debug, Clone)]
-pub struct BundledApp {
-    package: Arc<Package>,
-    head: PackageHead,
-}
-
-/// How far past the largest payload a package file is read: room for its head
-/// (at most about 4.2 KiB).
-const READ_MARGIN: u64 = 64 * 1024;
-
-/// A Device app package the Tray app cannot send.
-#[derive(Debug, thiserror::Error)]
-pub enum BundledAppError {
-    #[error("cannot read the Device app package: {0}")]
-    Read(#[from] PackageError),
-    #[error("the Device app package's head is too long to send: {0}")]
-    HeadTooLong(#[from] TooLong),
-    /// The payload is not what the manifest states (a cut-short or altered
-    /// file), or too large for a Device: it would be refused, so it is not
-    /// bundled.
-    #[error("the Device app package is damaged: {0}")]
-    Damaged(#[from] VerifyError),
-}
-
-impl BundledApp {
-    /// `package`, ready to send.
-    pub fn new(package: Package) -> Result<Self, BundledAppError> {
-        package.check_payload()?;
-        let head = PackageHead::new(package.signed_manifest().to_bytes())?;
-        Ok(Self {
-            package: Arc::new(package),
-            head,
-        })
-    }
-
-    /// The package in the file at `path`.
-    pub fn read(path: &Path) -> Result<Self, BundledAppError> {
-        let file = std::fs::File::open(path).map_err(PackageError::from)?;
-        // A file larger than a package can be is not read to its end: the
-        // payload that fills the margin is too large for `new` to accept.
-        let limited = std::io::BufReader::new(file).take(MAX_PAYLOAD_LEN + READ_MARGIN);
-        Self::new(Package::read_from(limited)?)
-    }
-
-    /// Which Device app it carries, as its manifest states.
-    pub fn identity(&self) -> PackageIdentity {
-        let manifest = self.package.manifest();
-        PackageIdentity {
-            version: manifest.version,
-            sha256: manifest.payload_sha256,
-        }
-    }
-}
 
 /// Sending one package: its Begin, its payload in chunks of at most
 /// [`MAX_UPDATE_CHUNK`] bytes, then its End.
@@ -193,10 +142,22 @@ enum RunState {
         /// ([`answers_the_begin`]).
         begins_before: u32,
     },
-    /// Everything was sent (`refused` false), or the Device refused the
-    /// package or is busy otherwise (`refused`): nothing more over this
-    /// connection.
-    Over { refused: bool },
+    /// Everything was sent: nothing more over this connection.
+    AllSent,
+    /// The Device refused the package or is busy otherwise: nothing more
+    /// over this connection.
+    Refused,
+}
+
+impl RunState {
+    /// What this run has sent of the bundled package, for [`shown`].
+    fn sent(&self) -> Sent {
+        match self {
+            Self::NotYet => Sent::No,
+            Self::Sending { .. } | Self::AllSent => Sent::Yes,
+            Self::Refused => Sent::EndedByRefusal,
+        }
+    }
 }
 
 /// What a connection has sent of the bundled package, for [`shown`].
@@ -261,16 +222,11 @@ impl UpdateRun {
                     return;
                 }
                 tracing::warn!(update = ?status.app_update, os_update = ?status.os_update, "the Device refused the App update or is busy; sending no more");
-                self.state = RunState::Over { refused: true };
+                self.state = RunState::Refused;
             }
-            RunState::Over { .. } => {}
+            RunState::AllSent | RunState::Refused => {}
         }
-        let sent = match self.state {
-            RunState::NotYet => Sent::No,
-            RunState::Over { refused: true } => Sent::EndedByRefusal,
-            RunState::Sending { .. } | RunState::Over { refused: false } => Sent::Yes,
-        };
-        let progress = shown(&identity, status, sent);
+        let progress = shown(&identity, status, self.state.sent());
         // A later connection did not send it, but the Device still runs what
         // an earlier one sent (or cannot tell yet, right after the
         // Handshake): done stays done.
@@ -303,7 +259,7 @@ impl UpdateRun {
         let part = transfer.next_part();
         if part.is_none() || part == Some(UpdatePart::End) {
             tracing::info!("the bundled Device app is sent");
-            self.state = RunState::Over { refused: false };
+            self.state = RunState::AllSent;
         } else {
             self.show_sending();
         }
@@ -334,59 +290,6 @@ impl Drop for UpdateRun {
             self.updates.show(AppUpdateProgress::Idle);
         }
     }
-}
-
-/// What to do about the Device app, from what the Device daemon reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    /// Send the bundled package.
-    Send,
-    /// Send nothing (now).
-    Nothing,
-}
-
-/// Whether the Device gets the `bundled` Device app, from the Device's
-/// `status`: when the Device app it runs has another hash (a downgrade too,
-/// ADR-0009), no Device update is under way, and the bundled one has not
-/// failed there before: no rollback or refusal as `FailedBefore` names its
-/// hash.
-pub fn decide(bundled: Option<&PackageIdentity>, status: &UpdateStatus) -> Action {
-    let (Some(bundled), Some(installed)) = (bundled, status.installed_app) else {
-        return Action::Nothing;
-    };
-    if installed.sha256 == bundled.sha256 || under_way(status) {
-        return Action::Nothing;
-    }
-    match status.app_update {
-        AppUpdateState::RolledBack { app, .. } if app.sha256 == bundled.sha256 => Action::Nothing,
-        AppUpdateState::Refused {
-            reason: RefusedReason::FailedBefore,
-            app: Some(app),
-        } if app.sha256 == bundled.sha256 => Action::Nothing,
-        _ => Action::Send,
-    }
-}
-
-/// Whether the Device's `status` ends the sending of `bundled`: a refusal
-/// that names no package (it could be this one) or this one, this one rolled
-/// back, or a Device update the Device daemon would refuse more for: another
-/// Device app on trial, or an OS update installed or on trial. A refusal or
-/// rollback of another package does not.
-fn ends_sending(bundled: &PackageIdentity, status: &UpdateStatus) -> bool {
-    let busy_otherwise = matches!(
-        status.app_update,
-        AppUpdateState::Trial { app } if app.sha256 != bundled.sha256
-    ) || matches!(
-        status.os_update,
-        OsUpdateState::Installed { .. } | OsUpdateState::Trial { .. }
-    );
-    busy_otherwise
-        || match status.app_update {
-            AppUpdateState::Refused { app: None, .. } => true,
-            AppUpdateState::Refused { app: Some(app), .. }
-            | AppUpdateState::RolledBack { app, .. } => app.sha256 == bundled.sha256,
-            _ => false,
-        }
 }
 
 /// How far the App update has got, as the tray icon and the Settings window
@@ -471,199 +374,12 @@ fn shown(bundled: &PackageIdentity, status: &UpdateStatus, sent: Sent) -> AppUpd
     }
 }
 
-/// Whether a Device update is under way: one the Device daemon would refuse a
-/// new one for, or one that is still arriving (from another Tray app).
-fn under_way(status: &UpdateStatus) -> bool {
-    matches!(
-        status.app_update,
-        AppUpdateState::Receiving | AppUpdateState::Trial { .. }
-    ) || matches!(
-        status.os_update,
-        OsUpdateState::Receiving | OsUpdateState::Installed { .. } | OsUpdateState::Trial { .. }
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::Sha256Hash;
-
-    const OLD: SoftwareVersion = SoftwareVersion::new(0, 1, 0);
-    const NEW: SoftwareVersion = SoftwareVersion::new(0, 2, 0);
-
-    /// The Device app `version` whose hash is all `hash` bytes.
-    fn app(version: SoftwareVersion, hash: u8) -> PackageIdentity {
-        PackageIdentity {
-            version,
-            sha256: Sha256Hash([hash; 32]),
-        }
-    }
-
-    fn bundled(version: SoftwareVersion, hash: u8) -> PackageIdentity {
-        app(version, hash)
-    }
-
-    fn running(version: SoftwareVersion, hash: u8) -> UpdateStatus {
-        UpdateStatus {
-            installed_app: Some(app(version, hash)),
-            ..UpdateStatus::default()
-        }
-    }
-
-    #[test]
-    fn a_device_app_with_another_hash_gets_the_bundled_one() {
-        assert_eq!(
-            decide(Some(&bundled(NEW, 2)), &running(OLD, 1)),
-            Action::Send
-        );
-    }
-
-    #[test]
-    fn the_same_version_with_another_hash_differs() {
-        assert_eq!(
-            decide(Some(&bundled(OLD, 2)), &running(OLD, 1)),
-            Action::Send
-        );
-    }
-
-    #[test]
-    fn an_older_bundled_device_app_is_sent_too() {
-        assert_eq!(
-            decide(Some(&bundled(OLD, 1)), &running(NEW, 2)),
-            Action::Send
-        );
-    }
-
-    #[test]
-    fn the_same_hash_needs_nothing() {
-        assert_eq!(
-            decide(Some(&bundled(NEW, 2)), &running(OLD, 2)),
-            Action::Nothing
-        );
-    }
-
-    #[test]
-    fn no_bundled_package_sends_nothing() {
-        assert_eq!(decide(None, &running(OLD, 1)), Action::Nothing);
-    }
-
-    #[test]
-    fn a_device_that_cannot_tell_its_device_app_gets_nothing() {
-        assert_eq!(
-            decide(Some(&bundled(NEW, 2)), &UpdateStatus::default()),
-            Action::Nothing
-        );
-    }
-
-    #[test]
-    fn nothing_while_a_device_update_is_under_way() {
-        let busy = [
-            (AppUpdateState::Receiving, OsUpdateState::Idle),
-            (
-                AppUpdateState::Trial { app: app(NEW, 2) },
-                OsUpdateState::Idle,
-            ),
-            (AppUpdateState::Idle, OsUpdateState::Receiving),
-            (
-                AppUpdateState::Idle,
-                OsUpdateState::Installed { os: app(NEW, 9) },
-            ),
-            (
-                AppUpdateState::Idle,
-                OsUpdateState::Trial { os: app(NEW, 9) },
-            ),
-        ];
-        for (app_update, os_update) in busy {
-            let status = UpdateStatus {
-                app_update,
-                os_update,
-                ..running(OLD, 1)
-            };
-            assert_eq!(
-                decide(Some(&bundled(NEW, 2)), &status),
-                Action::Nothing,
-                "{app_update:?}, {os_update:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_bundled_device_app_that_was_rolled_back_is_not_sent_again() {
-        let status = UpdateStatus {
-            app_update: AppUpdateState::RolledBack {
-                app: app(NEW, 2),
-                reason: RollbackReason::Crashed,
-            },
-            ..running(OLD, 1)
-        };
-        assert_eq!(decide(Some(&bundled(NEW, 2)), &status), Action::Nothing);
-    }
-
-    #[test]
-    fn another_device_app_that_was_rolled_back_does_not_stop_the_bundled_one() {
-        let status = UpdateStatus {
-            app_update: AppUpdateState::RolledBack {
-                app: app(OLD, 3),
-                reason: RollbackReason::Crashed,
-            },
-            ..running(OLD, 1)
-        };
-        assert_eq!(decide(Some(&bundled(NEW, 2)), &status), Action::Send);
-    }
-
-    #[test]
-    fn a_package_refused_as_failed_before_is_not_sent_again() {
-        let status = UpdateStatus {
-            app_update: AppUpdateState::Refused {
-                reason: RefusedReason::FailedBefore,
-                app: Some(app(NEW, 2)),
-            },
-            ..running(OLD, 1)
-        };
-        assert_eq!(decide(Some(&bundled(NEW, 2)), &status), Action::Nothing);
-    }
-
-    #[test]
-    fn a_rolled_back_build_does_not_block_another_build_of_the_same_version() {
-        // Every dev build is 0.1.0: the hash tells them apart.
-        let status = UpdateStatus {
-            app_update: AppUpdateState::RolledBack {
-                app: app(OLD, 1),
-                reason: RollbackReason::Crashed,
-            },
-            ..running(OLD, 3)
-        };
-        assert_eq!(decide(Some(&bundled(OLD, 2)), &status), Action::Send);
-        assert_eq!(
-            decide(Some(&bundled(OLD, 1)), &status),
-            Action::Nothing,
-            "the build that was rolled back is still blocked"
-        );
-    }
-
-    #[test]
-    fn a_refusal_of_another_build_as_failed_before_does_not_block_the_bundled_one() {
-        let status = UpdateStatus {
-            app_update: AppUpdateState::Refused {
-                reason: RefusedReason::FailedBefore,
-                app: Some(app(OLD, 1)),
-            },
-            ..running(OLD, 3)
-        };
-        assert_eq!(decide(Some(&bundled(OLD, 2)), &status), Action::Send);
-    }
-
-    #[test]
-    fn a_package_refused_for_another_reason_is_sent_again() {
-        let status = UpdateStatus {
-            app_update: AppUpdateState::Refused {
-                reason: RefusedReason::Storage,
-                app: Some(app(NEW, 2)),
-            },
-            ..running(OLD, 1)
-        };
-        assert_eq!(decide(Some(&bundled(NEW, 2)), &status), Action::Send);
-    }
+    use crate::app_update::fixtures::{NEW, OLD, app, bundled, running};
+    use protocol::OsUpdateState;
+    use protocol::PackageHead;
 
     #[test]
     fn a_device_app_on_trial_is_being_checked() {
@@ -766,14 +482,7 @@ mod tests {
     }
 
     fn package_of(payload_len: usize) -> BundledApp {
-        let payload = (0..payload_len).map(|i| (i % 251) as u8).collect();
-        let info = app_package::AppInfo {
-            version: NEW,
-            target: "aarch64-unknown-linux-musl".to_owned(),
-            local_protocol: protocol::local::LOCAL_PROTOCOL_VERSION,
-        };
-        let key = app_package::SigningKey::from_bytes(&[7; 32]);
-        BundledApp::new(Package::build(payload, info, &key)).unwrap()
+        BundledApp::new(fixtures::package(payload_len)).unwrap()
     }
 
     #[test]
@@ -952,60 +661,6 @@ mod tests {
         assert_eq!(*updates.progress().borrow(), failed);
     }
 
-    /// The package file of `package_of(payload_len)` as bytes, for a test to
-    /// damage.
-    fn file_of(payload_len: usize) -> Vec<u8> {
-        let payload = (0..payload_len).map(|i| (i % 251) as u8).collect();
-        let info = app_package::AppInfo {
-            version: NEW,
-            target: "aarch64-unknown-linux-musl".to_owned(),
-            local_protocol: protocol::local::LOCAL_PROTOCOL_VERSION,
-        };
-        let key = app_package::SigningKey::from_bytes(&[7; 32]);
-        let mut file = Vec::new();
-        Package::build(payload, info, &key)
-            .write_to(&mut file)
-            .unwrap();
-        file
-    }
-
-    fn bundling(file: &[u8]) -> Result<BundledApp, BundledAppError> {
-        BundledApp::new(Package::read_from(file).unwrap())
-    }
-
-    #[test]
-    fn an_intact_package_file_can_be_bundled() {
-        assert!(bundling(&file_of(5000)).is_ok());
-    }
-
-    #[test]
-    fn a_package_whose_payload_is_cut_short_cannot_be_bundled() {
-        let mut file = file_of(5000);
-        file.truncate(file.len() - 10);
-        assert!(matches!(bundling(&file), Err(BundledAppError::Damaged(_))));
-    }
-
-    #[test]
-    fn a_package_with_bytes_after_its_payload_cannot_be_bundled() {
-        let mut file = file_of(5000);
-        file.extend_from_slice(b"trailing");
-        assert!(matches!(bundling(&file), Err(BundledAppError::Damaged(_))));
-    }
-
-    #[test]
-    fn a_package_whose_payload_has_another_hash_cannot_be_bundled() {
-        let mut file = file_of(5000);
-        let last = file.len() - 1;
-        file[last] ^= 1;
-        assert!(matches!(bundling(&file), Err(BundledAppError::Damaged(_))));
-    }
-
-    #[test]
-    fn a_package_larger_than_a_device_takes_cannot_be_bundled() {
-        let file = file_of(usize::try_from(app_package::MAX_PAYLOAD_LEN).unwrap() + 1);
-        assert!(matches!(bundling(&file), Err(BundledAppError::Damaged(_))));
-    }
-
     fn progress_of(updates: &AppUpdates) -> AppUpdateProgress {
         *updates.progress().borrow()
     }
@@ -1069,10 +724,11 @@ mod tests {
             AppUpdateProgress::Failed { .. }
         ));
 
-        // The Device daemon then holds a half transfer: not "all sent".
+        // Another Tray app then begins a transfer (a later Begin, so a later
+        // count): nothing of it is this run's, which is not "all sent".
         run.status(&UpdateStatus {
             app_update: AppUpdateState::Receiving,
-            begins: 1,
+            begins: 2,
             ..running(OLD, 1)
         });
 

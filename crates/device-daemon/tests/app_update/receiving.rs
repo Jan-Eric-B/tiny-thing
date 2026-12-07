@@ -269,13 +269,16 @@ async fn a_device_daemon_without_app_updates_refuses_them_as_unsupported() {
 
     client.send_package(&package).await;
 
+    let status = client.status_where(refused).await;
     assert_eq!(
-        client.status_where(refused).await.app_update,
+        status.app_update,
         AppUpdateState::Refused {
             reason: RefusedReason::Unsupported,
             app: None,
         }
     );
+    // Counted too, though nothing stands behind the refusal.
+    assert_eq!(status.begins, 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -310,13 +313,69 @@ async fn an_app_update_travels_in_a_session_too() {
             .unwrap()
             .unwrap();
         if let DeviceMessage::Status(status) = message
-            && trial(&status.update)
+            && trial_started(&status.update)
         {
             assert_eq!(status.update.installed_app, Some(identity(&package)));
             break;
         }
     }
     assert_eq!(current_program(&daemon), NEW_APP);
+}
+
+/// A Begin in a session is counted and answered like one over the update
+/// channel, also when it is the same refusal twice.
+#[tokio::test(start_paused = true)]
+async fn a_begin_in_a_session_is_counted_and_answered_also_with_the_same_refusal() {
+    let _still = keep_clock_still();
+    let daemon = start_device_daemon_with_app_updates().await;
+    let (read, write) = TcpStream::connect(daemon.tray_address())
+        .await
+        .unwrap()
+        .into_split();
+    let mut reader = MessageReader::<_, DeviceMessage>::new(read);
+    let mut writer = MessageWriter::<_, TrayMessage>::new(write);
+    let exchanged = Handshake::current(SoftwareVersion::new(0, 1, 0))
+        .exchange(&mut reader, &mut writer)
+        .await
+        .unwrap();
+    assert!(matches!(exchanged, Exchanged::Session(_)));
+    // The next status of the Device daemon that counts other than `begins`.
+    let mut next_begins = async |not: u32| loop {
+        let message = tokio::time::timeout(PATIENCE, reader.recv())
+            .await
+            .expect("no status from the Device daemon")
+            .unwrap()
+            .expect("the Device daemon closed the session");
+        if let DeviceMessage::Status(status) = message
+            && status.update.begins != not
+        {
+            return status.update;
+        }
+    };
+    let before = next_begins(u32::MAX).await.begins;
+    let junk = || {
+        TrayMessage::Update(UpdatePart::BeginApp(
+            PackageHead::new(b"junk".to_vec()).unwrap(),
+        ))
+    };
+    let malformed = AppUpdateState::Refused {
+        reason: RefusedReason::Malformed,
+        app: None,
+    };
+
+    writer.send(&junk()).await.unwrap();
+    let first = next_begins(before).await;
+    writer.send(&junk()).await.unwrap();
+    let second = next_begins(first.begins).await;
+
+    assert_eq!(
+        (first.app_update, first.begins),
+        (malformed, before.wrapping_add(1))
+    );
+    assert_eq!(
+        (second.app_update, second.begins),
+        (malformed, before.wrapping_add(2))
+    );
 }
 
 /// Counts heartbeats, with the real time between them.
@@ -379,7 +438,7 @@ fn the_watchdog_heartbeat_keeps_beating_while_a_large_package_arrives() {
         let started = std::time::Instant::now();
 
         client.send_package(&package).await;
-        client.status_where(trial).await;
+        client.status_where(trial_started).await;
 
         let finished = std::time::Instant::now();
         let beats = beats.beats.lock().unwrap().clone();

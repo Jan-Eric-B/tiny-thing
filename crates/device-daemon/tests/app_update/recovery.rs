@@ -18,7 +18,7 @@ async fn a_trial_interrupted_by_a_device_daemon_restart_resumes_with_the_device_
     daemon.supervisor().script(NEW_APP, StandIn::Good(NEW));
     let mut client = ChannelClient::connect(daemon.tray_address()).await;
     client.send_package(&package).await;
-    client.status_where(trial).await;
+    client.status_where(trial_started).await;
     drop(client);
     seconds_pass(10).await;
 
@@ -44,7 +44,7 @@ async fn the_third_interruption_of_a_trial_rolls_it_back() {
     daemon.supervisor().script(NEW_APP, StandIn::Good(NEW));
     let mut client = ChannelClient::connect(daemon.tray_address()).await;
     client.send_package(&package).await;
-    client.status_where(trial).await;
+    client.status_where(trial_started).await;
     drop(client);
 
     daemon.restart().await;
@@ -80,7 +80,7 @@ async fn a_trial_whose_restart_was_missed_starts_the_new_device_app_when_resumed
     daemon.supervisor().miss_next_restart();
     let mut client = ChannelClient::connect(daemon.tray_address()).await;
     client.send_package(&package).await;
-    client.status_where(trial).await;
+    client.status_where(trial_started).await;
     drop(client);
 
     daemon.restart().await;
@@ -136,23 +136,30 @@ async fn an_unreadable_state_puts_the_device_app_current_names_on_trial_again() 
     );
 }
 
-/// Starts the Device app again only while it is not held; counts the starts.
+/// Starts the Device app again only while it is not held; counts the starts
+/// and the restarts asked for, held or not.
 #[derive(Debug, Default)]
-struct HeldSupervisor {
+pub(super) struct HeldSupervisor {
     held: Mutex<bool>,
     let_go: Condvar,
-    restarts: AtomicUsize,
+    pub(super) restarts: AtomicUsize,
+    asked: AtomicUsize,
 }
 
 impl HeldSupervisor {
     /// Holds every restart until the returned guard is dropped.
-    fn hold(&self) -> Held<'_> {
+    pub(super) fn hold(&self) -> Held<'_> {
         *self.held.lock().unwrap() = true;
         Held(self)
     }
+
+    /// How many restarts the Device daemon has asked for so far.
+    pub(super) fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
 }
 
-struct Held<'a>(&'a HeldSupervisor);
+pub(super) struct Held<'a>(&'a HeldSupervisor);
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
@@ -163,6 +170,7 @@ impl Drop for Held<'_> {
 
 impl AppSupervisor for HeldSupervisor {
     fn restart(&self) -> std::io::Result<()> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
         let mut held = self.held.lock().unwrap();
         while *held {
             held = self.let_go.wait(held).unwrap();
@@ -174,7 +182,7 @@ impl AppSupervisor for HeldSupervisor {
 
 /// A Device daemon on loopback ports of its own applying App updates in
 /// `app_dir`, and its App updates.
-async fn run_daemon(
+pub(super) async fn run_daemon(
     app_dir: &AppDir,
     supervisor: &Arc<HeldSupervisor>,
 ) -> (RunningDaemon, device_daemon::AppUpdates) {
@@ -222,7 +230,7 @@ async fn the_tray_app_is_served_while_app_updates_get_ready() {
     updates.opened().await;
     let mut client = ChannelClient::connect(first.tray_address).await;
     client.send_package(&package).await;
-    client.status_where(trial).await;
+    client.status_where(trial_started).await;
     drop(client);
     first.stop().await;
     let held = supervisor.hold();
@@ -251,7 +259,7 @@ async fn the_tray_app_is_served_while_app_updates_get_ready() {
 
     drop(held);
     updates.opened().await;
-    let status = client.status_where(trial).await;
+    let status = client.status_where(trial_started).await;
     assert_eq!(status.installed_app, Some(identity(&package)));
     assert_eq!(supervisor.restarts.load(Ordering::SeqCst), 2);
 }
