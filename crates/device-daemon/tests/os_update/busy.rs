@@ -91,6 +91,36 @@ async fn an_os_update_during_an_app_trial_is_refused_as_busy_and_nothing_is_writ
     assert_eq!(daemon.rebooter().reboots(), 0);
 }
 
+/// A Slot on trial decides whether its Device app runs: an App update then
+/// would be tried on an OS that may yet be given up.
+#[tokio::test(start_paused = true)]
+async fn an_app_update_during_an_os_trial_is_refused_as_busy() {
+    let _still = keep_clock_still();
+    let mut daemon = daemon_on_slot_a().await;
+    let (_, os, _) = update(&daemon).await;
+    daemon.reboot().await;
+    let app = daemon.package(NEW_APP, NEW_APP_VERSION);
+    let mut client = ChannelClient::connect(daemon.tray_address()).await;
+    let on_trial = client.status().await;
+    assert_eq!(on_trial.os_update, OsUpdateState::Trial { os });
+
+    send_app(&mut client, &app).await;
+
+    let status = client.answer(on_trial.begins).await;
+    assert_eq!(
+        status.app_update,
+        AppUpdateState::Refused {
+            reason: RefusedReason::Busy,
+            app: Some(identity_of_app(&app)),
+        }
+    );
+    assert_eq!(status.os_update, OsUpdateState::Trial { os });
+    assert_eq!(
+        std::fs::read(daemon.app_dir().current_program()).unwrap(),
+        BUILTIN_APP
+    );
+}
+
 pub(super) fn identity_of_app(package: &app_package::Package) -> PackageIdentity {
     PackageIdentity {
         version: package.manifest().version,

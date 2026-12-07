@@ -11,8 +11,8 @@
 //! - `confirm`: the Slot rebooted into on trial, Confirmed or given up, and
 //!   one that never runs the Device daemon.
 //! - `start`: what every start makes of the boot: a reset boot environment,
-//!   a Flash, a reboot still pending, a Begin while the start runs, and the
-//!   status it publishes.
+//!   a Flash, a reboot still pending, a Begin while the start runs, the boot
+//!   decided while App updates still start, and the status it publishes.
 
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
@@ -198,26 +198,6 @@ async fn wait_until(done: impl Fn() -> bool) {
         tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(10)))
             .await
             .unwrap();
-    }
-}
-
-impl ChannelClient {
-    /// Fails if a status answers a Begin (counts more than `before`) within
-    /// a while of real time, the clock kept still.
-    async fn no_answer_for_a_while(&mut self, before: u32) {
-        let pause = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(300)));
-        tokio::pin!(pause);
-        loop {
-            tokio::select! {
-                _ = &mut pause => return,
-                // Cancel-safe.
-                message = self.reader.recv() => {
-                    if let Some(DeviceUpdateMessage::Status(status)) = message.unwrap() {
-                        assert_eq!(status.begins, before, "a Begin answered: {status:?}");
-                    }
-                }
-            }
-        }
     }
 }
 

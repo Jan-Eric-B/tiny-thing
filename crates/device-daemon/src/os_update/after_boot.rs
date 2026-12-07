@@ -9,7 +9,6 @@
 //!
 //! | booted  | `tt_trial` | also                                                | [`Boot`]           | writes             | history                                            |
 //! |---------|------------|-----------------------------------------------------|--------------------|--------------------|----------------------------------------------------|
-//! | unknown | any        |                                                     | `Unknown`          | none               | unchanged                                          |
 //! | b       | b          | `slot_active` is o (a give-up, before its reboot)   | `RebootPending(o)` | give b up          | FellBack (its reason, else AppUnhealthy)           |
 //! | b       | b          | the history Confirmed b's package                   | `Kept(b)`          | keep               | unchanged                                          |
 //! | b       | b          | the history gave b's package up (not BootEnvReset)  | `RebootPending(o)` | give b up          | unchanged                                          |
@@ -55,9 +54,6 @@ use std::collections::BTreeMap;
 /// What a boot is, for the Device daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Boot {
-    /// Which Slot booted is not known: nothing may be changed, nothing
-    /// Confirmed.
-    Unknown,
     /// The booted Slot is kept: no trial.
     Kept(Booted),
     /// The booted Slot is on trial: start the Confirm rule, then
@@ -82,17 +78,11 @@ pub(crate) struct AfterBoot {
 /// that would put a trial back, and may take long (a read of both images).
 pub(crate) fn after_boot(
     env: &BTreeMap<String, String>,
-    booted: Option<Booted>,
+    booted: Booted,
     history: &OsHistory,
     holds: impl FnOnce(PackageIdentity) -> bool,
 ) -> AfterBoot {
     let vars = BootVars(env);
-    let Some(booted) = booted else {
-        return AfterBoot {
-            boot: Boot::Unknown,
-            change: Change::new(history, history.clone(), EnvWrites::default()),
-        };
-    };
     let (boot, next, writes) = match vars.trial() {
         Some(trial) if trial == booted.slot() => trial_here(vars, booted, history),
         Some(_) => trial_there(vars, booted, history, holds),
@@ -265,7 +255,7 @@ mod tests {
     ) -> AfterBoot {
         after_boot(
             &filled(booted, vars),
-            Some(Booted::assume(booted)),
+            Booted::assume(booted),
             history,
             holds,
         )
@@ -294,24 +284,6 @@ mod tests {
     const UNHEALTHY: FallbackReason = FallbackReason::AppUnhealthy;
     const NEVER: FallbackReason = FallbackReason::NeverConfirmed;
     const RESET: FallbackReason = FallbackReason::BootEnvReset;
-
-    #[test]
-    fn without_knowing_which_slot_booted_nothing_changes() {
-        let trial = env(&[
-            ("slot_active", "b"),
-            ("tt_trial", "b"),
-            ("slot_b_tries", "0"),
-        ]);
-        let kept = env(&[("slot_active", "a"), ("slot_a_tries", "2")]);
-        let in_flight = OsHistory::default().on_trial(os(1), Slot::B);
-        for env in [trial, kept, BTreeMap::new()] {
-            let result = after_boot(&env, None, &in_flight, holds);
-
-            assert_eq!(result.boot, Boot::Unknown);
-            assert!(result.change.writes().is_empty());
-            assert_eq!(result.change.history(), &in_flight);
-        }
-    }
 
     #[test]
     fn the_slot_switched_to_boots_on_trial_and_its_tries_keep_counting() {
@@ -595,7 +567,7 @@ mod tests {
             OsHistory::default().fell_back(os(1), Slot::A, UNHEALTHY),
             OsHistory::default().fell_back(os(1), Slot::A, NEVER),
         ] {
-            let result = after_boot(&reset(), Some(Booted::assume(Slot::A)), &before, holds);
+            let result = after_boot(&reset(), Booted::assume(Slot::A), &before, holds);
 
             assert_eq!(result.boot, on_trial(Slot::A, Some(os(1))), "{before:?}");
             assert_eq!(
@@ -630,7 +602,7 @@ mod tests {
             OsHistory::default().fell_back(os(1), Slot::A, UNHEALTHY),
         ] {
             let mut asked = None;
-            let result = after_boot(&reset(), Some(Booted::assume(Slot::A)), &before, |os| {
+            let result = after_boot(&reset(), Booted::assume(Slot::A), &before, |os| {
                 asked = Some(os);
                 false
             });
@@ -688,7 +660,7 @@ mod tests {
             OsHistory::default().switching(os(1), Slot::B),
             OsHistory::default().on_trial(os(1), Slot::B),
         ] {
-            let result = after_boot(&reset(), Some(Booted::assume(Slot::A)), &before, holds);
+            let result = after_boot(&reset(), Booted::assume(Slot::A), &before, holds);
 
             assert_eq!(result.boot, kept(Slot::A));
             assert_eq!(
@@ -711,7 +683,7 @@ mod tests {
     fn a_confirmed_update_no_longer_booted_after_a_reset_is_no_outcome() {
         let confirmed = OsHistory::default().confirmed(os(1), Slot::B);
 
-        let result = after_boot(&reset(), Some(Booted::assume(Slot::A)), &confirmed, holds);
+        let result = after_boot(&reset(), Booted::assume(Slot::A), &confirmed, holds);
 
         assert_eq!(result.boot, kept(Slot::A));
         assert_eq!(result.change.history().outcome, OsOutcome::Idle);
@@ -791,7 +763,7 @@ mod tests {
     }
 
     /// Every combination of the variables' states, booted Slot and history.
-    fn every_case() -> Vec<(BTreeMap<String, String>, Option<Slot>, OsHistory)> {
+    fn every_case() -> Vec<(BTreeMap<String, String>, Slot, OsHistory)> {
         let values = |options: &[Option<&str>]| -> Vec<Option<String>> {
             options
                 .iter()
@@ -824,7 +796,7 @@ mod tests {
                                     value.clone().map(|value| (name.to_owned(), value))
                                 })
                                 .collect();
-                                for booted in [None, Some(Slot::A), Some(Slot::B)] {
+                                for booted in BOTH {
                                     for history in &histories {
                                         cases.push((env.clone(), booted, history.clone()));
                                     }
@@ -840,13 +812,7 @@ mod tests {
 
     fn applied(env: &BTreeMap<String, String>, writes: &EnvWrites) -> BTreeMap<String, String> {
         let mut env = env.clone();
-        for (name, value) in writes.iter() {
-            if value.is_empty() {
-                env.remove(name);
-            } else {
-                env.insert(name.to_owned(), value.to_owned());
-            }
-        }
+        writes.apply_to(&mut env);
         env
     }
 
@@ -864,17 +830,11 @@ mod tests {
     #[test]
     fn in_every_case_what_boots_next_follows_the_boot() {
         for (env, booted, history) in every_case() {
-            let result = after_boot(&env, booted.map(Booted::assume), &history, holds);
+            let result = after_boot(&env, Booted::assume(booted), &history, holds);
             let context = format!("{env:?} booted {booted:?} {history:?}: {result:?}");
             let writes = result.change.writes();
             let next = result.change.history();
 
-            let Some(booted) = booted else {
-                assert_eq!(result.boot, Boot::Unknown, "{context}");
-                assert!(writes.is_empty(), "{context}");
-                assert_eq!(next, &history, "{context}");
-                continue;
-            };
             let other = boot_vars::other(booted);
             let after = applied(&env, writes);
             let vars = BootVars(&after);
@@ -885,7 +845,6 @@ mod tests {
                 "{context}"
             );
             match result.boot {
-                Boot::Unknown => panic!("{context}"),
                 Boot::Trial(trial) => {
                     assert_eq!(trial.slot.slot(), booted, "{context}");
                     assert_eq!(vars.active(), booted, "{context}");
@@ -938,7 +897,7 @@ mod tests {
     #[test]
     fn in_every_case_deciding_again_after_the_change_changes_nothing_more() {
         for (env, booted, history) in every_case() {
-            let booted = booted.map(Booted::assume);
+            let booted = Booted::assume(booted);
             let first = after_boot(&env, booted, &history, holds);
             let again = after_boot(
                 &applied(&env, first.change.writes()),
@@ -960,7 +919,7 @@ mod tests {
         // boot environment's write starts again with the new history and the
         // old boot environment.
         for (env, booted, history) in every_case() {
-            let booted = booted.map(Booted::assume);
+            let booted = Booted::assume(booted);
             let first = after_boot(&env, booted, &history, holds);
             let again = after_boot(&env, booted, first.change.history(), holds);
 

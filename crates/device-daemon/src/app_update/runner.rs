@@ -5,7 +5,7 @@
 //! the App update fields of the Device status.
 
 use super::disk::{self, CommitError, Install, PrepareError};
-use super::health::LinkEvent;
+use super::health::{AppHealth, LinkEvent};
 use super::state::UpdateState;
 use super::trial::{Decision, Trial, TrialEvent};
 use super::{
@@ -61,9 +61,14 @@ impl Runner {
 
     /// Gets the folder ready, then installs what arrives and runs the
     /// trials, for as long as the Device daemon runs. `events` is the Device
-    /// app's health feed. Returns at once when the folder cannot be used.
-    pub(crate) async fn run(mut self, mut events: broadcast::Receiver<LinkEvent>) {
-        let Some(mut trial) = self.open(&mut events).await else {
+    /// app's health feed, from `health`. Returns at once when the folder
+    /// cannot be used.
+    pub(crate) async fn run(
+        mut self,
+        health: AppHealth,
+        mut events: broadcast::Receiver<LinkEvent>,
+    ) {
+        let Some(mut trial) = self.open(&health, &mut events).await else {
             return;
         };
         let mut wake = trial
@@ -114,7 +119,11 @@ impl Runner {
     /// the switch and the restart). A `state` that cannot be read and links
     /// that cannot be written are tried again until they work. `None` when
     /// the folder cannot be used.
-    async fn open(&mut self, events: &mut broadcast::Receiver<LinkEvent>) -> Option<Option<Trial>> {
+    async fn open(
+        &mut self,
+        health: &AppHealth,
+        events: &mut broadcast::Receiver<LinkEvent>,
+    ) -> Option<Option<Trial>> {
         // A state that cannot be read is tried again; a folder that cannot be
         // used is given up on.
         let prepared = until_done_or_given_up("cannot get App updates ready", || {
@@ -149,10 +158,12 @@ impl Runner {
         self.builtin = opened.builtin;
         // A trial to resume always comes with a restart.
         let trial = if opened.restart {
+            // Every link opened before the restart is asked for belongs to
+            // the Device app it stops.
+            let first = health.next_link();
             let trial = self.restart_and_start_trial(events).await;
-            // At once, with nothing awaited since the restart: an OS
-            // update's Confirm leaves out every link opened before it.
-            self.updates.publish(|gate| gate.restarted_at_start = true);
+            self.updates
+                .publish(|gate| gate.restarted_at_start = Some(first));
             trial
         } else {
             None
@@ -557,11 +568,11 @@ mod tests {
             status.clone(),
             crate::update_kinds::UnderWay::default(),
         );
-        let (events, feed) = broadcast::channel(16);
+        let health = super::super::AppHealth::default();
+        let feed = health.subscribe();
         tokio::spawn(async move {
             // The feed stays open for as long as the runner runs.
-            let _events = events;
-            runner.run(feed).await;
+            runner.run(health, feed).await;
         });
         (status, updates)
     }

@@ -245,9 +245,9 @@ impl Device {
     /// The Device daemon starts: [`after_boot`], applied. A Slot holds a
     /// package when its root starts with the package's hash ([`stream`]).
     fn start(&mut self) -> Step<Boot> {
-        let booted = self.slots.booted();
+        let booted = self.booted();
         let decided = after_boot(&self.env(), booted, &self.history, |os| {
-            booted.is_some_and(|booted| self.os_in(booted.slot()) == os.sha256.0)
+            self.os_in(booted.slot()) == os.sha256.0
         });
         self.apply(decided.change)?;
         Ok(decided.boot)
@@ -335,7 +335,6 @@ impl Device {
                 }
                 Next::Start => match self.start() {
                     Err(cut) => Err(cut),
-                    Ok(Boot::Unknown) => panic!("the booted Slot is known"),
                     Ok(Boot::Kept(slot)) if attempted => return slot,
                     Ok(Boot::Kept(_)) => Ok(Next::Install),
                     Ok(Boot::RebootPending(_)) => Ok(Next::Reboot),

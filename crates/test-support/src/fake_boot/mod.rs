@@ -7,12 +7,13 @@
 mod uboot;
 
 use crate::TempFolder;
+use crate::held::{Held, HoldPoint};
 use device_daemon::os_update::{BootEnv, EnvWrites, MountedRoot, SlotDevices, SlotPart};
 use protocol::Slot;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use uboot::Env;
 
 /// The size of each fake `boot_<x>` partition.
@@ -25,8 +26,10 @@ pub const FAKE_ROOT_PARTITION: usize = 256 * 1024;
 pub struct FakeBoot {
     folder: Arc<TempFolder>,
     state: Arc<Mutex<State>>,
-    /// Whether reads of the boot environment are held ([`FakeBoot::hold_env_reads`]).
-    reads_held: Arc<(Mutex<bool>, Condvar)>,
+    /// Where reads of the boot environment wait ([`FakeBoot::hold_env_reads`]).
+    reads: HoldPoint,
+    /// Where writes of the boot environment wait ([`FakeBoot::hold_env_writes`]).
+    writes: HoldPoint,
 }
 
 #[derive(Debug)]
@@ -37,6 +40,11 @@ struct State {
     /// The TinyThing OS version in each Slot (A, B), which os-release
     /// states once it booted.
     versions: [String; 2],
+    /// How many writes through [`BootEnv::write`] changed the boot
+    /// environment.
+    writes: usize,
+    /// How many writes through [`BootEnv::write`] fail from now on.
+    failing_writes: usize,
 }
 
 impl FakeBoot {
@@ -52,8 +60,11 @@ impl FakeBoot {
                 env: Some(uboot::default_env()),
                 booted: Slot::A,
                 versions: [FLASHED_VERSION.to_owned(), FLASHED_VERSION.to_owned()],
+                writes: 0,
+                failing_writes: 0,
             })),
-            reads_held: Arc::default(),
+            reads: HoldPoint::default(),
+            writes: HoldPoint::default(),
         };
         boot.zero_partitions();
         boot.reboot();
@@ -94,9 +105,27 @@ impl FakeBoot {
 
     /// Holds every read of the boot environment until the returned guard is
     /// dropped: a Device daemon's start waits there.
-    pub fn hold_env_reads(&self) -> HeldEnvReads {
-        *lock(&self.reads_held.0) = true;
-        HeldEnvReads(Arc::clone(&self.reads_held))
+    pub fn hold_env_reads(&self) -> Held {
+        self.reads.hold()
+    }
+
+    /// Holds every write of the boot environment through [`BootEnv::write`]
+    /// until the returned guard is dropped: a Device daemon's step waits
+    /// there, as in a slow `fw_setenv`.
+    pub fn hold_env_writes(&self) -> Held {
+        self.writes.hold()
+    }
+
+    /// The next `count` writes through [`BootEnv::write`] fail, writing
+    /// nothing, as a `fw_setenv` that fails does.
+    pub fn fail_env_writes(&self, count: usize) {
+        self.state().failing_writes = count;
+    }
+
+    /// How many writes through [`BootEnv::write`] (the Device daemon's, not
+    /// a test's [`set`](Self::set)) have changed the boot environment.
+    pub fn env_writes(&self) -> usize {
+        self.state().writes
     }
 
     /// The booted OS's os-release file.
@@ -144,19 +173,7 @@ impl FakeBoot {
     /// once; fails, writing nothing, while the boot environment is damaged.
     /// What [`BootEnv::write`] does.
     pub fn write_vars(&self, vars: &[(&str, &str)]) -> io::Result<()> {
-        let mut state = self.state();
-        let env = state
-            .env
-            .as_mut()
-            .ok_or_else(|| io::Error::other("Cannot read environment"))?;
-        for (name, value) in vars {
-            if value.is_empty() {
-                env.remove(*name);
-            } else {
-                env.insert((*name).to_owned(), (*value).to_owned());
-            }
-        }
-        Ok(())
+        write_into(&mut self.state(), &vars.iter().copied().collect())
     }
 
     /// Sets `vars` for a test's setup, as [`write_vars`](Self::write_vars)
@@ -214,16 +231,15 @@ impl FakeBoot {
 /// The version os-release states in a Slot that a Flash wrote.
 pub const FLASHED_VERSION: &str = "0.1.0";
 
-/// Reads of a [`FakeBoot`]'s boot environment held until this is dropped.
-#[must_use = "the reads go on as soon as the guard is dropped"]
-#[derive(Debug)]
-pub struct HeldEnvReads(Arc<(Mutex<bool>, Condvar)>);
-
-impl Drop for HeldEnvReads {
-    fn drop(&mut self) {
-        *lock(&self.0.0) = false;
-        self.0.1.notify_all();
-    }
+/// Writes `writes` into `state`'s boot environment, all at once; fails,
+/// writing nothing, while it is damaged.
+fn write_into(state: &mut State, writes: &EnvWrites) -> io::Result<()> {
+    let env = state
+        .env
+        .as_mut()
+        .ok_or_else(|| io::Error::other("Cannot read environment"))?;
+    writes.apply_to(env);
+    Ok(())
 }
 
 fn slot_index(slot: Slot) -> usize {
@@ -233,24 +249,23 @@ fn slot_index(slot: Slot) -> usize {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl BootEnv for FakeBoot {
     fn read(&self) -> io::Result<BTreeMap<String, String>> {
-        let (held, let_go) = &*self.reads_held;
-        let mut held = lock(held);
-        while *held {
-            held = let_go.wait(held).unwrap_or_else(PoisonError::into_inner);
-        }
-        drop(held);
+        self.reads.pass();
         self.env()
             .ok_or_else(|| io::Error::other("Cannot read environment"))
     }
 
     fn write(&self, writes: &EnvWrites) -> io::Result<()> {
-        self.write_vars(&writes.iter().collect::<Vec<_>>())
+        self.writes.pass();
+        let mut state = self.state();
+        if state.failing_writes > 0 {
+            state.failing_writes -= 1;
+            return Err(io::Error::other("the fake fw_setenv failed"));
+        }
+        write_into(&mut state, writes)?;
+        state.writes += 1;
+        Ok(())
     }
 }
 

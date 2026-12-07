@@ -5,9 +5,7 @@
 //!
 //! The Device daemon binds its Tray port before it runs (`DeviceDaemon::bind`;
 //! a port that cannot be bound ends it, and systemd starts it again), so the
-//! runner starts the rule with the port bound. A rule started without it
-//! waits for it without end: the trial guard reboots the Device after a
-//! while, and three boots without a Confirm fall back.
+//! rule only has the Device app left to judge.
 //!
 //! A Device app that fails the rule gives the Slot up at once.
 //!
@@ -15,9 +13,12 @@
 //! has decided the boot: the rule starts from the link it has already
 //! opened ([`AppHealth::follow`](crate::app_update::AppHealth::follow)), as
 //! if it had happened at the rule's start, and takes the events that queued
-//! in the follower's receiver meanwhile as if they happened then too.
+//! in the follower's receiver meanwhile as if they happened then too. When
+//! the Device daemon restarted the Device app at its start, every link
+//! opened before that restart belongs to the Device app it stopped, and the
+//! rule leaves them out, however late their events arrive.
 
-use crate::app_update::health::CurrentLink;
+use crate::app_update::health::{CurrentLink, LinkId};
 use crate::app_update::{Decision, LinkEvent, Trial, TrialEvent};
 use protocol::RollbackReason;
 use tokio::time::Instant;
@@ -27,8 +28,6 @@ use tokio::time::Instant;
 pub(crate) enum Verdict {
     /// Not decided yet; ask again by this moment at the latest.
     WaitUntil(Instant),
-    /// The Device app is healthy; the Tray port is not bound.
-    WaitForPort,
     /// Confirm the Slot.
     Confirm,
     /// The Device app failed (`reason`): give the Slot up.
@@ -40,27 +39,31 @@ pub(crate) enum Verdict {
 pub(crate) struct ConfirmRule {
     /// The Device app's trial; `None` once it passed.
     app: Option<Trial>,
-    port_bound: bool,
+    /// The first link that counts: the links before it belong to a Device
+    /// app the Device daemon stopped at its start.
+    first: LinkId,
 }
 
 impl ConfirmRule {
     /// The rule for a Slot that booted on trial, starting `now`, with the
-    /// Tray port bound or not, and the Device app's link open now
-    /// (`current`, from [`AppHealth::follow`](crate::app_update::AppHealth::follow),
+    /// Device app's link open when the Device daemon started (`current`,
+    /// from [`AppHealth::follow`](crate::app_update::AppHealth::follow),
     /// whose receiver then feeds [`on`](Self::on)): what it has reported so
     /// far counts as reported `now`, so its 30 seconds count from here.
     ///
-    /// Every restart of the Device app that the Device daemon asks for at
-    /// its start (dropping a `current` Device app made for another local
-    /// protocol, resuming an App update) must be asked for after `follow`
-    /// and before this, and then `current` must be `None` and the events
-    /// queued until the restart dropped: the link open then belongs to the
-    /// Device app being stopped, and its end would count as a crash of the
-    /// one on trial. The link the restarted Device app opens comes through
-    /// the receiver.
-    pub(crate) fn start(now: Instant, port_bound: bool, current: Option<CurrentLink>) -> Self {
+    /// `restarted` is the first link that can be the Device app's, if the
+    /// Device daemon restarted it at its start (dropping a `current` Device
+    /// app made for another local protocol, resuming an App update): every
+    /// link before it, `current` too, belongs to the Device app being
+    /// stopped, and its end would count as a crash of the one on trial.
+    pub(crate) fn start(
+        now: Instant,
+        current: Option<CurrentLink>,
+        restarted: Option<LinkId>,
+    ) -> Self {
+        let first = restarted.unwrap_or(LinkId(0));
         let mut app = Trial::any_version(now);
-        if let Some(link) = current {
+        if let Some(link) = current.filter(|link| link.id >= first) {
             let mut seen = vec![LinkEvent::Opened(link.id)];
             seen.extend(
                 link.version
@@ -76,7 +79,7 @@ impl ConfirmRule {
         }
         Self {
             app: Some(app),
-            port_bound,
+            first,
         }
     }
 
@@ -84,17 +87,20 @@ impl ConfirmRule {
     /// which happened `now`, and says where the Confirm stands. Once it says
     /// [`Verdict::Confirm`] or [`Verdict::GiveUp`], it is over.
     pub(crate) fn on(&mut self, event: TrialEvent, now: Instant) -> Verdict {
-        if let Some(trial) = self.app.as_mut() {
-            match trial.on(event, now) {
-                Decision::WaitUntil(moment) => return Verdict::WaitUntil(moment),
-                Decision::Unhealthy(reason) => return Verdict::GiveUp(reason),
-                Decision::Healthy => self.app = None,
+        let event = match event {
+            TrialEvent::Link(event) if event.link() < self.first => TrialEvent::Timer,
+            event => event,
+        };
+        let Some(trial) = self.app.as_mut() else {
+            return Verdict::Confirm;
+        };
+        match trial.on(event, now) {
+            Decision::WaitUntil(moment) => Verdict::WaitUntil(moment),
+            Decision::Unhealthy(reason) => Verdict::GiveUp(reason),
+            Decision::Healthy => {
+                self.app = None;
+                Verdict::Confirm
             }
-        }
-        if self.port_bound {
-            Verdict::Confirm
-        } else {
-            Verdict::WaitForPort
         }
     }
 }
@@ -116,13 +122,13 @@ mod tests {
 
     impl Run {
         fn new() -> Self {
-            Self::with(true, None)
+            Self::with(None, None)
         }
 
-        fn with(port_bound: bool, current: Option<CurrentLink>) -> Self {
+        fn with(current: Option<CurrentLink>, restarted: Option<LinkId>) -> Self {
             let t0 = Instant::now();
             Self {
-                rule: ConfirmRule::start(t0, port_bound, current),
+                rule: ConfirmRule::start(t0, current, restarted),
                 t0,
             }
         }
@@ -151,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn a_healthy_device_app_and_a_bound_port_confirm() {
+    fn a_healthy_device_app_confirms() {
         let mut run = Run::new();
         run.app_draws();
 
@@ -163,21 +169,7 @@ mod tests {
     }
 
     #[test]
-    fn without_the_port_bound_a_healthy_device_app_is_never_confirmed() {
-        let mut run = Run::with(false, None);
-        run.app_draws();
-
-        assert_eq!(run.timer(32), Verdict::WaitForPort);
-        // The Device app's link ending now no longer counts.
-        assert_eq!(
-            run.link(100, LinkEvent::Ended(LinkId(1))),
-            Verdict::WaitForPort
-        );
-        assert_eq!(run.timer(3600), Verdict::WaitForPort);
-    }
-
-    #[test]
-    fn a_bound_port_does_not_confirm_before_the_device_app_is_healthy() {
+    fn a_device_app_is_not_confirmed_before_it_is_healthy() {
         let mut run = Run::new();
         run.app_draws();
 
@@ -188,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_app_that_crashes_gives_the_slot_up_at_once_even_with_the_port_bound() {
+    fn a_device_app_that_crashes_gives_the_slot_up_at_once() {
         let mut run = Run::new();
         run.app_draws();
 
@@ -217,7 +209,7 @@ mod tests {
 
     #[test]
     fn a_device_app_that_drew_before_the_start_confirms_30_seconds_after_it() {
-        let mut run = Run::with(true, Some(link(Some(VERSION), true)));
+        let mut run = Run::with(Some(link(Some(VERSION), true)), None);
 
         assert_eq!(
             run.timer(0),
@@ -229,13 +221,13 @@ mod tests {
     #[test]
     fn a_device_app_linked_before_the_start_goes_on_from_where_it_got() {
         // Connected, not reported yet: it reports and draws after the start.
-        let mut run = Run::with(true, Some(link(None, false)));
+        let mut run = Run::with(Some(link(None, false)), None);
         run.link(3, LinkEvent::Version(LinkId(7), VERSION));
         run.link(4, LinkEvent::Drawn(LinkId(7)));
         assert_eq!(run.timer(34), Verdict::Confirm);
 
         // Reported, then its link ends: a crash.
-        let mut run = Run::with(true, Some(link(Some(VERSION), true)));
+        let mut run = Run::with(Some(link(Some(VERSION), true)), None);
         assert_eq!(
             run.link(5, LinkEvent::Ended(LinkId(7))),
             Verdict::GiveUp(RollbackReason::Crashed)
@@ -243,17 +235,39 @@ mod tests {
     }
 
     #[test]
-    fn without_the_link_open_at_the_start_its_end_does_not_count() {
-        // The Device daemon restarted the Device app at its start: the link
-        // open then belongs to the one being stopped.
-        let mut run = Run::with(true, None);
+    fn links_older_than_a_restart_at_start_do_not_count_however_late_they_report() {
+        // The Device daemon restarted the Device app at its start, before
+        // link 10: the link open then (7), and one the stopped Device app
+        // opened just before the restart (8), belong to the one being
+        // stopped. Their events arrive after the rule started.
+        let mut run = Run::with(Some(link(Some(VERSION), true)), Some(LinkId(10)));
+        let sixty = Verdict::WaitUntil(run.t0 + Duration::from_secs(60));
+
+        assert_eq!(run.link(1, LinkEvent::Ended(LinkId(7))), sixty);
+        assert_eq!(run.link(1, LinkEvent::Opened(LinkId(8))), sixty);
+        assert_eq!(run.link(1, LinkEvent::Version(LinkId(8), VERSION)), sixty);
+        assert_eq!(run.link(1, LinkEvent::Drawn(LinkId(8))), sixty);
+        assert_eq!(run.link(2, LinkEvent::Ended(LinkId(8))), sixty);
+        run.link(3, LinkEvent::Opened(LinkId(10)));
+        run.link(3, LinkEvent::Version(LinkId(10), VERSION));
+        run.link(4, LinkEvent::Drawn(LinkId(10)));
+        assert_eq!(
+            run.timer(33),
+            Verdict::WaitUntil(run.t0 + Duration::from_secs(34))
+        );
+        assert_eq!(run.timer(34), Verdict::Confirm);
+    }
+
+    #[test]
+    fn without_a_restart_at_start_every_link_counts() {
+        let mut run = Run::with(None, None);
+        run.link(1, LinkEvent::Opened(LinkId(0)));
+        run.link(1, LinkEvent::Version(LinkId(0), VERSION));
 
         assert_eq!(
-            run.link(1, LinkEvent::Ended(LinkId(7))),
-            Verdict::WaitUntil(run.t0 + Duration::from_secs(60))
+            run.link(2, LinkEvent::Ended(LinkId(0))),
+            Verdict::GiveUp(RollbackReason::Crashed)
         );
-        run.app_draws();
-        assert_eq!(run.timer(32), Verdict::Confirm);
     }
 
     /// The seam: the Device app connects and draws before the Device daemon
@@ -267,7 +281,7 @@ mod tests {
 
         let (current, mut events) = health.follow();
         let t0 = Instant::now();
-        let mut rule = ConfirmRule::start(t0, true, current);
+        let mut rule = ConfirmRule::start(t0, current, None);
 
         assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(
@@ -287,7 +301,7 @@ mod tests {
         app.publish(LinkEvent::Version(app.id(), VERSION));
         let (current, mut events) = health.follow();
         let t0 = Instant::now();
-        let mut rule = ConfirmRule::start(t0, true, current);
+        let mut rule = ConfirmRule::start(t0, current, None);
 
         drop(app);
 

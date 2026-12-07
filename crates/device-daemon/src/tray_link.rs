@@ -85,7 +85,11 @@ async fn handle(
     let (collected, logs_ready) = mpsc::channel(1);
     let answering = Arc::new(AtomicBool::new(false));
     // Dropped with the connection, which abandons a transfer under way.
-    let mut updates = UpdateReceiver::new(state.app_updates.clone(), state.os_updates.clone());
+    let mut updates = UpdateReceiver::new(
+        state.app_updates.clone(),
+        state.os_updates.clone(),
+        state.status.clone(),
+    );
     tokio::select! {
         result = send_to_tray(&mut writer, inputs, missing_artwork, logs_ready, state.status.subscribe()) => result,
         result = receive_from_tray(&mut reader, &state, missing, collected, answering, &mut updates) => result,
@@ -102,7 +106,11 @@ async fn serve_update_channel(
     state: &State,
 ) -> Result<(), TrayLinkError> {
     // Dropped with the connection, which abandons a transfer under way.
-    let mut updates = UpdateReceiver::new(state.app_updates.clone(), state.os_updates.clone());
+    let mut updates = UpdateReceiver::new(
+        state.app_updates.clone(),
+        state.os_updates.clone(),
+        state.status.clone(),
+    );
     tokio::select! {
         result = send_update_status(&mut writer, state.status.subscribe()) => result,
         result = receive_updates(&mut reader, &mut updates) => result,
@@ -143,9 +151,9 @@ async fn receive_updates(
     let mut silence = Silence::new();
     loop {
         let message = tokio::select! {
-            // A message already here wins: a Begin waits for the start
-            // (`UpdateReceiver`), and what the Tray app sent meanwhile is
-            // not silence. Both are cancel-safe.
+            // A message already here wins: what the Tray app sent while the
+            // one before was handled (a chunk written, say) is not silence.
+            // Both are cancel-safe.
             biased;
             message = reader.recv() => message?,
             () = silence.dead() => return Err(TrayLinkError::Silent),
@@ -265,9 +273,9 @@ async fn receive_from_tray(
     let mut silence = Silence::new();
     loop {
         let message = tokio::select! {
-            // A message already here wins: a Begin waits for the start
-            // (`UpdateReceiver`), and what the Tray app sent meanwhile is
-            // not silence. Both are cancel-safe.
+            // A message already here wins: what the Tray app sent while the
+            // one before was handled (a chunk written, say) is not silence.
+            // Both are cancel-safe.
             biased;
             message = reader.recv() => message?,
             () = silence.dead() => return Err(TrayLinkError::Silent),

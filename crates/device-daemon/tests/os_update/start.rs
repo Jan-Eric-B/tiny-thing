@@ -1,11 +1,16 @@
 //! What every start of the Device daemon makes of the boot: a boot
 //! environment reset on the way to the new OS (each direction), a Flash that
 //! leaves a stale history behind, a reboot still pending, a Begin sent while
-//! the start runs, and the status it publishes.
+//! the start runs, the boot decided while App updates still start, and the
+//! status it publishes.
 
+use super::busy::{NEW_APP, NEW_APP_VERSION, send_app};
 use super::*;
-use protocol::{FallbackReason, OsIdentity};
-use test_support::{FLASHED_VERSION, keep_clock_still};
+use protocol::{
+    AppUpdateState, ArtworkId, DeviceStatus, FallbackReason, NowPlaying, OsIdentity, PlaybackState,
+    RefusedReason,
+};
+use test_support::{FLASHED_VERSION, StandIn, keep_clock_still};
 
 /// A Device Flashed and booted from Slot B (U-Boot told so), with its
 /// Device daemon started: an update goes into Slot A, the one U-Boot boots
@@ -169,37 +174,91 @@ async fn a_reboot_still_pending_at_start_reboots_and_refuses_a_begin() {
     assert_eq!(daemon.boot().reboot(), Slot::B);
 }
 
-/// A Begin that arrives while the start still runs (here held at its read of
-/// the boot environment) waits for it and is answered after it: a Busy would
-/// keep the Tray app from sending again on this connection.
+/// A Begin sent while the start runs (here held at its read of the boot
+/// environment) is answered Busy at once, which a Tray app takes as "try
+/// again later", and the session goes on serving meanwhile: a Now Playing
+/// whose Artwork the Device lacks is asked for at once.
 #[tokio::test(start_paused = true)]
-async fn a_begin_while_the_start_runs_is_answered_after_it_not_refused() {
+async fn a_begin_during_the_start_is_busy_at_once_and_the_session_goes_on() {
     let _still = keep_clock_still();
     let mut daemon = daemon_on_slot_a().await;
     let package = daemon.os_package(NEW_OS, &boot_image(), &root_image());
     let held = daemon.boot().hold_env_reads();
     daemon.reboot_unready().await;
-    let mut client = ChannelClient::connect(daemon.tray_address()).await;
-    let before = client.status().await;
+    let mut session = Session::connect(daemon.tray_address()).await;
+    let before = session.status().await;
     assert_eq!(before.os, None);
 
-    client.send(begin_os(&package)).await;
-    client.no_answer_for_a_while(before.begins).await;
-    drop(held);
-
-    let answer = client.answer(before.begins).await;
-    assert_eq!(answer.os_update, OsUpdateState::Receiving);
-    for chunk in chunks(package.payload()) {
-        client.send(chunk).await;
-    }
-    client.send(UpdatePart::End).await;
-    let status = client.status_where(installed).await;
+    session.send(TrayMessage::Update(begin_os(&package))).await;
+    let answer = session
+        .status_where(|status| status.begins > before.begins)
+        .await;
     assert_eq!(
-        status.os_update,
-        OsUpdateState::Installed {
-            os: os_identity(&package)
+        answer.os_update,
+        OsUpdateState::Refused {
+            reason: RefusedReason::Busy,
+            os: None,
         }
     );
+    assert_eq!(answer.os, None);
+    session
+        .send(TrayMessage::NowPlaying(Some(NowPlaying {
+            title: "Teardrop".to_owned(),
+            artist: "Massive Attack".to_owned(),
+            playback: PlaybackState::Playing,
+            artwork: Some(ArtworkId(7)),
+            progress: None,
+        })))
+        .await;
+    assert_eq!(session.asked_for_artwork().await, ArtworkId(7));
+
+    // Sent again once the start ran, it begins.
+    drop(held);
+    daemon.ready().await;
+    let decided = session.status_where(|status| status.os.is_some()).await;
+    assert_eq!(decided.os_update, OsUpdateState::Idle);
+    session.send(TrayMessage::Update(begin_os(&package))).await;
+    assert_eq!(
+        session
+            .status_where(|status| status.begins > decided.begins)
+            .await
+            .os_update,
+        OsUpdateState::Receiving
+    );
+}
+
+/// The boot is decided whatever App updates do at start: here their start
+/// waits on a Device app restart that does not go through (a `systemctl`
+/// held), and the kept Slot gets its fresh tries all the same.
+#[tokio::test(start_paused = true)]
+async fn a_kept_slot_gets_fresh_tries_while_app_updates_still_start() {
+    let _still = keep_clock_still();
+    let mut daemon = daemon_on_slot_a().await;
+    // A Device app on trial: the next start resumes it, with a restart.
+    let app = daemon.package(NEW_APP, NEW_APP_VERSION);
+    daemon
+        .supervisor()
+        .script(NEW_APP, StandIn::Good(NEW_APP_VERSION));
+    let mut client = ChannelClient::connect(daemon.tray_address()).await;
+    send_app(&mut client, &app).await;
+    client
+        .status_where(|status| matches!(status.app_update, AppUpdateState::Trial { .. }))
+        .await;
+    drop(client);
+    let _restarts = daemon.supervisor().hold_restarts();
+
+    daemon.reboot_unready().await;
+
+    wait_until(|| {
+        daemon
+            .boot()
+            .env()
+            .is_some_and(|env| env.get("slot_a_tries").map(String::as_str) == Some("3"))
+    })
+    .await;
+    let status = status_now(daemon.tray_address()).await;
+    assert_eq!(status.os_update, OsUpdateState::Idle);
+    assert_eq!(status.slot, Some(Slot::A));
 }
 
 /// A Tray app sends nothing while the status names no OS, and takes Idle for
@@ -228,4 +287,68 @@ async fn the_first_status_naming_the_os_after_a_reboot_shows_its_trial() {
             sha256: Some(os.sha256),
         })
     );
+}
+
+/// A Tray app at the Device daemon's protocol version: a session.
+struct Session {
+    reader: MessageReader<OwnedReadHalf, DeviceMessage>,
+    writer: MessageWriter<OwnedWriteHalf, TrayMessage>,
+}
+
+impl Session {
+    async fn connect(address: SocketAddr) -> Self {
+        let (read, write) = TcpStream::connect(address).await.unwrap().into_split();
+        let mut reader = MessageReader::new(read);
+        let mut writer = MessageWriter::new(write);
+        Handshake::current(SoftwareVersion::new(0, 1, 0))
+            .exchange(&mut reader, &mut writer)
+            .await
+            .unwrap();
+        Self { reader, writer }
+    }
+
+    async fn send(&mut self, message: TrayMessage) {
+        self.writer.send(&message).await.unwrap();
+    }
+
+    /// The next message the Device daemon sends, other than a heartbeat.
+    async fn next(&mut self) -> DeviceMessage {
+        loop {
+            let message = tokio::time::timeout(PATIENCE, self.reader.recv())
+                .await
+                .expect("nothing from the Device daemon")
+                .unwrap()
+                .expect("the Device daemon closed the session");
+            if message != DeviceMessage::Heartbeat {
+                return message;
+            }
+        }
+    }
+
+    /// The next Device status's update fields.
+    async fn status(&mut self) -> UpdateStatus {
+        loop {
+            if let DeviceMessage::Status(DeviceStatus { update, .. }) = self.next().await {
+                return update;
+            }
+        }
+    }
+
+    async fn status_where(&mut self, wanted: impl Fn(&UpdateStatus) -> bool) -> UpdateStatus {
+        loop {
+            let status = self.status().await;
+            if wanted(&status) {
+                return status;
+            }
+        }
+    }
+
+    /// The next Artwork the Device daemon asks for.
+    async fn asked_for_artwork(&mut self) -> ArtworkId {
+        loop {
+            if let DeviceMessage::MissingArtwork(id) = self.next().await {
+                return id;
+            }
+        }
+    }
 }

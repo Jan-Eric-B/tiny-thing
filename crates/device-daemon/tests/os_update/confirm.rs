@@ -208,6 +208,12 @@ fn made_for(daemon: &AppUpdateDaemon, app: &app_package::Package, local: LocalPr
 /// ran and linked at boot) is dropped for the built-in copy and stopped.
 /// Its link ending is no crash of the OS on trial; the built-in copy's run
 /// Confirms it.
+///
+/// The order is pinned: the dropped Device app links before the restart
+/// (held until then), and the boot is decided (held at its read of the boot
+/// environment) only once the built-in copy has linked too, so every event
+/// of the dropped Device app's link waits in the Confirm's feed. The rule
+/// leaves out every link older than the restart.
 #[tokio::test(start_paused = true)]
 async fn a_device_app_dropped_at_start_for_another_local_protocol_does_not_fail_the_trial() {
     let _still = keep_clock_still();
@@ -234,8 +240,16 @@ async fn a_device_app_dropped_at_start_for_another_local_protocol_does_not_fail_
         LocalProtocolVersion(LOCAL_PROTOCOL_VERSION.0 + 1),
     );
     let restarts = daemon.supervisor().restarts();
+    let links = daemon.supervisor().links();
+    let held_restarts = daemon.supervisor().hold_restarts();
+    let held_reads = daemon.boot().hold_env_reads();
 
-    daemon.reboot().await;
+    daemon.reboot_unready().await;
+    daemon.supervisor().linked_after(links).await;
+    drop(held_restarts);
+    daemon.supervisor().linked_after(links + 1).await;
+    drop(held_reads);
+    daemon.ready().await;
 
     assert_eq!(daemon.supervisor().restarts(), restarts + 1);
     assert_eq!(

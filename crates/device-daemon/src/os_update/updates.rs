@@ -10,9 +10,7 @@ use super::slots::{Booted, Inactive, SlotDevices};
 use super::steps::Change;
 use crate::update_kinds::{self, UnderWay, UpdateKind};
 use os_package::{OsManifest, OsVerifier, OsVerifyError, PartitionSizes, SignedOsManifest};
-use protocol::{
-    DeviceStatus, OsUpdateState, PackageIdentity, RefusedReason, Sha256Hash, UpdateStatus,
-};
+use protocol::{DeviceStatus, OsUpdateState, PackageIdentity, RefusedReason, UpdateStatus};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,14 +41,19 @@ pub struct OsUpdateConfig {
 /// against it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
-    /// Getting ready at start: a Begin waits for it (and one checked
-    /// meanwhile all the same is refused as busy).
+    /// Getting ready at start (the boot decided): a BeginOs, and an App
+    /// update's Begin, is refused as busy, and the Tray app sends it again
+    /// later.
     Opening,
     /// Which Slot booted cannot be told, or its partitions cannot be used:
     /// every OS update is refused as unsupported, as without OS updates.
     Unavailable,
     /// Nothing under way: a package may begin.
     Idle,
+    /// A Begin's first step (`before_writing`) failed: the runner applies it
+    /// again until it is done, then reports the transfer refused. A BeginOs
+    /// is refused as busy meanwhile.
+    Preparing,
     /// A package arrived whole; it is read back and switched to (the status
     /// shows it Installed already).
     Installing,
@@ -86,8 +89,11 @@ pub(crate) struct Gate {
     pub(crate) booted: Option<Booted>,
     /// The inactive Slot's partition sizes, what a package's images must fit.
     pub(crate) sizes: Option<PartitionSizes>,
-    /// The packages that fell back (by [`OsManifest::identity_sha256`]).
-    pub(crate) failed: Vec<Sha256Hash>,
+    /// The history as last saved: the packages that fell back (refused from
+    /// then on), and the outcome an abandoned transfer shows again. Read
+    /// here, never through the history's lock, which a step holds while it
+    /// writes the boot environment.
+    pub(crate) history: OsHistory,
 }
 
 /// OS updates of one Device daemon (see the [module docs](super)); cheap to
@@ -106,7 +112,8 @@ pub(super) struct Inner {
     history_file: HistoryFile,
     /// The history as last saved (or about to be: a change that failed
     /// leaves it as it was, and is applied again). Locked only off the
-    /// Device daemon's thread, around a whole step.
+    /// Device daemon's thread, around a whole step; the Device daemon's
+    /// thread reads the copy in the [`Gate`].
     history: Mutex<OsHistory>,
     /// The Device status; OS updates own its `slot`, `os` and `os_update`.
     status: watch::Sender<DeviceStatus>,
@@ -117,10 +124,20 @@ pub(super) struct Inner {
     /// by a transfer that was abandoned ends before another transfer opens
     /// them.
     pub(super) writing: Arc<Mutex<()>>,
-    /// Packages written whole, to the runner.
-    written: mpsc::UnboundedSender<Written>,
+    /// What the runner takes on after a transfer.
+    jobs: mpsc::UnboundedSender<Job>,
     /// Whether an App or an OS update is under way: each refuses the other.
     under_way: UnderWay,
+}
+
+/// What a transfer hands the runner.
+#[derive(Debug)]
+pub(crate) enum Job {
+    /// Read it back, switch to it and reboot.
+    Install(Written),
+    /// The first step of the transfer of `os` into `slot` failed: apply it
+    /// again until it is done, then report the transfer refused.
+    BeforeWriting { slot: Inactive, os: PackageIdentity },
 }
 
 /// A package written whole into `slot` and checked as it arrived; the
@@ -148,7 +165,7 @@ impl OsUpdates {
         status: watch::Sender<DeviceStatus>,
         under_way: UnderWay,
     ) -> (Self, Runner) {
-        let (written, received) = mpsc::unbounded_channel();
+        let (jobs, received) = mpsc::unbounded_channel();
         under_way.set(UpdateKind::Os, Phase::Opening.blocks_app());
         let updates = Self {
             inner: Arc::new(Inner {
@@ -163,11 +180,11 @@ impl OsUpdates {
                     phase: Phase::Opening,
                     booted: None,
                     sizes: None,
-                    failed: Vec::new(),
+                    history: OsHistory::default(),
                 }),
                 generation: AtomicU64::new(0),
                 writing: Arc::default(),
-                written,
+                jobs,
                 under_way,
             }),
         };
@@ -197,17 +214,13 @@ impl OsUpdates {
         update_kinds::set_status(&self.inner.status, change);
     }
 
-    pub(crate) fn history(&self) -> OsHistory {
-        lock(&self.inner.history).clone()
-    }
-
     /// Reads the history from its file, retried by the caller on an error.
     /// Blocks.
     pub(crate) fn load_history(&self) -> io::Result<OsHistory> {
+        let mut history = lock(&self.inner.history);
         let loaded = self.inner.history_file.load()?;
-        *lock(&self.inner.history) = loaded.clone();
-        let failed = failed_hashes(&loaded);
-        self.publish(|gate| gate.failed = failed);
+        *history = loaded.clone();
+        self.publish(|gate| gate.history = loaded.clone());
         Ok(loaded)
     }
 
@@ -221,14 +234,24 @@ impl OsUpdates {
         &self,
         step: impl FnOnce(&OsHistory) -> Change,
     ) -> io::Result<OsHistory> {
+        self.try_step(|history| Ok((step(history), ())))
+            .map(|(history, ())| history)
+    }
+
+    /// [`take_step`](Self::take_step) for a step that may fail before it
+    /// has its change (nothing is applied then) and finds `T` besides: the
+    /// history from now on, and that.
+    pub(crate) fn try_step<T>(
+        &self,
+        step: impl FnOnce(&OsHistory) -> io::Result<(Change, T)>,
+    ) -> io::Result<(OsHistory, T)> {
         let mut history = lock(&self.inner.history);
-        let change = step(&history);
+        let (change, found) = step(&history)?;
         let file = &self.inner.history_file;
         let next = change.apply(|history| file.save(history), &*self.inner.boot_env)?;
         *history = next.clone();
-        let failed = failed_hashes(&next);
-        self.publish(|gate| gate.failed = failed);
-        Ok(next)
+        self.publish(|gate| gate.history = next.clone());
+        Ok((next, found))
     }
 
     /// Checks the head of a package at its BeginOs (everything that can be
@@ -279,12 +302,14 @@ impl OsUpdates {
     /// The transfer `generation` was abandoned (a new Begin, the connection
     /// ended): the status shows the last OS update's outcome again, unless
     /// something newer has happened since.
+    /// Never waits: it runs on the Device daemon's thread, also while a step
+    /// holds the history's lock.
     pub(crate) fn abandon(&self, generation: u64) {
         if self.inner.generation.load(Ordering::SeqCst) != generation {
             return;
         }
         tracing::info!("OS update abandoned");
-        let outcome = self.history().outcome.status();
+        let outcome = self.inner.gate.borrow().history.outcome.status();
         self.set_status(|status| {
             if status.os_update == OsUpdateState::Receiving {
                 status.os_update = outcome;
@@ -299,10 +324,28 @@ impl OsUpdates {
         let os = identity_of(&written.manifest);
         self.publish(|gate| gate.phase = Phase::Installing);
         self.set_status(|status| status.os_update = OsUpdateState::Installed { os });
-        self.inner.written.send(written).map_err(|_| {
+        self.inner.jobs.send(Job::Install(written)).map_err(|_| {
             self.publish(|gate| gate.phase = Phase::Idle);
             RefusedReason::Storage
         })
+    }
+
+    /// The first step of a transfer of `os` into `slot` (`before_writing`)
+    /// failed, and may be done in part: the runner applies it again until it
+    /// is done (nothing else may begin meanwhile), then reports the transfer
+    /// refused as a storage failure. Refused at once when there is no runner
+    /// (any more).
+    pub(crate) fn before_writing_failed(&self, slot: Inactive, os: PackageIdentity) {
+        self.publish(|gate| gate.phase = Phase::Preparing);
+        if self
+            .inner
+            .jobs
+            .send(Job::BeforeWriting { slot, os })
+            .is_err()
+        {
+            self.publish(|gate| gate.phase = Phase::Idle);
+            self.refuse(RefusedReason::Storage, Some(os));
+        }
     }
 }
 
@@ -344,7 +387,10 @@ pub(crate) fn check_head(
     if gate.phase != Phase::Idle || app_under_way {
         return Err((RefusedReason::Busy, os));
     }
-    if gate.failed.contains(&verifier.manifest().identity_sha256()) {
+    if gate
+        .history
+        .failed_before(verifier.manifest().identity_sha256())
+    {
         return Err((RefusedReason::FailedBefore, os));
     }
     Ok((verifier, booted.inactive()))
@@ -384,14 +430,6 @@ pub(crate) fn refused_for(error: &OsVerifyError) -> RefusedReason {
     }
 }
 
-fn failed_hashes(history: &OsHistory) -> Vec<Sha256Hash> {
-    history
-        .failed
-        .iter()
-        .map(|failed| failed.os.sha256)
-        .collect()
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -428,7 +466,7 @@ mod tests {
                 boot: 64 * 1024,
                 root: 64 * 1024,
             }),
-            failed: Vec::new(),
+            history: OsHistory::default(),
         }
     }
 
@@ -448,8 +486,7 @@ mod tests {
     #[test]
     fn a_package_that_fell_back_is_refused_as_failed_before() {
         let mut gate = gate(Phase::Idle);
-        let history = OsHistory::default().fell_back(os(), Slot::B, FallbackReason::AppUnhealthy);
-        gate.failed = failed_hashes(&history);
+        gate.history = OsHistory::default().fell_back(os(), Slot::B, FallbackReason::AppUnhealthy);
 
         let refused = check_head(&head(), &trusted(), &gate, false).unwrap_err();
 
@@ -458,7 +495,12 @@ mod tests {
 
     #[test]
     fn a_begin_is_busy_while_anything_is_under_way() {
-        for phase in [Phase::Installing, Phase::RebootPending, Phase::Trial] {
+        for phase in [
+            Phase::Preparing,
+            Phase::Installing,
+            Phase::RebootPending,
+            Phase::Trial,
+        ] {
             let refused = check_head(&head(), &trusted(), &gate(phase), false).unwrap_err();
             assert_eq!(refused, (RefusedReason::Busy, Some(os())), "{phase:?}");
         }
@@ -466,12 +508,17 @@ mod tests {
         assert_eq!(refused, (RefusedReason::Busy, Some(os())));
     }
 
+    /// The gates the runner publishes before the booted Slot is known: while
+    /// it starts (it publishes the Slot with the phase that leaves Opening),
+    /// and when it cannot tell the Slot.
     #[test]
-    fn before_the_booted_slot_is_known_a_begin_is_busy_and_without_it_unsupported() {
+    fn while_the_start_runs_a_begin_is_busy_and_without_a_slot_unsupported() {
         let mut opening = gate(Phase::Opening);
         opening.booted = None;
+        opening.sizes = None;
         let mut unavailable = gate(Phase::Unavailable);
         unavailable.booted = None;
+        unavailable.sizes = None;
 
         assert_eq!(
             check_head(&head(), &trusted(), &opening, false).unwrap_err(),
@@ -481,18 +528,21 @@ mod tests {
             check_head(&head(), &trusted(), &unavailable, false).unwrap_err(),
             (RefusedReason::Unsupported, None)
         );
+        assert!(check_head(&head(), &trusted(), &gate(Phase::Idle), false).is_ok());
     }
 
     #[test]
-    fn opening_or_unavailable_take_no_package_and_only_idle_lets_one_begin() {
-        assert!(check_head(&head(), &trusted(), &gate(Phase::Idle), false).is_ok());
-        assert_eq!(
-            check_head(&head(), &trusted(), &gate(Phase::Unavailable), false).unwrap_err(),
-            (RefusedReason::Unsupported, None)
-        );
-        assert_eq!(
-            check_head(&head(), &trusted(), &gate(Phase::Opening), false).unwrap_err(),
-            (RefusedReason::Busy, Some(os()))
-        );
+    fn app_begins_are_busy_while_the_start_runs_and_an_os_update_is_under_way() {
+        for phase in [
+            Phase::Opening,
+            Phase::Installing,
+            Phase::RebootPending,
+            Phase::Trial,
+        ] {
+            assert!(phase.blocks_app(), "{phase:?}");
+        }
+        for phase in [Phase::Unavailable, Phase::Idle, Phase::Preparing] {
+            assert!(!phase.blocks_app(), "{phase:?}");
+        }
     }
 }

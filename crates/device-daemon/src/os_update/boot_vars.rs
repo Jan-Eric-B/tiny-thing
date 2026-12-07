@@ -48,6 +48,18 @@ impl EnvWrites {
         self.0.is_empty()
     }
 
+    /// Writes these variables into `env` as `fw_setenv` does: an empty value
+    /// deletes the variable.
+    pub fn apply_to(&self, env: &mut BTreeMap<String, String>) {
+        for (name, value) in self.iter() {
+            if value.is_empty() {
+                env.remove(name);
+            } else {
+                env.insert(name.to_owned(), value.to_owned());
+            }
+        }
+    }
+
     fn set(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.0.insert(name.into(), value.into());
         self

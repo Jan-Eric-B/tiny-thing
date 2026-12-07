@@ -223,11 +223,11 @@ impl DeviceDaemon {
 
     /// Applies App updates as `config` says. Their folder is got ready once
     /// this runs, off the Device daemon's thread, while the Tray app is
-    /// served already (ADR-0004); until then a Begin waits (it is answered
-    /// once the start ran, not refused as busy) and the Device status names
-    /// no installed Device app
-    /// ([`AppUpdates::opened`]). A folder that cannot be used refuses every
-    /// App update as unsupported, as does a Device daemon without this.
+    /// served already (ADR-0004); until then a Begin is refused as busy (the
+    /// Tray app sends it again later) and the Device status names no
+    /// installed Device app ([`AppUpdates::opened`]). A folder that cannot
+    /// be used refuses every App update as unsupported, as does a Device
+    /// daemon without this.
     #[must_use]
     pub fn with_app_updates(mut self, config: AppUpdateConfig) -> Self {
         self.app_updates = Some(AppUpdates::new(
@@ -239,10 +239,11 @@ impl DeviceDaemon {
     }
 
     /// Applies OS updates as `config` says. They get ready once this runs,
-    /// off the Device daemon's thread (ADR-0004), deciding the boot (a trial to
-    /// Confirm, a reboot still due): until then a BeginOs, and an App
-    /// update's Begin, waits, and the Device status names no OS
-    /// ([`OsUpdates::opened`]). A Slot that cannot be told refuses every OS update as unsupported, as
+    /// off the Device daemon's thread (ADR-0004), deciding the boot (a trial
+    /// to Confirm, a reboot still due): until then a BeginOs, and an App
+    /// update's Begin, is refused as busy (the Tray app sends it again
+    /// later), and the Device status names no OS ([`OsUpdates::opened`]). A
+    /// Slot that cannot be told refuses every OS update as unsupported, as
     /// does a Device daemon without this.
     #[must_use]
     pub fn with_os_updates(mut self, config: OsUpdateConfig) -> Self {
@@ -345,17 +346,19 @@ impl DeviceDaemon {
             health: AppHealth::default(),
         };
         let app_updates = {
-            let events = state.health.subscribe();
+            let health = state.health.clone();
+            let events = health.subscribe();
             let runner = self.app_updates.map(|(_, runner)| runner);
             async move {
                 if let Some(runner) = runner {
-                    runner.run(events).await;
+                    runner.run(health, events).await;
                 }
             }
         };
         let os_updates = {
             // Followed before anything at start can restart the Device app
-            // (App updates getting ready), as an OS update's Confirm needs.
+            // (App updates getting ready): an OS update's Confirm takes the
+            // link open now unless the restart stopped it.
             let (current, events) = state.health.follow();
             let start = os_update::Start {
                 current,

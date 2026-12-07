@@ -1,19 +1,32 @@
 //! One Tray app connection's side of Device updates (over the update channel
 //! or in a session): the parts as they arrive, handed to the transfer of the
 //! kind their Begin started.
+//!
+//! A Begin is checked at once, also while the Device daemon's start still
+//! runs: it is then refused as busy, which a Tray app takes as "try again
+//! later" (`RETRY_DELAY`), so the connection's other messages (Now Playing,
+//! Volume, the Clock) are never held up behind it.
 
 use crate::app_update::{self, AppUpdates};
 use crate::os_update::{self, OsUpdates};
-use protocol::{OsUpdateState, RefusedReason, UpdatePart};
+use protocol::{DeviceStatus, RefusedReason, UpdatePart};
+use tokio::sync::watch;
 
 /// The Device updates of one Tray app connection. A Begin abandons a
 /// transfer under way, and so does dropping this (the connection ended).
 #[derive(Debug)]
 pub(crate) struct UpdateReceiver {
     app: AppUpdates,
-    /// `None` without OS updates: every one is refused as unsupported.
-    os: Option<OsUpdates>,
+    os: Os,
     transfer: Transfer,
+}
+
+/// Where a BeginOs goes.
+#[derive(Debug)]
+enum Os {
+    Updates(OsUpdates),
+    /// No OS updates: every one is refused as unsupported in this status.
+    Without(watch::Sender<DeviceStatus>),
 }
 
 #[derive(Debug)]
@@ -27,10 +40,16 @@ enum Transfer {
 }
 
 impl UpdateReceiver {
-    pub(crate) fn new(app: AppUpdates, os: Option<OsUpdates>) -> Self {
+    /// The Device updates of a connection, OS updates `os` if the Device
+    /// daemon has them, reporting in `status`.
+    pub(crate) fn new(
+        app: AppUpdates,
+        os: Option<OsUpdates>,
+        status: watch::Sender<DeviceStatus>,
+    ) -> Self {
         Self {
             app,
-            os,
+            os: os.map_or(Os::Without(status), Os::Updates),
             transfer: Transfer::None,
         }
     }
@@ -40,7 +59,6 @@ impl UpdateReceiver {
             UpdatePart::BeginApp(head) => {
                 // Abandoned before the checks: they may depend on it.
                 self.transfer = Transfer::None;
-                self.started().await;
                 self.transfer = match app_update::receive::begin(&self.app, &head).await {
                     Some(receiving) => Transfer::App(Box::new(receiving)),
                     None => Transfer::Refused,
@@ -48,19 +66,12 @@ impl UpdateReceiver {
             }
             UpdatePart::BeginOs(head) => {
                 self.transfer = Transfer::None;
-                self.started().await;
                 self.transfer = match &self.os {
-                    None => {
-                        tracing::warn!("OS update refused: no OS updates on this Device");
-                        self.app.answer_begin(|status| {
-                            status.os_update = OsUpdateState::Refused {
-                                reason: RefusedReason::Unsupported,
-                                os: None,
-                            };
-                        });
+                    Os::Without(status) => {
+                        os_update::receive::refuse_unsupported(status);
                         Transfer::Refused
                     }
-                    Some(os) => match os_update::receive::begin(os, &head).await {
+                    Os::Updates(os) => match os_update::receive::begin(os, &head).await {
                         Some(receiving) => Transfer::Os(Box::new(receiving)),
                         None => Transfer::Refused,
                     },
@@ -77,10 +88,8 @@ impl UpdateReceiver {
                     }
                 }
                 Transfer::Os(receiving) => {
-                    let os = receiving.os();
-                    if let Err(reason) = receiving.write(chunk).await {
+                    if receiving.write(chunk).await.is_err() {
                         self.transfer = Transfer::Refused;
-                        self.refuse_os(reason, os);
                     }
                 }
             },
@@ -93,25 +102,8 @@ impl UpdateReceiver {
                         self.app.refuse(reason, Some(app));
                     }
                 }
-                Transfer::Os(receiving) => {
-                    let os = receiving.os();
-                    if let Err(reason) = receiving.end().await {
-                        self.refuse_os(reason, os);
-                    }
-                }
+                Transfer::Os(receiving) => receiving.end().await,
             },
-        }
-    }
-
-    /// Waits until both kinds of Device update have got ready at start (the
-    /// boot decided, a trial resumed): a Begin is checked only then, against
-    /// what the start found, instead of being refused as busy while it runs.
-    /// A Tray app takes Busy for an answer and does not send again before it
-    /// connects anew. What arrives meanwhile waits in the connection.
-    async fn started(&self) {
-        self.app.opened().await;
-        if let Some(os) = &self.os {
-            os.opened().await;
         }
     }
 
@@ -120,11 +112,5 @@ impl UpdateReceiver {
     fn out_of_order(&mut self) {
         self.transfer = Transfer::Refused;
         self.app.refuse(RefusedReason::OutOfOrder, None);
-    }
-
-    fn refuse_os(&self, reason: RefusedReason, os: protocol::PackageIdentity) {
-        if let Some(updates) = &self.os {
-            updates.refuse(reason, Some(os));
-        }
     }
 }

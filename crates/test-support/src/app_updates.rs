@@ -13,6 +13,7 @@
 //! ([`keep_clock_still`](crate::keep_clock_still)): the stand-ins wait for
 //! the Device daemon in real time, so they never move it.
 
+use crate::held::{Held, HoldPoint};
 use crate::os_updates::{FakeRebooter, OsParts};
 use crate::{FakeBoot, PATIENCE, RunningDaemon, TempFolder};
 use app_package::{AppInfo, Package, SigningKey, TrustedKeys};
@@ -64,6 +65,8 @@ pub struct FakeSupervisor {
     app_address: Arc<Mutex<Option<SocketAddr>>>,
     /// How many links stand-ins have made, counted once they said hello.
     links: Arc<AtomicUsize>,
+    /// Where restarts wait ([`FakeSupervisor::hold_restarts`]).
+    restarts_held: HoldPoint,
     inner: Mutex<FakeState>,
 }
 
@@ -86,6 +89,7 @@ impl FakeSupervisor {
             runtime: Handle::current(),
             app_address: Arc::default(),
             links: Arc::default(),
+            restarts_held: HoldPoint::default(),
             inner: Mutex::default(),
         }
     }
@@ -98,6 +102,13 @@ impl FakeSupervisor {
     /// Unscripted programs are [`StandIn::Good`] at [`DEVICE_DAEMON_VERSION`].
     pub fn script(&self, program: &[u8], stand_in: StandIn) {
         self.state().scripts.push((program.to_vec(), stand_in));
+    }
+
+    /// Holds every restart the Device daemon asks for until the returned
+    /// guard is dropped, as a slow `systemctl` would: the Device app running
+    /// meanwhile goes on.
+    pub fn hold_restarts(&self) -> Held {
+        self.restarts_held.hold()
     }
 
     /// The next restart the Device daemon asks for does not happen (nor
@@ -192,6 +203,7 @@ impl Drop for FakeSupervisor {
 
 impl AppSupervisor for FakeSupervisor {
     fn restart(&self) -> std::io::Result<()> {
+        self.restarts_held.pass();
         {
             let mut state = self.state();
             if std::mem::take(&mut state.miss_next) {

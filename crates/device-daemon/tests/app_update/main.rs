@@ -108,24 +108,6 @@ impl ChannelClient {
     async fn answer(&mut self, before: u32) -> UpdateStatus {
         self.status_where(|status| status.begins > before).await
     }
-
-    /// Fails if a status answers a Begin (counts more than `before`) within
-    /// a while of real time, the clock kept still.
-    async fn no_answer_for_a_while(&mut self, before: u32) {
-        let pause = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(300)));
-        tokio::pin!(pause);
-        loop {
-            tokio::select! {
-                _ = &mut pause => return,
-                // Cancel-safe.
-                message = self.reader.recv() => {
-                    if let Some(DeviceUpdateMessage::Status(status)) = message.unwrap() {
-                        assert_eq!(status.begins, before, "a Begin answered: {status:?}");
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn begin(package: &Package) -> UpdatePart {

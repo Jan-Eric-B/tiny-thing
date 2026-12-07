@@ -26,36 +26,46 @@
 //!   the change that finishes whatever step was cut short. It replaces
 //!   yocto-superbird's `superbird-slot-ok`: a kept Slot gets fresh tries at
 //!   every start, a Slot on trial only with its Confirm.
-//! - `confirm`: the Confirm rule, the App trial rule for any Device app plus
-//!   the Tray port bound.
+//! - `confirm`: the Confirm rule, the App trial rule for any Device app (the
+//!   Tray port is bound before the Device daemon runs), leaving out the
+//!   links of a Device app the start restarted.
 //!
 //! What the runner must do, so that a Device daemon stopped (or a power
 //! loss) at any point is put right by `after_boot` at its next start:
 //!
-//! 1. Persist only through `Change::apply`, never the history or the boot
-//!    environment on its own; after an error, apply the same change again
-//!    or start over with `after_boot`.
+//! 1. Persist only through `Change::apply` (in `OsUpdates::take_step`),
+//!    never the history or the boot environment on its own; after an error,
+//!    apply the same change again or start over with `after_boot`. A
+//!    Begin's `before_writing` that fails is applied again by the runner,
+//!    behind `Phase::Preparing`, before the refusal is reported.
 //! 2. Begin: `steps::before_writing`, then stream into the `Inactive` Slot
 //!    (the boot partition's tail zeroed), read back both partitions and the
 //!    zero tail, then `steps::switch`, then reboot.
 //! 3. At every start, before anything else touches the OS update:
-//!    `AppHealth::follow`, then any restart of the Device app, then read the
-//!    history and the boot environment, `after_boot` (reading the booted
-//!    Slot back before it puts a trial back that a reset boot environment
-//!    lost), apply its change, and only then act on its `Boot`:
-//!    `RebootPending` reboots, `Trial` starts
-//!    `ConfirmRule::start(now, port_bound, current)` (`current` only if no
-//!    restart was asked for), `Kept` and `Unknown` touch nothing more.
+//!    `AppHealth::follow`, then read the history and the boot environment,
+//!    `after_boot` (reading the booted Slot back before it puts a trial back
+//!    that a reset boot environment lost), apply its change, and only then
+//!    act on its `Boot`: `RebootPending` reboots, `Kept` touches nothing
+//!    more, `Trial` waits until App updates have restarted the Device app at
+//!    start or got ready without, then starts
+//!    `ConfirmRule::start(now, current, restarted)`, which leaves out the
+//!    links older than that restart (`AppHealth::next_link` before it). The
+//!    boot is decided whatever App updates do; a Slot that cannot be told
+//!    refuses OS updates and decides nothing.
 //! 4. The Confirm rule's verdict: `steps::confirm`, or `steps::give_up`
 //!    then reboot.
 //! 5. Run every `BootEnv` call, `Change::apply` and the read-back off the
-//!    Device daemon's thread (`spawn_blocking`).
+//!    Device daemon's thread (`spawn_blocking`), and never wait on the
+//!    history's lock there: a step holds it while it writes the boot
+//!    environment (up to `FW_TIMEOUT`); the Device daemon's thread reads the
+//!    history the gate publishes.
 //!
 //! The status's `os` (the version os-release states, and the package
 //! `tt_os_<booted>` names) is published together with the `os_update` the
 //! start decided, never before it: a Tray app sends nothing while `os` is
 //! unknown, and would take an Idle shown with it for a Device with no update
-//! under way.
+//! under way. A Begin sent before that is refused as busy, and the Tray app
+//! sends it again later.
 
 mod after_boot;
 mod boot_env;

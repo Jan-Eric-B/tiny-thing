@@ -4,26 +4,28 @@
 //! ([`Phase`]) and the OS fields of the Device status.
 //!
 //! The order at start is the module's (see [`os_update`](super)): the Device
-//! app's links followed first (by the Device daemon, [`Start`]), then any
-//! restart of the Device app (App updates getting ready), then the boot
-//! decided ([`after_boot`]) and its change applied, and only then acted on.
+//! app's links followed first (by the Device daemon, [`Start`]), then the
+//! boot decided ([`after_boot`]) and its change applied, then acted on; a
+//! Slot on trial waits for any restart of the Device app (App updates
+//! getting ready) before its Confirm starts.
 
-use super::after_boot::{Boot, after_boot};
+use super::after_boot::{AfterBoot, Boot, after_boot};
 use super::boot_vars::BootVars;
 use super::confirm::{ConfirmRule, Verdict};
 use super::history::{OsHistory, OsImages};
 use super::os_release;
 use super::rebooter::Rebooter;
-use super::slots::{Booted, SlotDevices, SlotPart};
+use super::slots::{Booted, Inactive, SlotDevices, SlotPart};
 use super::steps::{self, OnTrial};
-use super::updates::{OsUpdates, Phase, Written, identity_of};
-use crate::app_update::health::CurrentLink;
+use super::updates::{Job, OsUpdates, Phase, Written, identity_of};
+use crate::app_update::health::{CurrentLink, LinkId};
 use crate::app_update::{AppUpdates, LinkEvent, TrialEvent, blocking, until_done};
 use os_package::PartitionSizes;
-use protocol::{OsIdentity, RefusedReason, RollbackReason, Sha256Hash, Slot};
+use protocol::{OsIdentity, PackageIdentity, RefusedReason, RollbackReason, Sha256Hash, Slot};
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
-use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 
@@ -32,7 +34,7 @@ use tokio::time::Instant;
 pub(crate) struct Runner {
     updates: OsUpdates,
     rebooter: Arc<dyn Rebooter>,
-    written: mpsc::UnboundedReceiver<Written>,
+    jobs: mpsc::UnboundedReceiver<Job>,
 }
 
 /// What the Device daemon hands the runner when it starts.
@@ -43,7 +45,8 @@ pub(crate) struct Start {
     /// taken before anything at start could restart the Device app.
     pub(crate) current: Option<CurrentLink>,
     pub(crate) events: broadcast::Receiver<LinkEvent>,
-    /// App updates, whose getting ready may restart the Device app.
+    /// App updates, whose getting ready may restart the Device app, which
+    /// ends the links open before.
     pub(crate) app_updates: AppUpdates,
 }
 
@@ -70,12 +73,12 @@ impl Runner {
     pub(super) fn new(
         updates: OsUpdates,
         rebooter: Arc<dyn Rebooter>,
-        written: mpsc::UnboundedReceiver<Written>,
+        jobs: mpsc::UnboundedReceiver<Job>,
     ) -> Self {
         Self {
             updates,
             rebooter,
-            written,
+            jobs,
         }
     }
 
@@ -84,33 +87,27 @@ impl Runner {
     pub(crate) async fn run(mut self, start: Start) {
         let Start {
             current,
-            mut events,
+            events,
             app_updates,
         } = start;
-        // A restart of the Device app at start comes first: the link open
-        // before it, and what it reported, belong to the Device app stopped.
-        // Dropped at once: the restarted one cannot have linked yet
-        // (`systemctl --no-block` returns long before), and its link comes
-        // through `events`.
-        let current = if app_updates.restarted_at_start().await {
-            while !matches!(
-                events.try_recv(),
-                Err(TryRecvError::Empty | TryRecvError::Closed)
-            ) {}
-            None
-        } else {
-            current
-        };
         let Some(boot) = self.open().await else {
             return;
         };
         match boot {
-            Boot::Trial(trial) => self.confirm(trial, current, events).await,
+            Boot::Trial(trial) => {
+                // A restart of the Device app at start ends the links open
+                // before it: they belong to the Device app stopped.
+                let restarted = app_updates.restarted_at_start().await;
+                self.confirm(trial, current, events, restarted).await;
+            }
             Boot::RebootPending(_) => self.reboot().await,
-            Boot::Kept(_) | Boot::Unknown => drop(events),
+            Boot::Kept(_) => drop(events),
         }
-        while let Some(written) = self.written.recv().await {
-            self.install(written).await;
+        while let Some(job) = self.jobs.recv().await {
+            match job {
+                Job::Install(written) => self.install(written).await,
+                Job::BeforeWriting { slot, os } => self.before_writing_again(slot, os).await,
+            }
         }
     }
 
@@ -170,10 +167,6 @@ impl Runner {
             Boot::Kept(_) => Phase::Idle,
             Boot::Trial(_) => Phase::Trial,
             Boot::RebootPending(_) => Phase::RebootPending,
-            Boot::Unknown => {
-                self.unknown();
-                return None;
-            }
         };
         self.ready(booted, sizes, phase);
         Some(decided.boot)
@@ -196,39 +189,21 @@ impl Runner {
     }
 
     /// Runs the Confirm rule for the Slot on `trial`, from the Device app's
-    /// link `current` and the `events` after it, and acts on its verdict:
-    /// Confirm, or give up and reboot.
+    /// link `current` and the `events` after it (leaving out the links
+    /// before `restarted`, if the Device app was restarted at start), and
+    /// acts on its verdict: Confirm, or give up and reboot.
     async fn confirm(
         &mut self,
         trial: OnTrial,
         current: Option<CurrentLink>,
-        mut events: broadcast::Receiver<LinkEvent>,
+        events: broadcast::Receiver<LinkEvent>,
+        restarted: Option<LinkId>,
     ) {
-        tracing::info!(slot = %trial.slot.slot(), os = ?trial.os, "the booted Slot is on trial");
-        // The Tray port is bound before the Device daemon runs
-        // (`DeviceDaemon::bind`).
-        let mut rule = ConfirmRule::start(Instant::now(), true, current);
-        let mut verdict = rule.on(TrialEvent::Timer, Instant::now());
-        loop {
-            let wake = match verdict {
-                Verdict::Confirm => return self.confirmed(trial).await,
-                Verdict::GiveUp(reason) => return self.give_up(trial, reason).await,
-                Verdict::WaitUntil(moment) => Some(moment),
-                Verdict::WaitForPort => None,
-            };
-            let event = tokio::select! {
-                event = events.recv() => match event {
-                    Ok(event) => TrialEvent::Link(event),
-                    Err(RecvError::Lagged(missed)) => {
-                        tracing::warn!(missed, "missed Device app link events");
-                        TrialEvent::Timer
-                    }
-                    // The feed lives as long as the Device daemon.
-                    Err(RecvError::Closed) => return,
-                },
-                () = sleep_until(wake) => TrialEvent::Timer,
-            };
-            verdict = rule.on(event, Instant::now());
+        tracing::info!(slot = %trial.slot.slot(), os = ?trial.os, ?restarted, "the booted Slot is on trial");
+        let rule = ConfirmRule::start(Instant::now(), current, restarted);
+        match judge(rule, events).await {
+            Judged::Confirm => self.confirmed(trial).await,
+            Judged::GiveUp(reason) => self.give_up(trial, reason).await,
         }
     }
 
@@ -314,6 +289,22 @@ impl Runner {
         self.reboot().await;
     }
 
+    /// The first step of a transfer of `os` into `slot` failed
+    /// ([`OsUpdates::before_writing_failed`]): applies it again until it is
+    /// done, then reports the transfer refused, and a package may begin.
+    async fn before_writing_again(&self, slot: Inactive, os: PackageIdentity) {
+        until_done("cannot have the booted Slot boot whatever happens", || {
+            let updates = self.updates.clone();
+            async move {
+                blocking(move || updates.take_step(|history| steps::before_writing(history, slot)))
+                    .await?
+            }
+        })
+        .await;
+        self.updates.publish(|gate| gate.phase = Phase::Idle);
+        self.updates.refuse(RefusedReason::Storage, Some(os));
+    }
+
     /// Reboots, again after a wait until the reboot starts.
     pub(crate) async fn reboot(&self) {
         until_done("cannot reboot", || {
@@ -324,16 +315,84 @@ impl Runner {
     }
 }
 
+/// What the Confirm rule decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judged {
+    Confirm,
+    GiveUp(RollbackReason),
+}
+
+/// Runs `rule` on the Device app's link `events` and the clock until it
+/// decides.
+///
+/// Missed events (the follower lagged behind a Device app that linked over
+/// and over) count as a crash. A feed that has ended (the Device daemon
+/// stops) leaves the clock: a Device app healthy by then is Confirmed, any
+/// other given up at the rule's deadline.
+async fn judge(mut rule: ConfirmRule, events: broadcast::Receiver<LinkEvent>) -> Judged {
+    let mut events = Some(events);
+    let mut verdict = rule.on(TrialEvent::Timer, Instant::now());
+    loop {
+        let wake = match verdict {
+            Verdict::WaitUntil(wake) => wake,
+            Verdict::Confirm => return Judged::Confirm,
+            Verdict::GiveUp(reason) => return Judged::GiveUp(reason),
+        };
+        let event = match events.as_mut() {
+            Some(feed) => tokio::select! {
+                received = feed.recv() => match received {
+                    Ok(event) => TrialEvent::Link(event),
+                    Err(RecvError::Lagged(missed)) => {
+                        tracing::error!(missed, "missed Device app link events: counted as a crash");
+                        return Judged::GiveUp(RollbackReason::Crashed);
+                    }
+                    Err(RecvError::Closed) => {
+                        tracing::error!("the Device app's link events ended: the Confirm goes on by the clock alone");
+                        events = None;
+                        TrialEvent::Timer
+                    }
+                },
+                () = tokio::time::sleep_until(wake) => TrialEvent::Timer,
+            },
+            None => {
+                tokio::time::sleep_until(wake).await;
+                TrialEvent::Timer
+            }
+        };
+        verdict = rule.on(event, Instant::now());
+    }
+}
+
 /// Reads the boot environment, decides the boot from it and the history
 /// ([`after_boot`]), reading the booted Slot back only where the table needs
-/// it, and applies the change ([`OsUpdates::take_step`]). Blocks; on an
-/// error nothing is decided, and the caller starts over (which finishes a
-/// change applied in part).
+/// it, and applies the change, all in one step ([`OsUpdates::try_step`]).
+/// Blocks; on an error nothing is decided, and the caller starts over (which
+/// finishes a change applied in part).
 fn decide(updates: &OsUpdates, booted: Booted) -> io::Result<Decided> {
-    let mut env = updates.inner.boot_env.read()?;
-    let history = updates.history();
+    let (history, (boot, os_sha256)) = updates.try_step(|history| {
+        let mut env = updates.inner.boot_env.read()?;
+        let decided = decide_from(updates, booted, &env, history)?;
+        decided.change.writes().apply_to(&mut env);
+        let os_sha256 = BootVars(&env).os(booted.slot()).map(|os| os.sha256);
+        Ok((decided.change, (decided.boot, os_sha256)))
+    })?;
+    Ok(Decided {
+        boot,
+        history,
+        os_sha256,
+    })
+}
+
+/// [`after_boot`] on `env` and `history`, reading the booted Slot back if
+/// the table asks; an error if that read fails.
+fn decide_from(
+    updates: &OsUpdates,
+    booted: Booted,
+    env: &BTreeMap<String, String>,
+    history: &OsHistory,
+) -> io::Result<AfterBoot> {
     let mut unread = None;
-    let decided = after_boot(&env, Some(booted), &history, |os| {
+    let decided = after_boot(env, booted, history, |os| {
         let Some(images) = history.images_of(os) else {
             tracing::warn!(
                 ?os,
@@ -357,27 +416,13 @@ fn decide(updates: &OsUpdates, booted: Booted) -> io::Result<Decided> {
             }
         }
     });
-    if let Some(error) = unread {
-        return Err(io::Error::new(
+    match unread {
+        Some(error) => Err(io::Error::new(
             error.kind(),
             format!("cannot read the booted Slot back: {error}"),
-        ));
+        )),
+        None => Ok(decided),
     }
-    for (name, value) in decided.change.writes().iter() {
-        if value.is_empty() {
-            env.remove(name);
-        } else {
-            env.insert(name.to_owned(), value.to_owned());
-        }
-    }
-    let os_sha256 = BootVars(&env).os(booted.slot()).map(|os| os.sha256);
-    let change = decided.change;
-    let history = updates.take_step(|_| change)?;
-    Ok(Decided {
-        boot: decided.boot,
-        history,
-        os_sha256,
-    })
 }
 
 /// Whether `slot` holds the package of `images`: each image's hash read from
@@ -405,10 +450,57 @@ fn holds(slots: &SlotDevices, slot: Slot, images: OsImages) -> Result<(), ReadBa
     Ok(())
 }
 
-/// Waits until `moment`; forever without one.
-async fn sleep_until(moment: Option<Instant>) {
-    match moment {
-        Some(moment) => tokio::time::sleep_until(moment).await,
-        None => std::future::pending().await,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::SoftwareVersion;
+    use std::time::Duration;
+
+    /// A Device app that linked, reported and drew before the rule started.
+    const HEALTHY: CurrentLink = CurrentLink {
+        id: LinkId(3),
+        version: Some(SoftwareVersion::new(0, 9, 0)),
+        drawn: true,
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn missed_link_events_give_the_slot_up_as_a_crash() {
+        let (feed, events) = broadcast::channel(2);
+        // More than the feed holds while nobody reads: a Device app that
+        // links over and over.
+        for id in 4..10 {
+            feed.send(LinkEvent::Opened(LinkId(id))).unwrap();
+        }
+        let rule = ConfirmRule::start(Instant::now(), Some(HEALTHY), None);
+
+        assert_eq!(
+            judge(rule, events).await,
+            Judged::GiveUp(RollbackReason::Crashed)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_the_feed_ends_the_clock_alone_confirms_a_healthy_device_app() {
+        let (feed, events) = broadcast::channel::<LinkEvent>(2);
+        drop(feed);
+        let t0 = Instant::now();
+        let rule = ConfirmRule::start(t0, Some(HEALTHY), None);
+
+        assert_eq!(judge(rule, events).await, Judged::Confirm);
+        assert_eq!(Instant::now() - t0, Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_the_feed_ends_a_device_app_not_healthy_yet_is_given_up_at_the_deadline() {
+        let (feed, events) = broadcast::channel::<LinkEvent>(2);
+        drop(feed);
+        let t0 = Instant::now();
+        let rule = ConfirmRule::start(t0, None, None);
+
+        assert_eq!(
+            judge(rule, events).await,
+            Judged::GiveUp(RollbackReason::NeverHealthy)
+        );
+        assert_eq!(Instant::now() - t0, Duration::from_secs(60));
     }
 }

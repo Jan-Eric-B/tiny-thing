@@ -80,6 +80,7 @@ async fn a_damaged_chunk_is_refused_and_the_active_slot_is_never_written() {
         }
         let daemon = start_device_daemon_with_os_updates(boot).await;
         let active_before = partitions(daemon.boot());
+        let writes = daemon.boot().env_writes();
         let env_before = daemon.boot().env().unwrap();
         let package = daemon.os_package(NEW_OS, &boot_image(), &root_image());
         let mut payload = package.payload().to_vec();
@@ -103,6 +104,9 @@ async fn a_damaged_chunk_is_refused_and_the_active_slot_is_never_written() {
         for part in ["Boot A", "Root A"] {
             assert_eq!(after[part], active_before[part], "{part}");
         }
+        // The Begin's one write (`before_writing`), naming the active Slot
+        // as it already did, and nothing after it.
+        assert_eq!(daemon.boot().env_writes(), writes + 1);
         assert_eq!(daemon.boot().env().unwrap(), env_before);
         assert_eq!(daemon.rebooter().reboots(), 0);
         assert_eq!(daemon.boot().reboot(), Slot::A);
@@ -114,6 +118,7 @@ async fn an_unplug_mid_transfer_leaves_the_boot_environment_alone_and_a_later_be
     let _still = keep_clock_still();
     let daemon = daemon_on_slot_a().await;
     let env_before = daemon.boot().env().unwrap();
+    let writes = daemon.boot().env_writes();
     let package = daemon.os_package(NEW_OS, &boot_image(), &root_image());
     let mut client = ChannelClient::connect(daemon.tray_address()).await;
     client.send(begin_os(&package)).await;
@@ -121,6 +126,9 @@ async fn an_unplug_mid_transfer_leaves_the_boot_environment_alone_and_a_later_be
     client
         .status_where(|status| status.os_update == OsUpdateState::Receiving)
         .await;
+    // The Begin's first step (`before_writing`), naming the active Slot as
+    // it already did.
+    wait_until(|| daemon.boot().env_writes() == writes + 1).await;
 
     drop(client);
 
@@ -128,6 +136,7 @@ async fn an_unplug_mid_transfer_leaves_the_boot_environment_alone_and_a_later_be
         status.os_update == OsUpdateState::Idle
     })
     .await;
+    assert_eq!(daemon.boot().env_writes(), writes + 1);
     assert_eq!(daemon.boot().env().unwrap(), env_before);
     assert_eq!(daemon.rebooter().reboots(), 0);
 
@@ -160,4 +169,111 @@ async fn an_update_is_written_into_slot_a_when_slot_b_booted() {
         boot_partition_holding(&boot_image())
     );
     assert_eq!(daemon.boot().reboot(), Slot::A);
+}
+
+/// A Begin's first step (`before_writing`) holds the history while it writes
+/// the boot environment, here held as a slow `fw_setenv` can be. A newer
+/// connection replaces the one waiting for it, which abandons its transfer:
+/// the Device daemon's thread must not wait for the write (its watchdog
+/// would kill it mid-write), and once the write is done the status shows
+/// the last outcome again and a Begin may come.
+#[tokio::test(start_paused = true)]
+async fn a_connection_replaced_during_its_begins_first_step_is_not_waited_for() {
+    let _still = keep_clock_still();
+    let daemon = daemon_on_slot_a().await;
+    let package = daemon.os_package(NEW_OS, &boot_image(), &root_image());
+    let writes = daemon.boot().env_writes();
+    let held = daemon.boot().hold_env_writes();
+    let mut first = ChannelClient::connect(daemon.tray_address()).await;
+    let before = first.status().await;
+    first.send(begin_os(&package)).await;
+    assert_eq!(
+        first.answer(before.begins).await.os_update,
+        OsUpdateState::Receiving
+    );
+    // Let go from another thread: a blocked Device daemon thread blocks the
+    // test's too.
+    let let_go = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        drop(held);
+    });
+    let replaced = std::time::Instant::now();
+
+    let mut second = ChannelClient::connect(daemon.tray_address()).await;
+    second
+        .status_where(|status| status.os_update == OsUpdateState::Idle)
+        .await;
+
+    assert!(
+        replaced.elapsed() < Duration::from_secs(1),
+        "the Device daemon's thread waited {:?} for the boot environment",
+        replaced.elapsed()
+    );
+    let_go.join().unwrap();
+    wait_until(|| daemon.boot().env_writes() == writes + 1).await;
+    let now = status_now(daemon.tray_address()).await;
+    assert_eq!(now.os_update, OsUpdateState::Idle);
+    let mut third = ChannelClient::connect(daemon.tray_address()).await;
+    let before = third.status().await;
+    third.send(begin_os(&package)).await;
+    assert_eq!(
+        third.answer(before.begins).await.os_update,
+        OsUpdateState::Receiving
+    );
+}
+
+/// A Begin's first step whose write of the boot environment fails is applied
+/// again until it is done, as every step is, and nothing else may begin
+/// meanwhile; only then is the transfer refused.
+#[tokio::test(start_paused = true)]
+async fn a_begins_first_step_that_fails_is_applied_again_before_the_refusal() {
+    let _still = keep_clock_still();
+    let daemon = daemon_on_slot_a().await;
+    // A package named for Slot B, which the first step takes back.
+    daemon
+        .boot()
+        .set(&[("tt_os_b", &format!("0.1.9:{}", "ab".repeat(32)))]);
+    let package = daemon.os_package(NEW_OS, &boot_image(), &root_image());
+    let os = os_identity(&package);
+    let writes = daemon.boot().env_writes();
+    daemon.boot().fail_env_writes(3);
+    let mut client = ChannelClient::connect(daemon.tray_address()).await;
+    let before = client.status().await;
+    client.send(begin_os(&package)).await;
+    let receiving = client.answer(before.begins).await;
+    assert_eq!(receiving.os_update, OsUpdateState::Receiving);
+
+    // Applied again meanwhile: another Begin is busy.
+    client.send(begin_os(&package)).await;
+    let busy = client.answer(receiving.begins).await;
+    assert_eq!(
+        busy.os_update,
+        OsUpdateState::Refused {
+            reason: RefusedReason::Busy,
+            os: Some(os),
+        }
+    );
+    // The connection falls silent meanwhile.
+    drop(client);
+    seconds_pass(10).await;
+
+    let mut client = ChannelClient::connect(daemon.tray_address()).await;
+    let refused = client
+        .status_where(|status| {
+            status.os_update
+                == OsUpdateState::Refused {
+                    reason: RefusedReason::Storage,
+                    os: Some(os),
+                }
+        })
+        .await;
+    assert_eq!(daemon.boot().env_writes(), writes + 1);
+    let env = daemon.boot().env().unwrap();
+    assert_eq!(env["slot_active"], "a");
+    assert!(!env.contains_key("tt_os_b"));
+    client.send(begin_os(&package)).await;
+    assert_eq!(
+        client.answer(refused.begins).await.os_update,
+        OsUpdateState::Receiving
+    );
 }

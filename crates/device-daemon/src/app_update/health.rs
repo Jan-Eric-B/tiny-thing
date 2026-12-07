@@ -13,8 +13,8 @@ use tokio::sync::broadcast;
 const EVENT_QUEUE: usize = 64;
 
 /// One Device app link on the local socket, unique while the Device daemon
-/// runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// runs; a link opened later has a greater one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LinkId(pub u64);
 
 /// Something that happened on a Device app link.
@@ -28,6 +28,16 @@ pub enum LinkEvent {
     Drawn(LinkId),
     /// The link ended, however (closed, failed, replaced by a newer one).
     Ended(LinkId),
+}
+
+impl LinkEvent {
+    /// The link it happened on.
+    #[must_use]
+    pub fn link(&self) -> LinkId {
+        match self {
+            Self::Opened(id) | Self::Version(id, _) | Self::Drawn(id) | Self::Ended(id) => *id,
+        }
+    }
 }
 
 /// The newest Device app link, as far as it got: what a follower that
@@ -76,6 +86,13 @@ impl AppHealth {
     pub fn follow(&self) -> (Option<CurrentLink>, broadcast::Receiver<LinkEvent>) {
         let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         (*current, self.events.subscribe())
+    }
+
+    /// The id the next link gets: every link opened from now on has it or
+    /// a greater one, every link opened before a smaller one.
+    #[must_use]
+    pub fn next_link(&self) -> LinkId {
+        LinkId(self.next_id.load(Ordering::Relaxed))
     }
 
     /// A new link: its id, after publishing that it opened. The returned
