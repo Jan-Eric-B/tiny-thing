@@ -5,7 +5,8 @@
 //! calls for it, as in a session.
 
 use crate::SessionError;
-use crate::app_update::{AppUpdates, UpdateRun};
+use crate::media::NowPlaying;
+use crate::update_run::{DeviceUpdates, UpdateRun};
 use protocol::{
     DeviceUpdateMessage, MessageReader, MessageWriter, MismatchedPeer, Silence, TrayUpdateMessage,
     UpdateStatus,
@@ -40,10 +41,15 @@ impl UpdateChannel {
         self.peer
     }
 
-    /// Keeps the channel and takes part in `app_updates` until the connection
+    /// Keeps the channel and takes part in `updates`, with Now Playing from
+    /// `now_playing` for the OS update, until the connection
     /// is lost ([`SessionError::DeviceGone`]) or the Device daemon has been
     /// silent for 3 seconds ([`SessionError::Silent`]).
-    pub(crate) async fn run(self, app_updates: &AppUpdates) -> SessionError {
+    pub(crate) async fn run(
+        self,
+        updates: &DeviceUpdates,
+        now_playing: watch::Receiver<Option<NowPlaying>>,
+    ) -> SessionError {
         let Self {
             mut reader,
             mut writer,
@@ -55,7 +61,7 @@ impl UpdateChannel {
             // next chunk goes out.
             biased;
             result = receive(&mut reader, &statuses) => result,
-            result = send(&mut writer, status, app_updates.run()) => result,
+            result = send(&mut writer, status, updates.run(now_playing)) => result,
         };
         match result {
             Ok(never) => match never {},
@@ -89,13 +95,13 @@ async fn receive(
     }
 }
 
-/// Sends a heartbeat every second and the parts of the App update, these
+/// Sends a heartbeat every second and the parts of the Device updates, these
 /// last, so a heartbeat that falls due never waits for more than the one
 /// chunk being written.
 async fn send(
     writer: &mut MessageWriter<OwnedWriteHalf, TrayUpdateMessage>,
     mut status: watch::Receiver<Option<UpdateStatus>>,
-    mut app_update: UpdateRun,
+    mut updates: UpdateRun,
 ) -> Result<std::convert::Infallible, SessionError> {
     let mut heartbeats = protocol::heartbeats();
     loop {
@@ -105,11 +111,12 @@ async fn send(
             // The sender lives as long as the channel.
             Ok(()) = status.changed() => {
                 if let Some(status) = status.borrow_and_update().as_ref() {
-                    app_update.status(status);
+                    updates.status(status);
                 }
             }
-            () = std::future::ready(()), if app_update.sending() => {
-                let Some(part) = app_update.next_part() else { continue };
+            () = updates.playback_changed() => {}
+            () = std::future::ready(()), if updates.sending() => {
+                let Some(part) = updates.next_part() else { continue };
                 writer.send(&TrayUpdateMessage::Update(part)).await?;
                 // Lets the reading run between the chunks, also when writing
                 // never has to wait.

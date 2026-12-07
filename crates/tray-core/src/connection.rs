@@ -6,7 +6,9 @@ use crate::clock::ComputerClock;
 use crate::device_logs::{LogRequester, LogSlot};
 use crate::link::{Link, LinkWatcher};
 use crate::media::MediaSource;
+use crate::os_update::{BundledOs, OsUpdateProgress, OsUpdates};
 use crate::session::Opened;
+use crate::update_run::DeviceUpdates;
 use crate::volume::VolumeControl;
 use crate::{DeviceInfo, Session};
 use protocol::{DeviceSettings, ProtocolVersion, SoftwareVersion};
@@ -65,7 +67,7 @@ pub struct Connection {
     device_info: watch::Sender<Option<DeviceInfo>>,
     /// Where the running session takes requests for the Device's logs.
     logs: LogSlot,
-    app_updates: AppUpdates,
+    updates: DeviceUpdates,
 }
 
 impl Connection {
@@ -80,7 +82,7 @@ impl Connection {
             settings: watch::Sender::new(settings),
             device_info: watch::Sender::new(None),
             logs: LogSlot::default(),
-            app_updates: AppUpdates::default(),
+            updates: DeviceUpdates::default(),
         }
     }
 
@@ -89,15 +91,33 @@ impl Connection {
     /// sent.
     #[must_use]
     pub fn with_device_app(mut self, bundled: BundledApp) -> Self {
-        self.app_updates = AppUpdates::new(Some(bundled));
+        self.updates.app = AppUpdates::new(Some(bundled));
         self
+    }
+
+    /// This connection, sending `bundled` to the Device when the TinyThing
+    /// OS it runs is older (or, for a package named explicitly, the same
+    /// version with another hash) and nothing plays (an OS update). Without
+    /// it, no OS update is sent.
+    #[must_use]
+    pub fn with_os(mut self, bundled: BundledOs) -> Self {
+        self.updates.os = OsUpdates::new(Some(bundled));
+        self
+    }
+
+    /// How far the OS update has got, as it changes: from what this
+    /// connection sends and from what the Device reports, also across the
+    /// Device's reboot into the new TinyThing OS. Idle while there is nothing
+    /// to show.
+    pub fn os_update(&self) -> watch::Receiver<OsUpdateProgress> {
+        self.updates.os.progress()
     }
 
     /// How far the App update has got, as it changes: from what this
     /// connection sends and from what the Device reports. Idle while there is
     /// nothing to show.
     pub fn app_update(&self) -> watch::Receiver<AppUpdateProgress> {
-        self.app_updates.progress()
+        self.updates.app.progress()
     }
 
     /// The address of the Device daemon.
@@ -165,12 +185,19 @@ impl Connection {
         V: VolumeControl,
         C: ComputerClock,
     {
-        match self.app_updates.bundled() {
+        match self.updates.app.bundled() {
             Some(bundled) => {
                 let identity = bundled.identity();
                 tracing::info!(version = %identity.version, sha256 = %identity.sha256, "Device app package bundled");
             }
             None => tracing::info!("no Device app package bundled: no App updates"),
+        }
+        match self.updates.os.bundled() {
+            Some(bundled) => {
+                let identity = bundled.identity();
+                tracing::info!(version = %identity.version, sha256 = %identity.sha256, origin = ?bundled.origin(), path = %bundled.path().display(), "TinyThing OS package offered");
+            }
+            None => tracing::info!("no TinyThing OS package offered: no OS updates"),
         }
         let mut link = link.link();
         let mut failures = 0_u32;
@@ -205,7 +232,7 @@ impl Connection {
                     device_protocol: peer.protocol_version,
                     device_version: peer.software_version,
                 }));
-                let error = channel.run(&self.app_updates).await;
+                let error = channel.run(&self.updates, media.now_playing()).await;
                 tracing::info!(%error, "the update channel with the Device daemon ended");
                 self.enter(ConnectionState::Link(LinkReason::Attempting));
             }
@@ -217,7 +244,7 @@ impl Connection {
                 // ends.
                 let _asking = self.logs.offer(session.logs());
                 let ended = session
-                    .with_app_updates(self.app_updates.clone())
+                    .with_updates(self.updates.clone())
                     .run(media, volume, clock, settings)
                     .await;
                 match ended {

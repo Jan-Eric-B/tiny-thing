@@ -1,9 +1,10 @@
 //! The Device app package bundled in the Tray app, checked and ready to
 //! send.
 
+use crate::delivery::{PayloadSource, Transfer};
 use app_package::{MAX_PAYLOAD_LEN, Package, PackageError, VerifyError};
-use protocol::{PackageHead, PackageIdentity, TooLong};
-use std::io::Read;
+use protocol::{PackageHead, PackageIdentity, TooLong, UpdatePart};
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -60,6 +61,35 @@ impl BundledApp {
             version: manifest.version,
             sha256: manifest.payload_sha256,
         }
+    }
+
+    /// Sending it: `BeginApp`, then the payload from memory.
+    pub(crate) fn transfer(&self) -> Transfer {
+        Transfer::new(
+            UpdatePart::BeginApp(self.head.clone()),
+            Box::new(InMemory(Arc::clone(&self.package))),
+        )
+    }
+}
+
+/// The payload of a Device app package, held in memory (about 13 MB).
+#[derive(Debug)]
+struct InMemory(Arc<Package>);
+
+impl PayloadSource for InMemory {
+    fn len(&self) -> u64 {
+        self.0.payload().len() as u64
+    }
+
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        let payload = self.0.payload();
+        let start = usize::try_from(offset).map_err(io::Error::other)?;
+        let piece = start
+            .checked_add(buffer.len())
+            .and_then(|end| payload.get(start..end))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        buffer.copy_from_slice(piece);
+        Ok(())
     }
 }
 

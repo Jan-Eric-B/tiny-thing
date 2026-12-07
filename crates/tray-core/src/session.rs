@@ -3,13 +3,13 @@
 
 use crate::DeviceInfo;
 use crate::TRAY_APP_VERSION;
-use crate::app_update::{AppUpdates, UpdateRun};
 use crate::artwork;
 use crate::artwork_supply::ArtworkSupply;
 use crate::clock::{ComputerClock, HourCycle, LocalTime};
 use crate::device_logs::{AwaitingLogs, LogRequests, SessionLogs};
 use crate::media::{ControlError, MediaSource, NowPlaying, TransportControl};
 use crate::update_channel::UpdateChannel;
+use crate::update_run::{DeviceUpdates, UpdateRun};
 use crate::volume::{Step, Volume, VolumeControl, VolumeError};
 use protocol::{
     ArtworkId, DateText, DeviceMessage, DeviceSettings, Exchanged, FrameError, Handshake,
@@ -139,7 +139,7 @@ pub struct Session {
     device_handshake: Handshake,
     device_info: watch::Sender<Option<DeviceInfo>>,
     log_requests: LogRequests,
-    app_updates: AppUpdates,
+    updates: DeviceUpdates,
     reader: MessageReader<OwnedReadHalf, DeviceMessage>,
     writer: MessageWriter<OwnedWriteHalf, TrayMessage>,
 }
@@ -222,16 +222,17 @@ impl Session {
             device_info,
             device_handshake,
             log_requests: LogRequests::new(),
-            app_updates: AppUpdates::default(),
+            updates: DeviceUpdates::default(),
             reader,
             writer,
         }))
     }
 
-    /// The App updates this session takes part in: it sends their bundled
-    /// package when the Device's status calls for it. Without, it sends none.
-    pub(crate) fn with_app_updates(mut self, app_updates: AppUpdates) -> Self {
-        self.app_updates = app_updates;
+    /// The Device updates this session takes part in: it sends their
+    /// packages when the Device's status (and, for an OS update, the
+    /// playback) calls for it. Without, it sends none.
+    pub(crate) fn with_updates(mut self, updates: DeviceUpdates) -> Self {
+        self.updates = updates;
         self
     }
 
@@ -292,7 +293,7 @@ impl Session {
             mut writer,
             device_info,
             log_requests,
-            app_updates,
+            updates,
             ..
         } = self;
         let awaiting_logs = AwaitingLogs::default();
@@ -314,7 +315,7 @@ impl Session {
             log_requests,
             awaiting_logs: &awaiting_logs,
             device_info: device_info.subscribe(),
-            app_update: app_updates.run(),
+            updates: updates.run(media.now_playing()),
         };
         tokio::select! {
             // In this order on every poll, so `carry_out` and `adjust` take an
@@ -344,10 +345,10 @@ struct Changes<'a> {
     /// Device asked.
     log_requests: LogRequests,
     awaiting_logs: &'a AwaitingLogs,
-    /// What the Device daemon reports, for the App update.
+    /// What the Device daemon reports, for the Device updates.
     device_info: watch::Receiver<Option<DeviceInfo>>,
-    /// The App update over this session.
-    app_update: UpdateRun,
+    /// The Device updates over this session.
+    updates: UpdateRun,
 }
 
 /// Sends the computer's Clock first, then the settings, then the current Now
@@ -362,8 +363,9 @@ struct Changes<'a> {
 /// ([`ToldClock`]).
 ///
 /// Artwork is prepared off this loop ([`ArtworkSupply`]), so Now Playing and
-/// the Volume never wait for it. The bundled Device app goes out when the
-/// Device's status calls for it ([`UpdateRun`]), one chunk at a time after
+/// the Volume never wait for it. The bundled Device app and TinyThing OS go
+/// out when the Device's status (and, for the OS, the playback) calls for
+/// them ([`UpdateRun`]), one chunk at a time after
 /// everything else, so the heartbeats and all other messages go out between
 /// the chunks.
 async fn send_to_device<C: ComputerClock>(
@@ -379,7 +381,7 @@ async fn send_to_device<C: ComputerClock>(
         mut log_requests,
         awaiting_logs,
         mut device_info,
-        mut app_update,
+        mut updates,
     } = changes;
     now_playing.mark_changed();
     device_info.mark_changed();
@@ -398,7 +400,7 @@ async fn send_to_device<C: ComputerClock>(
     clock_checks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let message = tokio::select! {
-            // In this order on every poll: the parts of an App update come
+            // In this order on every poll: the parts of a Device update come
             // last, so whatever else falls due never waits for more than the
             // one chunk being written.
             biased;
@@ -461,12 +463,13 @@ async fn send_to_device<C: ComputerClock>(
             // The sender lives as long as the session.
             Ok(()) = device_info.changed() => {
                 if let Some(info) = device_info.borrow_and_update().as_ref() {
-                    app_update.status(&info.status.update);
+                    updates.status(&info.status.update);
                 }
                 continue;
             }
-            () = std::future::ready(()), if app_update.sending() => {
-                let Some(part) = app_update.next_part() else { continue };
+            () = updates.playback_changed() => continue,
+            () = std::future::ready(()), if updates.sending() => {
+                let Some(part) = updates.next_part() else { continue };
                 writer.send(&TrayMessage::Update(part)).await?;
                 // Lets the reading of the Device run between the chunks, also
                 // when writing never has to wait.

@@ -7542,6 +7542,7 @@ dependencies = [
  "device-daemon",
  "fast_image_resize",
  "image",
+ "os-package",
  "protocol",
  "serde",
  "serde_json",

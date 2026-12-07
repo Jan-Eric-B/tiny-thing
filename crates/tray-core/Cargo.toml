@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 app-package.workspace = true
+os-package.workspace = true
 fast_image_resize.workspace = true
 image.workspace = true
 protocol.workspace = true

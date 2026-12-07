@@ -58,7 +58,7 @@ pub(super) fn ends_sending(bundled: &PackageIdentity, status: &UpdateStatus) -> 
 
 /// Whether a Device update is under way: one the Device daemon would refuse a
 /// new one for, or one that is still arriving (from another Tray app).
-fn under_way(status: &UpdateStatus) -> bool {
+pub(crate) fn under_way(status: &UpdateStatus) -> bool {
     matches!(
         status.app_update,
         AppUpdateState::Receiving | AppUpdateState::Trial { .. }

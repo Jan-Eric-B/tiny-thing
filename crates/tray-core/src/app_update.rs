@@ -9,63 +9,16 @@ mod fixtures;
 pub use bundled::{BundledApp, BundledAppError};
 pub use decision::{Action, decide};
 
+pub(crate) use decision::under_way;
+
+use crate::delivery::{Delivery, Sent};
 use decision::ends_sending;
 use protocol::{
-    AppUpdateState, MAX_UPDATE_CHUNK, PackageIdentity, Percent, RefusedReason, RollbackReason,
-    SoftwareVersion, UpdateChunk, UpdatePart, UpdateStatus,
+    AppUpdateState, OsIdentity, PackageIdentity, Percent, RefusedReason, RollbackReason,
+    SoftwareVersion, UpdatePart, UpdateStatus,
 };
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::watch;
-
-/// Sending one package: its Begin, its payload in chunks of at most
-/// [`MAX_UPDATE_CHUNK`] bytes, then its End.
-#[derive(Debug)]
-struct Transfer {
-    bundled: BundledApp,
-    /// The next part: `None` for the Begin, else how much of the payload has
-    /// gone out.
-    sent: Option<usize>,
-    ended: bool,
-}
-
-impl Transfer {
-    fn new(bundled: BundledApp) -> Self {
-        Self {
-            bundled,
-            sent: None,
-            ended: false,
-        }
-    }
-
-    /// The next part to send, `None` after the End.
-    fn next_part(&mut self) -> Option<UpdatePart> {
-        let payload = self.bundled.package.payload();
-        let Some(sent) = self.sent else {
-            self.sent = Some(0);
-            return Some(UpdatePart::BeginApp(self.bundled.head.clone()));
-        };
-        if sent < payload.len() {
-            let end = payload.len().min(sent + MAX_UPDATE_CHUNK);
-            self.sent = Some(end);
-            let chunk = UpdateChunk::new(payload[sent..end].to_vec())
-                .expect("a slice of at most MAX_UPDATE_CHUNK bytes fits a chunk");
-            return Some(UpdatePart::Chunk(chunk));
-        }
-        if self.ended {
-            return None;
-        }
-        self.ended = true;
-        Some(UpdatePart::End)
-    }
-
-    /// How much of the payload has gone out.
-    fn percent(&self) -> Percent {
-        let total = self.bundled.package.payload().len();
-        let sent = self.sent.unwrap_or(0);
-        // An empty payload is all sent at once.
-        let percent = sent.saturating_mul(100).checked_div(total).unwrap_or(100);
-        Percent::new(u8::try_from(percent).unwrap_or(100)).unwrap_or(Percent::MAX)
-    }
-}
 
 /// The App updates of one [`Connection`](crate::Connection), across its
 /// sessions: the bundled package and the progress shown. Clones share both.
@@ -75,6 +28,9 @@ impl Transfer {
 pub(crate) struct AppUpdates {
     bundled: Option<BundledApp>,
     progress: watch::Sender<AppUpdateProgress>,
+    /// The TinyThing OS the Device ran when it refused the bundled Device app
+    /// for its local protocol: sending it again waits until another OS runs.
+    refused_on: Arc<Mutex<Option<Option<OsIdentity>>>>,
 }
 
 impl Default for AppUpdates {
@@ -88,6 +44,7 @@ impl AppUpdates {
         Self {
             bundled,
             progress: watch::Sender::new(AppUpdateProgress::Idle),
+            refused_on: Arc::default(),
         }
     }
 
@@ -100,10 +57,11 @@ impl AppUpdates {
     }
 
     /// The App update of one session or update channel.
-    pub(crate) fn run(&self) -> UpdateRun {
-        UpdateRun {
+    pub(crate) fn run(&self) -> AppRun {
+        AppRun {
             updates: self.clone(),
-            state: RunState::NotYet,
+            delivery: Delivery::NotYet,
+            held: false,
         }
     }
 
@@ -117,116 +75,100 @@ impl AppUpdates {
             true
         });
     }
-}
 
-/// The App update over one session or update channel: sends the bundled
-/// package at most once, when [`decide`] says so, stops when the Device
-/// refuses it or is busy with another Device update ([`ends_sending`]), and
-/// shows the progress.
-/// The sending loop takes the parts with [`next_part`](Self::next_part)
-/// last, so its heartbeats go out between the chunks.
-#[derive(Debug)]
-pub(crate) struct UpdateRun {
-    updates: AppUpdates,
-    state: RunState,
-}
+    /// Whether `status` shows the `bundled` Device app refused for its local
+    /// protocol by the TinyThing OS that still runs, as this Tray app saw it
+    /// happen: sending it again needs another OS (an OS update brings a
+    /// Device daemon that may speak it). Without having seen it (this Tray
+    /// app started later), it is sent once more: the Device refuses it at
+    /// the Begin, before much of it went out.
+    fn waits_for_another_os(&self, bundled: &PackageIdentity, status: &UpdateStatus) -> bool {
+        refused_for_local_protocol(bundled, status)
+            && *self
+                .refused_on
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                == Some(status.os)
+    }
 
-#[derive(Debug)]
-enum RunState {
-    /// Nothing sent yet.
-    NotYet,
-    Sending {
-        transfer: Transfer,
-        /// The `begins` of the status this run decided to send on: a status
-        /// that shows no more Begins handled is from before this run's Begin
-        /// ([`answers_the_begin`]).
-        begins_before: u32,
-    },
-    /// Everything was sent: nothing more over this connection.
-    AllSent,
-    /// The Device refused the package or is busy otherwise: nothing more
-    /// over this connection.
-    Refused,
-}
-
-impl RunState {
-    /// What this run has sent of the bundled package, for [`shown`].
-    fn sent(&self) -> Sent {
-        match self {
-            Self::NotYet => Sent::No,
-            Self::Sending { .. } | Self::AllSent => Sent::Yes,
-            Self::Refused => Sent::EndedByRefusal,
+    /// Notes the OS that refused the `bundled` Device app for its local
+    /// protocol, if `status` shows that refusal.
+    fn note_refusal(&self, bundled: &PackageIdentity, status: &UpdateStatus) {
+        if refused_for_local_protocol(bundled, status) {
+            *self
+                .refused_on
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(status.os);
         }
     }
 }
 
-/// What a connection has sent of the bundled package, for [`shown`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sent {
-    /// Nothing.
-    No,
-    /// All of it, or the Begin and some of it.
-    Yes,
-    /// Some of it, until the Device refused it or turned out busy.
-    EndedByRefusal,
+fn refused_for_local_protocol(bundled: &PackageIdentity, status: &UpdateStatus) -> bool {
+    matches!(
+        status.app_update,
+        AppUpdateState::Refused {
+            reason: RefusedReason::LocalProtocol,
+            app: Some(app),
+        } if app.sha256 == bundled.sha256
+    )
 }
 
-impl Sent {
-    fn any(self) -> bool {
-        self != Self::No
+/// The App update over one session or update channel: sends the bundled
+/// package at most once, when [`decide`] says so and nothing holds it back,
+/// stops when the Device refuses it or is busy with another Device update
+/// ([`ends_sending`]), and shows the progress. A Device app refused for its
+/// local protocol waits for another TinyThing OS.
+/// The sending loop takes the parts with [`next_part`](Self::next_part)
+/// last, so its heartbeats go out between the chunks.
+#[derive(Debug)]
+pub(crate) struct AppRun {
+    updates: AppUpdates,
+    delivery: Delivery,
+    /// Starts no sending while set: an OS update is being sent.
+    held: bool,
+}
+
+impl AppRun {
+    /// Starts no sending while `held` (an OS update goes first).
+    pub(crate) fn hold(&mut self, held: bool) {
+        self.held = held;
     }
-}
 
-/// Whether a status with `begins` Begins handled is the Device daemon's
-/// answer to (or later than) the Begin of a run that decided on a status with
-/// `before`: only then does a refusal in it refer to that Begin and not to an
-/// earlier one that the Device daemon repeats. The counter wraps.
-fn answers_the_begin(begins: u32, before: u32) -> bool {
-    let after = begins.wrapping_sub(before);
-    (1..=u32::MAX / 2).contains(&after)
-}
-
-impl UpdateRun {
     /// The Device daemon reports `status`: starts sending if [`decide`] says
-    /// so and nothing went out over this connection yet, gives up sending
-    /// when the Device refuses the package or is busy otherwise, and shows
-    /// the progress. A status that predates this run's Begin (it counts as
-    /// many Begins handled as the one the run started on) never ends it, and
-    /// while it sends, the progress is the transfer's.
+    /// so, nothing holds it back and nothing went out over this connection
+    /// yet, gives up sending when the Device refuses the package or is busy
+    /// otherwise, and shows the progress. A status that predates this run's
+    /// Begin (it counts as many Begins handled as the one the run started on)
+    /// never ends it, and while it sends, the progress is the transfer's.
     pub(crate) fn status(&mut self, status: &UpdateStatus) {
         let Some(bundled) = self.updates.bundled.clone() else {
             return;
         };
         let identity = bundled.identity();
-        match &self.state {
-            RunState::NotYet => {
-                if decide(Some(&identity), status) == Action::Send {
-                    tracing::info!(
-                        version = %identity.version,
-                        sha256 = %identity.sha256,
-                        installed = ?status.installed_app,
-                        "sending the bundled Device app to the Device"
-                    );
-                    self.state = RunState::Sending {
-                        transfer: Transfer::new(bundled),
-                        begins_before: status.begins,
-                    };
-                    self.show_sending();
-                    return;
-                }
+        if self.delivery.not_yet() {
+            if !self.held
+                && decide(Some(&identity), status) == Action::Send
+                && !self.updates.waits_for_another_os(&identity, status)
+            {
+                tracing::info!(
+                    version = %identity.version,
+                    sha256 = %identity.sha256,
+                    installed = ?status.installed_app,
+                    "sending the bundled Device app to the Device"
+                );
+                self.delivery.start(bundled.transfer(), status.begins);
+                self.show_sending();
+                return;
             }
-            RunState::Sending { begins_before, .. } => {
-                if !answers_the_begin(status.begins, *begins_before)
-                    || !ends_sending(&identity, status)
-                {
-                    return;
-                }
-                tracing::warn!(update = ?status.app_update, os_update = ?status.os_update, "the Device refused the App update or is busy; sending no more");
-                self.state = RunState::Refused;
+        } else if self.delivery.sending() {
+            if !self.delivery.answered_by(status) || !ends_sending(&identity, status) {
+                return;
             }
-            RunState::AllSent | RunState::Refused => {}
+            tracing::warn!(update = ?status.app_update, os_update = ?status.os_update, "the Device refused the App update or is busy; sending no more");
+            self.delivery.refused();
         }
-        let progress = shown(&identity, status, self.state.sent());
+        self.updates.note_refusal(&identity, status);
+        let progress = shown(&identity, status, self.delivery.sent());
         // A later connection did not send it, but the Device still runs what
         // an earlier one sent (or cannot tell yet, right after the
         // Handshake): done stays done.
@@ -247,36 +189,32 @@ impl UpdateRun {
 
     /// Whether a part waits to go out ([`next_part`](Self::next_part)).
     pub(crate) fn sending(&self) -> bool {
-        matches!(self.state, RunState::Sending { .. })
+        self.delivery.sending()
     }
 
     /// The next part to send, while [`sending`](Self::sending); `None`
     /// otherwise.
     pub(crate) fn next_part(&mut self) -> Option<UpdatePart> {
-        let RunState::Sending { transfer, .. } = &mut self.state else {
-            return None;
-        };
-        let part = transfer.next_part();
-        if part.is_none() || part == Some(UpdatePart::End) {
-            tracing::info!("the bundled Device app is sent");
-            self.state = RunState::AllSent;
-        } else {
+        let part = self.delivery.next_part();
+        if self.delivery.sending() {
             self.show_sending();
+        } else if part.is_some() {
+            tracing::info!("the bundled Device app is sent");
         }
         part
     }
 
     fn show_sending(&self) {
-        if let RunState::Sending { transfer, .. } = &self.state {
+        if let (Some(bundled), Some(percent)) = (&self.updates.bundled, self.delivery.percent()) {
             self.updates.show(AppUpdateProgress::Sending {
-                version: transfer.bundled.identity().version,
-                percent: transfer.percent(),
+                version: bundled.identity().version,
+                percent,
             });
         }
     }
 }
 
-impl Drop for UpdateRun {
+impl Drop for AppRun {
     /// A connection that ends while sending abandons the package (no resume),
     /// and one that ends while the Device checks what arrived, or checks the
     /// new Device app, can no longer tell how that goes: nothing is going on
@@ -488,7 +426,7 @@ mod tests {
     #[test]
     fn a_package_goes_out_as_begin_chunks_and_end() {
         let bundled = package_of(150 * 1024);
-        let mut transfer = Transfer::new(bundled.clone());
+        let mut transfer = bundled.transfer();
 
         let parts: Vec<UpdatePart> = std::iter::from_fn(|| transfer.next_part()).collect();
 
@@ -515,7 +453,7 @@ mod tests {
 
     #[test]
     fn the_percentage_follows_the_payload_sent() {
-        let mut transfer = Transfer::new(package_of(200));
+        let mut transfer = package_of(200).transfer();
         assert_eq!(transfer.percent(), Percent::MIN);
         transfer.next_part();
         assert_eq!(transfer.percent(), Percent::MIN, "after the Begin");
@@ -524,7 +462,7 @@ mod tests {
     }
 
     /// A run that is sending the package of `updates`.
-    fn sending_run(updates: &AppUpdates) -> UpdateRun {
+    fn sending_run(updates: &AppUpdates) -> AppRun {
         let mut run = updates.run();
         run.status(&running(OLD, 1));
         assert!(run.sending());

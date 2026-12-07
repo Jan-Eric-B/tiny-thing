@@ -11,6 +11,7 @@ mod artwork;
 mod artwork_supply;
 pub mod clock;
 mod connection;
+mod delivery;
 mod device_info;
 mod device_logs;
 pub mod diagnostics;
@@ -18,10 +19,12 @@ pub mod guidance;
 pub mod link;
 pub mod log_files;
 pub mod media;
+pub mod os_update;
 pub mod self_update;
 mod session;
 pub mod settings;
 mod update_channel;
+mod update_run;
 pub mod usb;
 pub mod volume;
 
@@ -29,6 +32,7 @@ pub use connection::{Connection, ConnectionState, LinkReason, RETRY_DELAY};
 pub use device_info::DeviceInfo;
 pub use device_logs::{LOGS_TIMEOUT, LogRequester, LogsUnavailable};
 pub use session::{CONNECT_TIMEOUT, ConnectError, NOTHING_PLAYING_HOLD, Session, SessionError};
+pub use update_run::OS_UPDATE_QUIET;
 
 use protocol::SoftwareVersion;
 
