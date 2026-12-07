@@ -2,8 +2,8 @@
 //! arrive (over the update channel or in a session), written to the staging
 //! folder and hashed off the Device daemon's thread.
 
-use super::{AppUpdates, Staged, blocking, identity_of, remove_staged};
-use app_package::{Verifier, VerifyError};
+use super::{AppUpdates, Staged, blocking, identity_of, refused_for, remove_staged};
+use app_package::Verifier;
 use protocol::{
     AppUpdateState, DeviceStatus, OsUpdateState, PackageHead, PackageIdentity, RefusedReason,
     UpdateChunk, UpdatePart,
@@ -184,8 +184,7 @@ impl Receiving {
     }
 
     /// Checks the length and hash, syncs and closes the file and hands it
-    /// over. On a
-    /// refusal the staged file is removed (dropped).
+    /// over. On a refusal the staged file is removed (dropped).
     async fn finish(mut self) -> Result<Staged, RefusedReason> {
         let (Some(file), Some(verifier)) = (self.file.take(), self.verifier.take()) else {
             return Err(RefusedReason::Storage);
@@ -222,8 +221,4 @@ impl Drop for Receiving {
             self.updates.abandon(self.generation);
         }
     }
-}
-
-fn refused_for(error: &VerifyError) -> RefusedReason {
-    super::refused_for(error)
 }

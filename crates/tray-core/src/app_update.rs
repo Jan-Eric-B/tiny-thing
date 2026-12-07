@@ -8,7 +8,6 @@ use protocol::{
 };
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 
 /// The Device app package bundled in the Tray app, ready to send. Clones
@@ -84,9 +83,9 @@ impl Transfer {
         if sent < payload.len() {
             let end = payload.len().min(sent + MAX_UPDATE_CHUNK);
             self.sent = Some(end);
-            let chunk = UpdateChunk::new(payload[sent..end].to_vec());
-            // At most `MAX_UPDATE_CHUNK` bytes by construction.
-            return chunk.ok().map(UpdatePart::Chunk);
+            let chunk = UpdateChunk::new(payload[sent..end].to_vec())
+                .expect("a slice of at most MAX_UPDATE_CHUNK bytes fits a chunk");
+            return Some(UpdatePart::Chunk(chunk));
         }
         if self.ended {
             return None;
@@ -106,14 +105,12 @@ impl Transfer {
 }
 
 /// The App updates of one [`Connection`](crate::Connection), across its
-/// sessions: the bundled package, whether it has been sent, and the progress
-/// shown. Clones share all of it.
+/// sessions: the bundled package and the progress shown. Clones share both.
+/// What to send is decided anew from the Device's status in every session
+/// ([`decide`]), which names the packages that failed.
 #[derive(Debug, Clone)]
 pub(crate) struct AppUpdates {
     bundled: Option<BundledApp>,
-    /// Whether the bundled package went out (its Begin) over one of the
-    /// connection's sessions or update channels.
-    sent: Arc<AtomicBool>,
     progress: watch::Sender<AppUpdateProgress>,
 }
 
@@ -127,7 +124,6 @@ impl AppUpdates {
     pub(crate) fn new(bundled: Option<BundledApp>) -> Self {
         Self {
             bundled,
-            sent: Arc::new(AtomicBool::new(false)),
             progress: watch::Sender::new(AppUpdateProgress::Idle),
         }
     }
@@ -161,7 +157,8 @@ impl AppUpdates {
 }
 
 /// The App update over one session or update channel: sends the bundled
-/// package at most once, when [`decide`] says so, and shows the progress.
+/// package at most once, when [`decide`] says so, stops when the Device
+/// refuses it ([`ends_sending`]), and shows the progress.
 /// The sending loop takes the parts with [`next_part`](Self::next_part)
 /// last, so its heartbeats go out between the chunks.
 #[derive(Debug)]
@@ -174,16 +171,17 @@ pub(crate) struct UpdateRun {
 enum RunState {
     /// Nothing sent yet.
     NotYet,
-    /// Sending; the Device's App update state when it began.
-    Sending(Transfer, AppUpdateState),
-    /// Sent, or given up: nothing more over this connection.
+    Sending(Transfer),
+    /// Sent, or the Device refused it: nothing more over this connection.
     Over,
 }
 
 impl UpdateRun {
     /// The Device daemon reports `status`: starts sending if [`decide`] says
     /// so and nothing went out over this connection yet, gives up sending
-    /// when the Device refuses the package, and shows the progress.
+    /// when the Device refuses the package, and shows the progress. The Device
+    /// daemon reports every refusal anew, so one identical to the status
+    /// before the Begin counts.
     pub(crate) fn status(&mut self, status: &UpdateStatus) {
         let Some(bundled) = self.updates.bundled.clone() else {
             return;
@@ -191,25 +189,20 @@ impl UpdateRun {
         let identity = bundled.identity();
         match &self.state {
             RunState::NotYet => {
-                if decide(Some(&identity), status) == Action::Send && !self.refused_before(status) {
+                if decide(Some(&identity), status) == Action::Send {
                     tracing::info!(
                         version = %identity.version,
                         sha256 = %identity.sha256,
                         installed = ?status.installed_app,
                         "sending the bundled Device app to the Device"
                     );
-                    self.updates.sent.store(true, Ordering::Relaxed);
-                    self.state = RunState::Sending(Transfer::new(bundled), status.app_update);
+                    self.state = RunState::Sending(Transfer::new(bundled));
                     self.show_sending();
                     return;
                 }
             }
-            RunState::Sending(_, began) => {
-                let refused = matches!(
-                    status.app_update,
-                    AppUpdateState::Refused { .. } | AppUpdateState::RolledBack { .. }
-                ) && status.app_update != *began;
-                if !refused {
+            RunState::Sending(_) => {
+                if !ends_sending(&identity, &status.app_update) {
                     return;
                 }
                 tracing::warn!(update = ?status.app_update, "the Device refused the App update; sending no more");
@@ -217,20 +210,24 @@ impl UpdateRun {
             }
             RunState::Over => {}
         }
-        let sent = self.updates.sent.load(Ordering::Relaxed);
-        self.updates.show(shown(&identity, status, sent));
-    }
-
-    /// Whether the Device refused or rolled back the package this connection
-    /// sent before. The Device daemon ignores the parts after a Begin it
-    /// refused and reports the same refusal again, which the status would
-    /// not even show as a change; so this Tray app does not send it again.
-    fn refused_before(&self, status: &UpdateStatus) -> bool {
-        self.updates.sent.load(Ordering::Relaxed)
-            && matches!(
-                status.app_update,
-                AppUpdateState::Refused { .. } | AppUpdateState::RolledBack { .. }
-            )
+        let sent = !matches!(self.state, RunState::NotYet);
+        let progress = shown(&identity, status, sent);
+        // A later connection did not send it, but the Device still runs what
+        // an earlier one sent (or cannot tell yet, right after the
+        // Handshake): done stays done.
+        let done = AppUpdateProgress::Done {
+            version: identity.version,
+        };
+        let device_app_stays = status
+            .installed_app
+            .is_none_or(|installed| installed.sha256 == identity.sha256);
+        if progress == AppUpdateProgress::Idle
+            && *self.updates.progress.borrow() == done
+            && device_app_stays
+        {
+            return;
+        }
+        self.updates.show(progress);
     }
 
     /// Whether a part waits to go out ([`next_part`](Self::next_part)).
@@ -241,7 +238,7 @@ impl UpdateRun {
     /// The next part to send, while [`sending`](Self::sending); `None`
     /// otherwise.
     pub(crate) fn next_part(&mut self) -> Option<UpdatePart> {
-        let RunState::Sending(transfer, _) = &mut self.state else {
+        let RunState::Sending(transfer) = &mut self.state else {
             return None;
         };
         let part = transfer.next_part();
@@ -255,7 +252,7 @@ impl UpdateRun {
     }
 
     fn show_sending(&self) {
-        if let RunState::Sending(transfer, _) = &self.state {
+        if let RunState::Sending(transfer) = &self.state {
             self.updates.show(AppUpdateProgress::Sending {
                 version: transfer.bundled.identity().version,
                 percent: transfer.percent(),
@@ -305,6 +302,19 @@ pub fn decide(bundled: Option<&PackageIdentity>, status: &UpdateStatus) -> Actio
     }
 }
 
+/// Whether the Device's App update `state` ends the sending of `bundled`: a
+/// refusal that names no package (it could be this one) or this one, or this
+/// one rolled back. A refusal or rollback of another package does not.
+fn ends_sending(bundled: &PackageIdentity, state: &AppUpdateState) -> bool {
+    match state {
+        AppUpdateState::Refused { app: None, .. } => true,
+        AppUpdateState::Refused { app: Some(app), .. } | AppUpdateState::RolledBack { app, .. } => {
+            app.sha256 == bundled.sha256
+        }
+        _ => false,
+    }
+}
+
 /// How far the App update has got, as the tray icon and the Settings window
 /// show it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -343,9 +353,9 @@ pub enum UpdateFailure {
 }
 
 /// The progress the Device's `status` shows when nothing is being sent, for
-/// the `bundled` Device app; `sent` tells whether this Tray app has sent it.
-/// A refusal counts as this Tray app's when it sent the package, and as
-/// `FailedBefore` when it names the bundled hash (as [`decide`] takes it).
+/// the `bundled` Device app; `sent` tells whether this connection has sent it.
+/// A refusal counts as this Tray app's when it names the bundled hash, or
+/// names no package and this connection sent one.
 fn shown(bundled: &PackageIdentity, status: &UpdateStatus, sent: bool) -> AppUpdateProgress {
     let kept = status.installed_app.map(|installed| installed.version);
     let runs_bundled = status
@@ -378,9 +388,7 @@ fn shown(bundled: &PackageIdentity, status: &UpdateStatus, sent: bool) -> AppUpd
             failed(UpdateFailure::RolledBack(reason))
         }
         AppUpdateState::Refused { reason, app }
-            if sent
-                || (reason == RefusedReason::FailedBefore
-                    && app.is_some_and(|app| app.sha256 == bundled.sha256)) =>
+            if app.map_or(sent, |app| app.sha256 == bundled.sha256) =>
         {
             failed(UpdateFailure::Refused(reason))
         }
@@ -538,6 +546,36 @@ mod tests {
             ..running(OLD, 1)
         };
         assert_eq!(decide(Some(&bundled(NEW, 2)), &status), Action::Nothing);
+    }
+
+    #[test]
+    fn a_rolled_back_build_does_not_block_another_build_of_the_same_version() {
+        // Every dev build is 0.1.0: the hash tells them apart.
+        let status = UpdateStatus {
+            app_update: AppUpdateState::RolledBack {
+                app: app(OLD, 1),
+                reason: RollbackReason::Crashed,
+            },
+            ..running(OLD, 3)
+        };
+        assert_eq!(decide(Some(&bundled(OLD, 2)), &status), Action::Send);
+        assert_eq!(
+            decide(Some(&bundled(OLD, 1)), &status),
+            Action::Nothing,
+            "the build that was rolled back is still blocked"
+        );
+    }
+
+    #[test]
+    fn a_refusal_of_another_build_as_failed_before_does_not_block_the_bundled_one() {
+        let status = UpdateStatus {
+            app_update: AppUpdateState::Refused {
+                reason: RefusedReason::FailedBefore,
+                app: Some(app(OLD, 1)),
+            },
+            ..running(OLD, 3)
+        };
+        assert_eq!(decide(Some(&bundled(OLD, 2)), &status), Action::Send);
     }
 
     #[test]
@@ -699,6 +737,61 @@ mod tests {
         assert_eq!(transfer.percent(), Percent::MIN, "after the Begin");
         while transfer.next_part().is_some() {}
         assert_eq!(transfer.percent(), Percent::MAX);
+    }
+
+    /// A run that is sending the package of `updates`.
+    fn sending_run(updates: &AppUpdates) -> UpdateRun {
+        let mut run = updates.run();
+        run.status(&running(OLD, 1));
+        assert!(run.sending());
+        run
+    }
+
+    fn refused(reason: RefusedReason, app: Option<PackageIdentity>) -> UpdateStatus {
+        UpdateStatus {
+            app_update: AppUpdateState::Refused { reason, app },
+            ..running(OLD, 1)
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_names_no_package_stops_the_sending() {
+        let updates = AppUpdates::new(Some(package_of(1024)));
+        let mut run = sending_run(&updates);
+        run.status(&refused(RefusedReason::Damaged, None));
+        assert!(!run.sending());
+    }
+
+    #[test]
+    fn a_refusal_that_names_the_bundled_package_stops_the_sending() {
+        let bundled = package_of(1024);
+        let updates = AppUpdates::new(Some(bundled.clone()));
+        let mut run = sending_run(&updates);
+        run.status(&refused(RefusedReason::Storage, Some(bundled.identity())));
+        assert!(!run.sending());
+    }
+
+    #[test]
+    fn a_rollback_of_the_bundled_package_stops_the_sending() {
+        let bundled = package_of(1024);
+        let updates = AppUpdates::new(Some(bundled.clone()));
+        let mut run = sending_run(&updates);
+        run.status(&UpdateStatus {
+            app_update: AppUpdateState::RolledBack {
+                app: bundled.identity(),
+                reason: RollbackReason::Crashed,
+            },
+            ..running(OLD, 1)
+        });
+        assert!(!run.sending());
+    }
+
+    #[test]
+    fn a_refusal_of_another_package_does_not_stop_the_sending() {
+        let updates = AppUpdates::new(Some(package_of(1024)));
+        let mut run = sending_run(&updates);
+        run.status(&refused(RefusedReason::Busy, Some(app(NEW, 99))));
+        assert!(run.sending());
     }
 
     #[test]

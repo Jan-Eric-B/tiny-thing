@@ -8,16 +8,17 @@
 //! | `current` | link to the `versions/<hash>` that runs; none: the built-in copy runs |
 //! | `previous` | link to the one before it; none: the built-in copy |
 //! | `staging/` | packages arriving, removed when refused or abandoned |
-//! | `state` | [`UpdateState`] (postcard), replaced whole by a rename |
+//! | `state` | [`UpdateState`] (a format byte, then postcard), replaced whole by a rename |
+//! | `state.unreadable` | a `state` that could not be read, set aside |
 //!
 //! Links are relative symbolic links on Unix, switched by renaming a new link
 //! over the old one, so a reader sees the old or the new one and never none.
 //! Elsewhere (the Simulator on Windows, tests) a link is a small file holding
 //! the same relative path.
 
+use super::state::UpdateState;
 use app_package::Manifest;
-use protocol::{AppUpdateState, PackageIdentity, RollbackReason, Sha256Hash};
-use serde::{Deserialize, Serialize};
+use protocol::{PackageIdentity, Sha256Hash};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -25,46 +26,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The Device app program's file name.
-pub const PROGRAM: &str = "device-app";
+pub(crate) const PROGRAM: &str = "device-app";
 const MANIFEST: &str = "manifest";
 const VERSIONS: &str = "versions";
 const STAGING: &str = "staging";
 const STATE: &str = "state";
+const UNREADABLE_STATE: &str = "state.unreadable";
 const CURRENT: &str = "current";
 const PREVIOUS: &str = "previous";
-
-/// What the Device daemon keeps about App updates across restarts.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct UpdateState {
-    /// The Device app on trial, if one is.
-    pub(crate) trial: Option<TrialRecord>,
-    /// Device apps that failed their trial; refused from then on.
-    pub(crate) failed: Vec<FailedApp>,
-    /// The outcome to report while no update is under way: Idle, or the last
-    /// rollback.
-    pub(crate) outcome: AppUpdateState,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct TrialRecord {
-    pub(crate) app: PackageIdentity,
-    /// How often the Device daemon stopped (restart, reboot) during it.
-    pub(crate) interruptions: u8,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct FailedApp {
-    pub(crate) app: PackageIdentity,
-    pub(crate) reason: RollbackReason,
-    /// The newest Crash report of the Device app when it was rolled back.
-    pub(crate) crash_report: Option<String>,
-}
-
-impl UpdateState {
-    pub(crate) fn failed_before(&self, sha256: Sha256Hash) -> bool {
-        self.failed.iter().any(|failed| failed.app.sha256 == sha256)
-    }
-}
 
 /// Which link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,12 +51,26 @@ impl Link {
     }
 }
 
+/// What [`AppDir::load_state`] found.
+#[derive(Debug)]
+pub(crate) enum Loaded {
+    /// No `state` yet.
+    Missing,
+    Read(UpdateState),
+    /// A `state` that cannot be read (damaged, or another format).
+    Unreadable,
+}
+
 /// The Device app's folder on the app partition, and the built-in copy in
 /// TinyThing OS.
 #[derive(Debug, Clone)]
 pub struct AppDir {
     root: PathBuf,
     builtin: PathBuf,
+    /// Fails the steps that change the disk, for tests of what a stop at
+    /// any point leaves behind.
+    #[cfg(test)]
+    faults: Option<std::sync::Arc<Faults>>,
 }
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -98,6 +81,8 @@ impl AppDir {
         Self {
             root: root.into(),
             builtin: builtin.into(),
+            #[cfg(test)]
+            faults: None,
         }
     }
 
@@ -106,20 +91,34 @@ impl AppDir {
         &self.root
     }
 
-    /// The program the Device app's unit starts: the one `current` links to,
-    /// else the built-in copy.
+    /// The program the Device app's unit starts: the one `current` links to
+    /// if that is an executable file, else the built-in copy. The same rule
+    /// as the unit's launcher (`tinything-app-launcher` in
+    /// `os/meta-tinything/recipes-tinything/tinything-device/files`).
     #[must_use]
     pub fn current_program(&self) -> PathBuf {
-        match self.link(Link::Current) {
-            Ok(Some(name)) => {
-                let program = self.version(&name).join(PROGRAM);
-                if program.is_file() {
-                    return program;
-                }
-                self.builtin.clone()
-            }
+        match self.running() {
+            Ok(Some(name)) => self.program(&name),
             _ => self.builtin.clone(),
         }
+    }
+
+    /// The version folder whose program the Device app's unit starts, as
+    /// [`current_program`](Self::current_program) decides; `None`: the
+    /// built-in copy. An error when `current` is not a link this Device
+    /// daemon wrote, whose program it cannot name.
+    pub(crate) fn running(&self) -> io::Result<Option<String>> {
+        let Some(name) = self.link(Link::Current)? else {
+            return Ok(None);
+        };
+        Ok(self.launchable(&name).then_some(name))
+    }
+
+    /// Whether the version folder `name` holds a program the launcher
+    /// starts: a regular file (links followed) that is executable.
+    pub(crate) fn launchable(&self, name: &str) -> bool {
+        fs::metadata(self.program(name))
+            .is_ok_and(|metadata| metadata.is_file() && is_executable(&metadata))
     }
 
     /// The staging folder, where packages arrive.
@@ -134,6 +133,10 @@ impl AppDir {
 
     fn version(&self, name: &str) -> PathBuf {
         self.root.join(VERSIONS).join(name)
+    }
+
+    fn program(&self, name: &str) -> PathBuf {
+        self.version(name).join(PROGRAM)
     }
 
     /// Makes the folders and empties the staging folder (what a stopped
@@ -157,24 +160,37 @@ impl AppDir {
         Ok((path, file))
     }
 
-    /// The version folder `link` names, if it is there.
+    /// The version folder `link` names; `None` when there is no such link.
+    /// An error for a link to anything but a version folder: this Device
+    /// daemon never writes one, and taking it for none would let the
+    /// folder it names be removed.
     pub(crate) fn link(&self, link: Link) -> io::Result<Option<String>> {
         let target = match read_link(&self.root.join(link.name())) {
             Ok(target) => target,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let name = target
+        target
             .strip_prefix(VERSIONS)
             .ok()
             .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
-            .map(str::to_owned);
-        Ok(name)
+            .map(|name| Some(name.to_owned()))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "the {} link names {}, not a version folder",
+                        link.name(),
+                        target.display()
+                    ),
+                )
+            })
     }
 
     /// Points `link` at the version folder `name`, or removes it (`None`).
     pub(crate) fn point(&self, link: Link, name: Option<&str>) -> io::Result<()> {
+        self.step()?;
         let path = self.root.join(link.name());
         match name {
             Some(name) => {
@@ -192,19 +208,22 @@ impl AppDir {
     /// its version folder with its manifest, both on disk before this
     /// returns. Returns the folder's name.
     pub(crate) fn install(&self, staged: &Path, manifest: &Manifest) -> io::Result<String> {
-        let name = version_name(manifest.payload_sha256);
+        let name = Self::name_of(manifest.payload_sha256);
         let folder = self.version(&name);
         fs::create_dir_all(&folder)?;
         make_executable(staged)?;
+        self.step()?;
         fs::rename(staged, folder.join(PROGRAM))?;
         let manifest = postcard::to_stdvec(manifest).map_err(io::Error::other)?;
+        self.step()?;
         write_replacing(&folder.join(MANIFEST), &manifest)?;
         sync_folder(&folder)?;
         sync_folder(&self.root.join(VERSIONS))?;
         Ok(name)
     }
 
-    /// Which Device app the version folder `name` holds.
+    /// Which Device app the version folder `name` holds, as its manifest
+    /// says.
     pub(crate) fn identity(&self, name: &str) -> io::Result<PackageIdentity> {
         let bytes = fs::read(self.version(name).join(MANIFEST))?;
         let manifest: Manifest = postcard::from_bytes(&bytes).map_err(io::Error::other)?;
@@ -216,45 +235,149 @@ impl AppDir {
 
     /// The version folder of the Device app with hash `sha256`.
     pub(crate) fn name_of(sha256: Sha256Hash) -> String {
-        version_name(sha256)
+        let mut hex = sha256.to_string();
+        hex.truncate(16);
+        hex
     }
 
-    /// Removes every version folder no link names.
-    pub(crate) fn remove_unlinked(&self) -> io::Result<()> {
-        let kept = [self.link(Link::Current)?, self.link(Link::Previous)?];
-        for entry in fs::read_dir(self.root.join(VERSIONS))? {
-            let entry = entry?;
+    /// Removes every version folder but `kept`. Cleaning up never fails an
+    /// App update: what cannot be removed is logged and tried again the
+    /// next time.
+    pub(crate) fn remove_all_but(&self, kept: &[&str]) {
+        let entries = match fs::read_dir(self.root.join(VERSIONS)) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(%error, "cannot list the Device apps installed");
+                return;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot list the Device apps installed");
+                    continue;
+                }
+            };
             let name = entry.file_name();
-            if kept.iter().flatten().any(|kept| name == kept.as_str()) {
+            if kept.iter().any(|kept| name == *kept) {
                 continue;
             }
             tracing::info!(name = %name.to_string_lossy(), "removing a Device app no longer needed");
-            fs::remove_dir_all(entry.path())?;
+            if let Err(error) = self.step().and_then(|()| fs::remove_dir_all(entry.path())) {
+                tracing::warn!(%error, name = %name.to_string_lossy(), "cannot remove a Device app no longer needed");
+            }
         }
-        Ok(())
     }
 
-    /// The kept state; the default when there is none, or it cannot be read
-    /// (logged: the failed hashes are then forgotten).
-    pub(crate) fn load_state(&self) -> UpdateState {
+    /// The kept state.
+    pub(crate) fn load_state(&self) -> Loaded {
         let path = self.root.join(STATE);
         match fs::read(&path) {
-            Ok(bytes) => postcard::from_bytes(&bytes).unwrap_or_else(|error| {
-                tracing::error!(%error, path = %path.display(), "App update state unreadable; starting afresh");
-                UpdateState::default()
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => UpdateState::default(),
+            Ok(bytes) => match UpdateState::from_bytes(&bytes) {
+                Ok(state) => Loaded::Read(state),
+                Err(error) => {
+                    tracing::error!(%error, path = %path.display(), "App update state unreadable");
+                    Loaded::Unreadable
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Loaded::Missing,
             Err(error) => {
-                tracing::error!(%error, path = %path.display(), "cannot read the App update state; starting afresh");
-                UpdateState::default()
+                tracing::error!(%error, path = %path.display(), "cannot read the App update state");
+                Loaded::Unreadable
             }
+        }
+    }
+
+    /// Moves an unreadable `state` aside to `state.unreadable` (replacing an
+    /// older one there), for a look later.
+    pub(crate) fn set_aside_state(&self) {
+        if let Err(error) = fs::rename(self.root.join(STATE), self.root.join(UNREADABLE_STATE)) {
+            tracing::warn!(%error, "cannot set the unreadable App update state aside");
         }
     }
 
     /// Replaces the kept state, on disk before this returns.
     pub(crate) fn save_state(&self, state: &UpdateState) -> io::Result<()> {
-        let bytes = postcard::to_stdvec(state).map_err(io::Error::other)?;
-        write_replacing(&self.root.join(STATE), &bytes)
+        self.step()?;
+        write_replacing(&self.root.join(STATE), &state.to_bytes())
+    }
+
+    /// One step that changes the disk: fails where the test's [`Faults`]
+    /// say so. Nothing outside tests.
+    #[cfg(test)]
+    fn step(&self) -> io::Result<()> {
+        match &self.faults {
+            Some(faults) => faults.step(),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
+    fn step(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// This folder, with its steps failing as `faults` say.
+    #[cfg(test)]
+    pub(crate) fn with_faults(&self, faults: Faults) -> Self {
+        Self {
+            faults: Some(std::sync::Arc::new(faults)),
+            ..self.clone()
+        }
+    }
+}
+
+/// Which steps that change the disk fail, counted from 0 (tests only).
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct Faults {
+    fail_at: usize,
+    /// Only step `fail_at` fails, not those after it.
+    once: bool,
+    steps: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl Faults {
+    /// The power goes at step `at`: it and every step after it fail.
+    pub(crate) fn power_lost_at(at: usize) -> Self {
+        Self {
+            fail_at: at,
+            once: false,
+            steps: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Step `at` fails, those after it work again.
+    pub(crate) fn once_at(at: usize) -> Self {
+        Self {
+            once: true,
+            ..Self::power_lost_at(at)
+        }
+    }
+
+    /// How many steps were taken (failed ones included).
+    pub(crate) fn steps(&self) -> usize {
+        self.steps.load(Ordering::SeqCst)
+    }
+
+    fn step(&self) -> io::Result<()> {
+        let step = self.steps.fetch_add(1, Ordering::SeqCst);
+        if step == self.fail_at || (!self.once && step > self.fail_at) {
+            Err(io::Error::other(format!("a fault at step {step}")))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+impl AppDir {
+    /// The steps taken so far, if this folder has [`Faults`].
+    pub(crate) fn steps(&self) -> Option<usize> {
+        self.faults.as_ref().map(|faults| faults.steps())
     }
 }
 
@@ -271,12 +394,6 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<Sha256Hash> {
         hasher.update(&buffer[..read]);
     }
     Ok(Sha256Hash(hasher.finalize().into()))
-}
-
-fn version_name(sha256: Sha256Hash) -> String {
-    let mut hex = sha256.to_string();
-    hex.truncate(16);
-    hex
 }
 
 fn remove_if_there(path: &Path) -> io::Result<()> {
@@ -319,6 +436,13 @@ fn make_executable(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))
 }
 
+/// The launcher's `-x`, for the root it runs as: any execute bit.
+#[cfg(unix)]
+fn is_executable(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
 #[cfg(unix)]
 fn sync_folder(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
@@ -342,6 +466,73 @@ fn make_executable(_path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
+fn is_executable(_metadata: &fs::Metadata) -> bool {
+    true
+}
+
+#[cfg(not(unix))]
 fn sync_folder(_path: &Path) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> (test_support::TempFolder, AppDir) {
+        let folder = test_support::TempFolder::new(name);
+        let dir = AppDir::new(folder.path().join("opt"), folder.path().join("builtin"));
+        dir.prepare().unwrap();
+        (folder, dir)
+    }
+
+    #[test]
+    fn a_link_to_anything_but_a_version_folder_is_an_error_not_the_built_in_copy() {
+        let (_folder, dir) = folder("layout-foreign-link");
+        write_link(Path::new("/usr/lib/tinything"), &dir.root().join(CURRENT)).unwrap();
+
+        assert!(dir.link(Link::Current).is_err());
+        assert_eq!(dir.current_program(), dir.builtin());
+    }
+
+    #[test]
+    fn current_naming_a_folder_without_its_program_runs_the_built_in_copy() {
+        let (_folder, dir) = folder("layout-no-program");
+        fs::create_dir_all(dir.version("0123456789abcdef")).unwrap();
+        dir.point(Link::Current, Some("0123456789abcdef")).unwrap();
+
+        assert_eq!(dir.running().unwrap(), None);
+        assert_eq!(dir.current_program(), dir.builtin());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_naming_a_program_that_is_not_executable_runs_the_built_in_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_folder, dir) = folder("layout-not-executable");
+        fs::create_dir_all(dir.version("0123456789abcdef")).unwrap();
+        let program = dir.program("0123456789abcdef");
+        fs::write(&program, b"program").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o644)).unwrap();
+        dir.point(Link::Current, Some("0123456789abcdef")).unwrap();
+
+        assert_eq!(dir.current_program(), dir.builtin());
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(dir.current_program(), program);
+    }
+
+    #[test]
+    fn an_unreadable_state_can_be_set_aside() {
+        let (_folder, dir) = folder("layout-unreadable-state");
+        fs::write(dir.root().join(STATE), b"\x01junk").unwrap();
+
+        assert!(matches!(dir.load_state(), Loaded::Unreadable));
+        dir.set_aside_state();
+
+        assert!(matches!(dir.load_state(), Loaded::Missing));
+        assert_eq!(
+            fs::read(dir.root().join(UNREADABLE_STATE)).unwrap(),
+            b"\x01junk"
+        );
+    }
 }

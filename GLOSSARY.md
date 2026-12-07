@@ -69,7 +69,7 @@ The Ed25519 key pair that signs App update packages. The dev key is in the repo 
 _Avoid_: Release key (for the dev key), certificate
 
 **Trial**:
-The first minute after an App update, in which the new Device app must connect to the Device daemon, report the version its package states, draw its first frame and then stay connected for 30 seconds; otherwise it is rolled back.
+The first minute after an App update, in which the new Device app must connect to the Device daemon, report the version its package states, report that its event loop has run its first round (`Drawn`, sent with `READY=1`; it does not prove that a frame reached the display) and then stay connected for 30 seconds; otherwise it is rolled back.
 
 **Built-in Device app**:
 The copy of the Device app inside TinyThing OS (`/usr/lib/tinything/device-app`); it runs while no App update is installed and is the last step of a rollback.
@@ -122,7 +122,7 @@ The setting for how bright the Device's screen is when it is on: 10 to 100 % in 
 _Avoid_: Screen brightness, luminosity
 
 **Device info**:
-What the Device reports about itself in the Settings window: the Device daemon's and Device app's versions and the active Slot. Shown as "Not reported" until the Device can say.
+What the Device reports about itself in the Settings window: the Device daemon's and Device app's versions and the active Slot, and, after a rolled-back App update, one line "App update to X failed, kept Y". Shown as "Not reported" until the Device can say.
 _Avoid_: Device status page, about
 
 **Backlight**:

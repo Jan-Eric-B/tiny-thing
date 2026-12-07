@@ -4,9 +4,9 @@ use crate::app_update::UpdateReceiver;
 use crate::logs::{Answering, LogStream};
 use crate::{Arrived, ArtworkNews, DEVICE_DAEMON_VERSION, State, newest_connection};
 use protocol::{
-    ArtworkId, DeviceMessage, DeviceStatus, DeviceUpdateMessage, Exchanged, FrameError, Handshake,
-    HandshakeError, InputAction, LogsPart, MessageReader, MessageWriter, SILENT_INTERVALS, Silence,
-    TrayMessage, TrayUpdateMessage, UpdateStatus,
+    AppUpdateState, ArtworkId, DeviceMessage, DeviceStatus, DeviceUpdateMessage, Exchanged,
+    FrameError, Handshake, HandshakeError, InputAction, LogsPart, MessageReader, MessageWriter,
+    OsUpdateState, SILENT_INTERVALS, Silence, TrayMessage, TrayUpdateMessage, UpdateStatus,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -124,14 +124,22 @@ async fn send_update_status(
                 changed.map_err(|_| TrayLinkError::StateClosed)?;
                 let update = status.borrow_and_update().update.clone();
                 // Only the update fields travel here, not the rest of the
-                // Device status.
-                if sent.as_ref() != Some(&update) {
+                // Device status: a change of the rest sends nothing. Except
+                // a refusal, which is reported anew every time (ADR-0009),
+                // also when it is the same as the one before; a change of
+                // the rest then repeats it, as a session's status does.
+                if sent.as_ref() != Some(&update) || shows_a_refusal(&update) {
                     writer.send(&DeviceUpdateMessage::Status(update.clone())).await?;
                     sent = Some(update);
                 }
             }
         }
     }
+}
+
+fn shows_a_refusal(update: &UpdateStatus) -> bool {
+    matches!(update.app_update, AppUpdateState::Refused { .. })
+        || matches!(update.os_update, OsUpdateState::Refused { .. })
 }
 
 async fn receive_updates(

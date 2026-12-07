@@ -10,8 +10,9 @@
 //! update parts; it can also make the two sides see different protocol
 //! versions, and carry the Tray app's messages slowly.
 //!
-//! The clock is paused and kept still, so the trial's 30 seconds pass in
-//! steps ([`advance_until`]).
+//! The clock is paused and kept still for the whole test (`keep_clock_still`),
+//! so the trial's 30 seconds pass in steps ([`advance_until`]) and nothing
+//! else moves it.
 
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
@@ -198,21 +199,33 @@ async fn pass_on<R, W, M>(
     }
 }
 
+/// A running Tray core connection that ends when this is dropped, so a test
+/// that starts a second one does not leave two fighting over the Device daemon.
+struct Running(tokio::task::JoinHandle<()>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// A Tray core connection to `address` with `bundled`, running with a link
-/// that is always there; returns its state and App update progress.
+/// that is always there until the returned [`Running`] is dropped; returns its
+/// state and App update progress.
 fn run(
     address: SocketAddr,
     bundled: &Package,
 ) -> (
     watch::Receiver<ConnectionState>,
     watch::Receiver<AppUpdateProgress>,
+    Running,
 ) {
     let connection = Connection::new(address, DeviceSettings::default())
         .with_device_app(BundledApp::new(bundled.clone()).unwrap());
     let state = connection.state();
     let progress = connection.app_update();
     let link = FakeLinkWatcher::new(Link::Present);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         connection
             .run(
                 &link,
@@ -222,7 +235,7 @@ fn run(
             )
             .await;
     });
-    (state, progress)
+    (state, progress, Running(task))
 }
 
 /// Moves the paused clock on in [`STEP`]s until `done`, failing the test
@@ -231,10 +244,6 @@ async fn advance_until(what: &str, mut done: impl FnMut() -> bool) {
     let mut waited = Duration::ZERO;
     while !done() {
         assert!(waited < LONGEST_WAIT, "expected {what}");
-        // Still for each step anew: a single `keep_clock_still` lets go after
-        // a few seconds of real time, which a loaded machine may need for
-        // the whole trial.
-        let _still = keep_clock_still();
         advance_and_settle(STEP).await;
         waited += STEP;
     }
@@ -299,7 +308,7 @@ async fn a_device_app_that_differs_gets_exactly_one_app_update() {
     let (daemon, package) = daemon_and_package(b"new app", StandIn::Good(NEW)).await;
     let (address, mut seen) = recorder(daemon.tray_address(), Passing::default()).await;
 
-    let (state, progress) = run(address, &package);
+    let (state, progress, _tray) = run(address, &package);
     advance_until("the App update done", || is_done(&progress)).await;
     // A while longer: nothing more goes out.
     for _ in 0..8 {
@@ -321,7 +330,7 @@ async fn a_device_app_that_matches_gets_none() {
     let package = daemon.package(BUILTIN_APP, DEVICE_DAEMON_VERSION);
     let (address, mut seen) = recorder(daemon.tray_address(), Passing::default()).await;
 
-    let (state, progress) = run(address, &package);
+    let (state, progress, _tray) = run(address, &package);
     advance_until("Connected", || {
         *state.borrow() == ConnectionState::Connected
     })
@@ -342,7 +351,7 @@ async fn a_reconnect_after_a_successful_app_update_sends_none() {
     let still = keep_clock_still();
     let (mut daemon, package) = daemon_and_package(b"new app", StandIn::Good(NEW)).await;
     let (address, mut seen) = recorder(daemon.tray_address(), Passing::default()).await;
-    let (state, progress) = run(address, &package);
+    let (state, progress, _tray) = run(address, &package);
     advance_until("the App update done", || is_done(&progress)).await;
     assert_eq!(updates(&seen_so_far(&mut seen)).len(), 1);
 
@@ -374,16 +383,18 @@ async fn a_device_app_that_failed_before_is_not_sent_again_and_shows_failed() {
         reason: UpdateFailure::RolledBack(RollbackReason::Crashed),
     };
     let (address, mut seen) = recorder(daemon.tray_address(), Passing::default()).await;
-    let (_state, progress) = run(address, &package);
+    let (_state, progress, first_tray) = run(address, &package);
     advance_until("the App update rolled back", || {
         *progress.borrow() == failed
     })
     .await;
     assert_eq!(updates(&seen_so_far(&mut seen)).len(), 1);
 
-    // Another Tray app with the same package (the Tray app started again).
+    // Another Tray app with the same package (the Tray app started again);
+    // the first one is gone.
+    drop(first_tray);
     let (address, mut seen) = recorder(daemon.tray_address(), Passing::default()).await;
-    let (state, progress) = run(address, &package);
+    let (state, progress, _tray) = run(address, &package);
     advance_until("Connected", || {
         *state.borrow() == ConnectionState::Connected
     })
@@ -398,6 +409,41 @@ async fn a_device_app_that_failed_before_is_not_sent_again_and_shows_failed() {
     assert_eq!(*progress.borrow(), failed);
 }
 
+/// Every dev build has the version 0.1.0: a build that crashed must not stop
+/// another build of the same version, which the hash tells apart.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_crashed_does_not_stop_another_build_of_the_same_version() {
+    let still = keep_clock_still();
+    let (daemon, crashing) =
+        daemon_and_package(b"crashing app", StandIn::CrashesOnStart(NEW)).await;
+    let (address, mut seen) = recorder(daemon.tray_address(), Passing::default()).await;
+    let (_state, progress, first_tray) = run(address, &crashing);
+    advance_until("the App update rolled back", || {
+        matches!(*progress.borrow(), AppUpdateProgress::Failed { .. })
+    })
+    .await;
+    assert_eq!(updates(&seen_so_far(&mut seen)).len(), 1);
+
+    // The developer fixes the Device app and starts the Tray app again: the
+    // same version, another build.
+    drop(first_tray);
+    let fixed = daemon.package(b"fixed app", NEW);
+    daemon.supervisor().script(b"fixed app", StandIn::Good(NEW));
+    let (address, mut seen) = recorder(daemon.tray_address(), Passing::default()).await;
+    let (_state, progress, _tray) = run(address, &fixed);
+    advance_until("the fixed build installed", || is_done(&progress)).await;
+    for _ in 0..8 {
+        advance_and_settle(STEP).await;
+    }
+    drop(still);
+
+    assert_eq!(
+        updates(&seen_so_far(&mut seen)),
+        [Some(b"fixed app".to_vec())]
+    );
+    assert!(is_done(&progress), "{:?}", *progress.borrow());
+}
+
 #[tokio::test(start_paused = true)]
 async fn after_a_protocol_version_mismatch_the_update_channel_delivers_the_app_update() {
     let still = keep_clock_still();
@@ -408,7 +454,7 @@ async fn after_a_protocol_version_mismatch_the_update_channel_delivers_the_app_u
     };
     let (address, mut seen) = recorder(daemon.tray_address(), passing).await;
 
-    let (state, progress) = run(address, &package);
+    let (state, progress, _tray) = run(address, &package);
     advance_until("the App update done", || is_done(&progress)).await;
     for _ in 0..8 {
         advance_and_settle(STEP).await;
@@ -441,7 +487,7 @@ async fn the_session_stays_up_through_a_13_mb_app_update_over_a_link_slower_than
         ..Passing::default()
     };
     let (address, mut seen) = recorder(daemon.tray_address(), passing).await;
-    let (mut state, progress) = run(address, &package);
+    let (mut state, progress, _tray) = run(address, &package);
     advance_until("Connected", || {
         *state.borrow() == ConnectionState::Connected
     })

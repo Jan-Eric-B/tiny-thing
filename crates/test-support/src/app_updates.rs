@@ -17,8 +17,8 @@ use crate::{PATIENCE, RunningDaemon, TempFolder};
 use app_package::{AppInfo, Package, SigningKey, TrustedKeys};
 use device_daemon::app_update::DEVICE_TARGET;
 use device_daemon::{
-    AppDir, AppSupervisor, AppUpdateConfig, AppUpdates, DEVICE_DAEMON_VERSION, DaemonConfig,
-    DeviceDaemon, LoggingBacklight,
+    AppDir, AppSupervisor, AppUpdateConfig, DEVICE_DAEMON_VERSION, DaemonConfig, DeviceDaemon,
+    LoggingBacklight,
 };
 use protocol::local::{AppMessage, DaemonMessage, LOCAL_PROTOCOL_VERSION};
 use protocol::{MessageReader, MessageWriter, SoftwareVersion};
@@ -72,6 +72,8 @@ struct FakeState {
     running: Option<JoinHandle<()>>,
     restarts: usize,
     started: Vec<StandIn>,
+    /// The next restart does not happen.
+    miss_next: bool,
 }
 
 impl FakeSupervisor {
@@ -93,6 +95,13 @@ impl FakeSupervisor {
     /// Unscripted programs are [`StandIn::Good`] at [`DEVICE_DAEMON_VERSION`].
     pub fn script(&self, program: &[u8], stand_in: StandIn) {
         self.state().scripts.push((program.to_vec(), stand_in));
+    }
+
+    /// The next restart the Device daemon asks for does not happen (nor
+    /// counts), as when the Device daemon stops just before it asks systemd.
+    /// Stop it then with [`AppUpdateDaemon::restart`].
+    pub fn miss_next_restart(&self) {
+        self.state().miss_next = true;
     }
 
     /// How often the Device daemon had the Device app started again.
@@ -168,7 +177,13 @@ impl Drop for FakeSupervisor {
 
 impl AppSupervisor for FakeSupervisor {
     fn restart(&self) {
-        self.state().restarts += 1;
+        {
+            let mut state = self.state();
+            if std::mem::take(&mut state.miss_next) {
+                return;
+            }
+            state.restarts += 1;
+        }
         self.start();
     }
 }
@@ -319,13 +334,14 @@ impl AppUpdateDaemon {
         self.daemon.as_ref().unwrap()
     }
 
+    /// Runs the Device daemon and waits until its App updates are ready
+    /// (a trial under way resumed).
     async fn run_daemon(&mut self, tray_address: SocketAddr, app_address: SocketAddr) {
         let config = AppUpdateConfig::new(
             self.app_dir.clone(),
             TrustedKeys::from_keys([self.key.verifying_key()]),
             self.supervisor.clone(),
         );
-        let updates = AppUpdates::open(config).await.unwrap();
         let daemon = DeviceDaemon::bind_with(
             &DaemonConfig {
                 tray_address,
@@ -336,7 +352,8 @@ impl AppUpdateDaemon {
         )
         .await
         .unwrap()
-        .with_app_updates(updates);
+        .with_app_updates(config);
+        let updates = daemon.app_updates().unwrap();
         let running = RunningDaemon::spawn(daemon);
         *self
             .supervisor
@@ -344,6 +361,7 @@ impl AppUpdateDaemon {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(running.app_address);
         self.daemon = Some(running);
+        updates.opened().await;
     }
 }
 

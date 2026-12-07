@@ -103,13 +103,15 @@ async fn the_session_lives_through_a_full_answer_over_a_link_slower_than_the_sil
             )
             .await;
     });
-    let connected = tokio::time::timeout(
-        PATIENCE,
-        state.wait_for(|state| *state == ConnectionState::Connected),
-    )
-    .await
-    .is_ok();
-    assert!(connected, "never Connected");
+    // The Handshake crosses the slow link too, so the clock has to move.
+    let connecting = Instant::now();
+    while *state.borrow() != ConnectionState::Connected {
+        advance_and_settle(TICK).await;
+        assert!(
+            connecting.elapsed() < Duration::from_secs(10),
+            "never Connected"
+        );
+    }
     state.borrow_and_update();
     let answer = tokio::spawn(async move { logs.request().await });
 

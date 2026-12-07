@@ -3,9 +3,8 @@ use clap::Parser;
 use clap::ValueEnum;
 use device_crash::{CrashDir, install_panic_hook};
 use device_daemon::{
-    AppDir, AppSupervisor, AppUpdateConfig, AppUpdates, BacklightOutput, DEVICE_DAEMON_VERSION,
-    DaemonConfig, DeviceDaemon, LoggingBacklight, NoSupervisor, RamLog, SysfsBacklight,
-    SystemdSupervisor,
+    AppDir, AppSupervisor, AppUpdateConfig, BacklightOutput, DEVICE_DAEMON_VERSION, DaemonConfig,
+    DeviceDaemon, LoggingBacklight, NoSupervisor, RamLog, SysfsBacklight, SystemdSupervisor,
 };
 use device_watchdog::Supervisor;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -51,8 +50,8 @@ struct Args {
     /// The Device app's folder on the app partition (`/opt/tinything` on the
     /// Device), where App updates are installed beside the current Device
     /// app. Without it every App update is refused as unsupported (the
-    /// Simulator).
-    #[arg(long)]
+    /// Simulator). Needs `--app-supervisor`.
+    #[arg(long, requires = "app_supervisor")]
     app_dir: Option<PathBuf>,
 
     /// The Device app built into TinyThing OS, which runs while no App update
@@ -67,9 +66,10 @@ struct Args {
 
     /// Who starts the Device app again after an App update switched it:
     /// `systemd` (its unit `tinything-app`, on the Device) or `none` (started
-    /// by hand, the Simulator).
-    #[arg(long, value_enum, default_value_t = AppSupervisorKind::None)]
-    app_supervisor: AppSupervisorKind,
+    /// by hand, the Simulator). No default: with `none` on the Device every
+    /// App update would be installed, never started, and rolled back.
+    #[arg(long, value_enum)]
+    app_supervisor: Option<AppSupervisorKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -90,7 +90,7 @@ impl Args {
             }),
             None => TrustedKeys::none(),
         };
-        let supervisor: Arc<dyn AppSupervisor> = match self.app_supervisor {
+        let supervisor: Arc<dyn AppSupervisor> = match self.app_supervisor? {
             AppSupervisorKind::Systemd => Arc::new(SystemdSupervisor::default()),
             AppSupervisorKind::None => Arc::new(NoSupervisor),
         };
@@ -152,26 +152,18 @@ async fn serve(args: Args) -> ExitCode {
         Some(dir) => Arc::new(SysfsBacklight::new(dir)),
         None => Arc::new(LoggingBacklight),
     };
-    // Before binding: a rollback left unfinished is finished first. A
-    // folder that cannot be used leaves the Device daemon without App
-    // updates, but serving (ADR-0004).
-    let app_updates = match args.app_updates(crashes.as_ref()) {
-        Some(app_config) => match AppUpdates::open(app_config).await {
-            Ok(updates) => Some(updates),
-            Err(error) => {
-                tracing::error!(%error, app_dir = ?args.app_dir, "cannot prepare App updates; refusing them");
-                None
-            }
-        },
-        None => None,
-    };
+    // App updates get their folder ready once the Device daemon serves, off
+    // its thread: a slow app partition must not hold up the Tray app or the
+    // start reported to systemd (ADR-0004). A folder that cannot be used
+    // refuses App updates, and the Device daemon serves on.
+    let app_updates = args.app_updates(crashes.as_ref());
     let daemon = match DeviceDaemon::bind_with(&config, backlight).await {
         Ok(daemon) => {
             let daemon = daemon
                 .with_logs(ram_log, crashes)
                 .with_supervisor(Supervisor::from_environment());
             match app_updates {
-                Some(updates) => daemon.with_app_updates(updates),
+                Some(app_config) => daemon.with_app_updates(app_config),
                 None => daemon,
             }
         }
@@ -239,12 +231,22 @@ mod tests {
         let args = args(&[]);
 
         assert!(args.app_updates(None).is_none());
-        assert_eq!(args.app_supervisor, AppSupervisorKind::None);
+        assert_eq!(args.app_supervisor, None);
+    }
+
+    #[test]
+    fn an_app_dir_without_a_supervisor_is_refused() {
+        let parsed = Args::try_parse_from(["device-daemon", "--app-dir", "/opt/tinything"]);
+
+        assert_eq!(
+            parsed.expect_err("an error").kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]
     fn an_app_dir_turns_app_updates_on_with_the_built_in_copy_of_the_os() {
-        let config = args(&["--app-dir", "/opt/tinything"])
+        let config = args(&["--app-dir", "/opt/tinything", "--app-supervisor", "none"])
             .app_updates(None)
             .expect("App updates");
 
@@ -267,7 +269,7 @@ mod tests {
             "systemd",
         ]);
 
-        assert_eq!(args.app_supervisor, AppSupervisorKind::Systemd);
+        assert_eq!(args.app_supervisor, Some(AppSupervisorKind::Systemd));
         assert_eq!(
             args.update_keys.as_deref(),
             Some(Path::new("/usr/share/tinything/update-keys"))

@@ -89,12 +89,6 @@ impl Trial {
         }
     }
 
-    /// The version the new Device app must report.
-    #[must_use]
-    pub fn expected(&self) -> SoftwareVersion {
-        self.expected
-    }
-
     /// Takes in `event`, which happened `now`, and says where the trial
     /// stands. Once it says [`Decision::Healthy`] or
     /// [`Decision::Unhealthy`], the trial is over.

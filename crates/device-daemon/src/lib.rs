@@ -46,11 +46,12 @@ mod ram_log;
 mod tray_link;
 
 pub use app_update::{
-    AppDir, AppHealth, AppSupervisor, AppUpdateConfig, AppUpdates, NoSupervisor, SystemdSupervisor,
+    AppDir, AppSupervisor, AppUpdateConfig, AppUpdates, NoSupervisor, SystemdSupervisor,
 };
 pub use backlight::{BacklightOutput, LoggingBacklight, SysfsBacklight};
 pub use ram_log::{Chunks, RamLog};
 
+use app_update::AppHealth;
 use artwork_cache::ArtworkCache;
 use backlight::BacklightSafety;
 use device_crash::CrashDir;
@@ -165,7 +166,7 @@ pub struct DeviceDaemon {
     logs: Logs,
     supervisor: Supervisor,
     status: watch::Sender<DeviceStatus>,
-    app_updates: Option<AppUpdates>,
+    app_updates: Option<(AppUpdates, app_update::Runner)>,
 }
 
 impl fmt::Debug for DeviceDaemon {
@@ -201,14 +202,24 @@ impl DeviceDaemon {
         })
     }
 
-    /// Applies App updates with `updates` ([`AppUpdates::open`]). Without
-    /// this every App update is refused as unsupported, and the Device status
-    /// names no installed Device app.
+    /// Applies App updates as `config` says. Their folder is got ready once
+    /// this runs, off the Device daemon's thread, while the Tray app is
+    /// served already (ADR-0004); until then a Begin is refused as busy and
+    /// the Device status names no installed Device app
+    /// ([`AppUpdates::opened`]). A folder that cannot be used refuses every
+    /// App update as unsupported, as does a Device daemon without this.
     #[must_use]
-    pub fn with_app_updates(mut self, updates: AppUpdates) -> Self {
-        self.status = updates.status();
-        self.app_updates = Some(updates);
+    pub fn with_app_updates(mut self, config: AppUpdateConfig) -> Self {
+        self.app_updates = Some(AppUpdates::new(config, self.status.clone()));
         self
+    }
+
+    /// The App updates this applies, if any.
+    #[must_use]
+    pub fn app_updates(&self) -> Option<AppUpdates> {
+        self.app_updates
+            .as_ref()
+            .map(|(updates, _)| updates.clone())
     }
 
     /// Answers a Tray app's request for the Device's logs with what is in
@@ -281,14 +292,17 @@ impl DeviceDaemon {
             status: self.status,
             logs: self.logs,
             health: AppHealth::default(),
-            app_updates: self.app_updates.clone(),
+            app_updates: self
+                .app_updates
+                .as_ref()
+                .map(|(updates, _)| updates.clone()),
         };
         let app_updates = {
             let events = state.health.subscribe();
-            let updates = self.app_updates;
+            let runner = self.app_updates.map(|(_, runner)| runner);
             async move {
-                if let Some(updates) = updates {
-                    updates.run(events).await;
+                if let Some(runner) = runner {
+                    runner.run(events).await;
                 }
             }
         };

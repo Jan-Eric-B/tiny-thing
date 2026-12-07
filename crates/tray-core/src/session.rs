@@ -706,12 +706,14 @@ async fn receive_from_device(
                 tokio::task::yield_now().await;
             }
             DeviceMessage::Status(status) => {
-                routes.device_info.send_if_modified(|info| match info {
-                    Some(info) if info.status != status => {
+                // Notifies also when the status equals the last one: the
+                // Device daemon reports every App update refusal anew, and a
+                // refusal identical to the one before is news to the App
+                // update that is sending.
+                routes.device_info.send_modify(|info| {
+                    if let Some(info) = info {
                         info.status = status;
-                        true
                     }
-                    _ => false,
                 });
             }
             DeviceMessage::Logs(part) => routes.awaiting_logs.part(part),

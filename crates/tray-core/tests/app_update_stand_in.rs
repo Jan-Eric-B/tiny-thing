@@ -483,28 +483,83 @@ async fn a_refusal_while_sending_stops_the_chunks() {
     assert!(chunks < 200, "every chunk went out");
 }
 
+/// The Device daemon reports every refusal anew, also one identical to the
+/// status before the Begin: the Tray core stops sending all the same.
 #[tokio::test]
-async fn a_package_the_device_refused_is_not_sent_again_after_a_reconnect() {
-    let package = package(150 * 1024);
-    let mut device = stand_in(Speaks::Same, running(old_app())).await;
-    let connection = Connection::new(device.address, DeviceSettings::default())
-        .with_device_app(BundledApp::new(package).unwrap());
-    run(connection);
-    device.connected().await;
-    device.one_update().await;
-    device.report(UpdateStatus {
+async fn an_identical_anonymous_refusal_stops_the_chunks() {
+    let package = package(200 * 64 * 1024);
+    let refused = UpdateStatus {
         app_update: AppUpdateState::Refused {
             reason: RefusedReason::UntrustedKey,
             app: None,
         },
         ..running(old_app())
-    });
-
-    // The Device daemon reports the same refusal to every Begin of this
-    // package, so a new one would change nothing it reports.
-    device.drop_connection();
+    };
+    let mut device = stand_in(Speaks::Same, refused.clone()).await;
+    let connection = Connection::new(device.address, DeviceSettings::default())
+        .with_device_app(BundledApp::new(package).unwrap());
+    let mut progress = connection.app_update();
+    run(connection);
     device.connected().await;
-    device.nothing_more().await;
+    let begin = device.next().await;
+    assert!(
+        matches!(begin, Received::Part(UpdatePart::BeginApp(_))),
+        "{begin:?}"
+    );
+
+    device.report(refused);
+    progress_where(&mut progress, "Failed", |progress| {
+        matches!(progress, AppUpdateProgress::Failed { .. })
+    })
+    .await;
+
+    let mut chunks = 0;
+    while let Ok(Some(received)) = tokio::time::timeout(QUIET, device.received.recv()).await {
+        match received {
+            Received::Part(UpdatePart::Chunk(_)) => chunks += 1,
+            other => panic!("expected only chunks already under way, got {other:?}"),
+        }
+    }
+    assert!(chunks < 200, "every chunk went out");
+}
+
+/// No memory of a refusal across connections: what the Device reports decides
+/// each time, and a refusal that names no package could be anyone's.
+#[tokio::test]
+async fn after_a_reconnect_the_status_decides_again_and_a_refusal_stops_it_again() {
+    let package = package(200 * 64 * 1024);
+    let refused = UpdateStatus {
+        app_update: AppUpdateState::Refused {
+            reason: RefusedReason::UntrustedKey,
+            app: None,
+        },
+        ..running(old_app())
+    };
+    let mut device = stand_in(Speaks::Same, running(old_app())).await;
+    let connection = Connection::new(device.address, DeviceSettings::default())
+        .with_device_app(BundledApp::new(package).unwrap());
+    run(connection);
+    device.connected().await;
+    device.next().await;
+    device.report(refused.clone());
+
+    device.drop_connection();
+    // Chunks of the first connection may still be on their way.
+    while !matches!(device.next().await, Received::Connected) {}
+    let begin = device.next().await;
+    assert!(
+        matches!(begin, Received::Part(UpdatePart::BeginApp(_))),
+        "{begin:?}"
+    );
+    device.report(refused);
+    let mut chunks = 0;
+    while let Ok(Some(received)) = tokio::time::timeout(QUIET, device.received.recv()).await {
+        match received {
+            Received::Part(UpdatePart::Chunk(_)) => chunks += 1,
+            other => panic!("expected only chunks already under way, got {other:?}"),
+        }
+    }
+    assert!(chunks < 200, "every chunk went out");
 }
 
 #[tokio::test]

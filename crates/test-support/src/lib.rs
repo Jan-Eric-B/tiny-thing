@@ -34,20 +34,46 @@ use tokio::task::JoinHandle;
 /// How long a test waits for something that should happen at once.
 pub const PATIENCE: Duration = Duration::from_secs(5);
 
+/// How long a clock kept still ([`keep_clock_still`]) may stay so in real
+/// time before the test process ends with an error: far longer than any test
+/// holds it, so only a hang gets there.
+const STILL_WATCHDOG: Duration = Duration::from_secs(60);
+
 /// Keeps a paused clock still while messages travel over the loopback
 /// connections, so it moves only by `tokio::time::advance`, until the
-/// returned sender is dropped. On its own, Tokio moves a paused clock to the
+/// returned guard is dropped. On its own, Tokio moves a paused clock to the
 /// next timer whenever the runtime waits, also for I/O, which would let
-/// timers run out by themselves. A running blocking task keeps it still; this
-/// one lets go after [`PATIENCE`] of real time, so a test waiting for
-/// something that never comes still fails instead of hanging.
-pub fn keep_clock_still() -> std::sync::mpsc::Sender<()> {
+/// timers run out by themselves. A running blocking task keeps it still, and
+/// this one runs as long as the guard lives: a hold that let go earlier
+/// (after a fixed time) would let timers run out in the middle of a slow
+/// test.
+///
+/// A test that hangs with the clock held (waiting for something that never
+/// comes, which a paused clock cannot time out) would hang for good, so
+/// after [`STILL_WATCHDOG`] of real time the hold ends the test process with
+/// a message. It exits the process because a panic on the blocking thread
+/// would reach no test.
+pub fn keep_clock_still() -> ClockStill {
     let (release, released) = std::sync::mpsc::channel::<()>();
     tokio::task::spawn_blocking(move || {
-        let _ = released.recv_timeout(PATIENCE);
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            released.recv_timeout(STILL_WATCHDOG)
+        {
+            eprintln!(
+                "the test held its paused clock for more than {STILL_WATCHDOG:?} of real time: it hangs"
+            );
+            std::process::exit(101);
+        }
     });
-    release
+    ClockStill(release)
 }
+
+/// Holds a paused clock still until dropped ([`keep_clock_still`]).
+#[must_use = "the clock moves again as soon as the guard is dropped"]
+#[derive(Debug)]
+pub struct ClockStill(
+    #[expect(dead_code, reason = "dropping it ends the hold")] std::sync::mpsc::Sender<()>,
+);
 
 /// Moves a clock kept still ([`keep_clock_still`]) on by `step`, then lets
 /// the runtime wait a moment of real time with the clock still, so the
