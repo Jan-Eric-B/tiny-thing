@@ -57,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - TinyThing OS no longer answers LLMNR name queries on the USB network. A new release image has no SSH and no ADB and accepts only Device updates signed with the TinyThing release key; its build stops while that key is missing and checks the finished root file system for SSH, ADB and the dev key.
 - The dev image starts with USB debugging (adbd) off; switch it on per Device with the file `/var/lib/tinything/usb-debugging-enabled` and a reboot (see os/README.md). Before, adbd could not be switched off, because its switch was on the read-only root file system.
 - A Flash now writes the same boot partitions an OS update writes (FAT label `BOOT`), so the two can no longer differ.
+- The Device reports whether it runs a dev or a release image of TinyThing OS (os-release's `VARIANT_ID`, which both images now write), and Settings shows it after the OS version ("0.1.0, dev image"); a release image's build refuses a root file system that does not say `VARIANT_ID=release` (protocol version 13).
 
 ### Fixed
 
