@@ -4,7 +4,7 @@
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
 
-use release_tool::{RELEASE_CONF_PATH, Version, release_assets};
+use release_tool::{RELEASE_CONF_PATH, Section, Version, body, release_assets};
 use std::path::Path;
 
 fn read_from_repository(relative: &str) -> String {
@@ -12,6 +12,14 @@ fn read_from_repository(relative: &str) -> String {
         .join("../..")
         .join(relative);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The release workflow takes a version's release notes from the CHANGELOG
+/// (`release-tool notes`); this keeps it readable between releases.
+#[test]
+fn the_changelog_parses() {
+    let changelog = read_from_repository("CHANGELOG.md");
+    body(&changelog, Section::Unreleased).unwrap();
 }
 
 /// `tauri-action` names the installer and its signature after the product
