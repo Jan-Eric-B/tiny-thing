@@ -49,6 +49,33 @@ pub async fn follow(app: AppHandle, menu: Menu<Wry>, mut view: watch::Receiver<S
     }
 }
 
+/// What to do to the menu so it shows the item that is wanted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Change {
+    None,
+    Insert(InstallItem),
+    Remove,
+    /// Set what is `Some` on the shown item.
+    Update {
+        text: Option<String>,
+        enabled: Option<bool>,
+    },
+}
+
+/// The change from the item `shown` in the menu to the one `wanted`.
+fn menu_change(shown: Option<&InstallItem>, wanted: Option<InstallItem>) -> Change {
+    match (shown, wanted) {
+        (None, None) => Change::None,
+        (Some(_), None) => Change::Remove,
+        (None, Some(wanted)) => Change::Insert(wanted),
+        (Some(shown), Some(wanted)) if *shown == wanted => Change::None,
+        (Some(shown), Some(wanted)) => Change::Update {
+            text: (shown.text != wanted.text).then_some(wanted.text),
+            enabled: (shown.enabled != wanted.enabled).then_some(wanted.enabled),
+        },
+    }
+}
+
 /// Brings the item in `menu` to `wanted`; `shown` is what is there.
 fn show(
     app: &AppHandle,
@@ -56,13 +83,15 @@ fn show(
     shown: &mut Option<(MenuItem<Wry>, InstallItem)>,
     wanted: Option<InstallItem>,
 ) -> tauri::Result<()> {
-    match (shown.as_mut(), wanted) {
-        (None, None) => {}
-        (Some((item, _)), None) => {
-            menu.remove(&*item)?;
+    match menu_change(shown.as_ref().map(|(_, current)| current), wanted) {
+        Change::None => {}
+        Change::Remove => {
+            if let Some((item, _)) = shown.as_ref() {
+                menu.remove(item)?;
+            }
             *shown = None;
         }
-        (None, Some(wanted)) => {
+        Change::Insert(wanted) => {
             let item = MenuItem::with_id(
                 app,
                 INSTALL_UPDATE,
@@ -73,14 +102,17 @@ fn show(
             menu.insert(&item, POSITION)?;
             *shown = Some((item, wanted));
         }
-        (Some((item, current)), Some(wanted)) => {
-            if current.text != wanted.text {
-                item.set_text(&wanted.text)?;
-                current.text = wanted.text;
+        Change::Update { text, enabled } => {
+            let Some((item, current)) = shown.as_mut() else {
+                return Ok(());
+            };
+            if let Some(text) = text {
+                item.set_text(&text)?;
+                current.text = text;
             }
-            if current.enabled != wanted.enabled {
-                item.set_enabled(wanted.enabled)?;
-                current.enabled = wanted.enabled;
+            if let Some(enabled) = enabled {
+                item.set_enabled(enabled)?;
+                current.enabled = enabled;
             }
         }
     }
@@ -139,5 +171,61 @@ mod tests {
         for state in others {
             assert_eq!(install_item(&state), None, "{state:?}");
         }
+    }
+
+    fn item(text: &str, enabled: bool) -> InstallItem {
+        InstallItem {
+            text: text.to_owned(),
+            enabled,
+        }
+    }
+
+    #[test]
+    fn an_item_wanted_and_not_shown_is_inserted() {
+        assert_eq!(
+            menu_change(None, Some(item("Install update 0.2.0", true))),
+            Change::Insert(item("Install update 0.2.0", true))
+        );
+    }
+
+    #[test]
+    fn an_item_shown_and_no_longer_wanted_is_removed() {
+        assert_eq!(
+            menu_change(Some(&item("Install update 0.2.0", true)), None),
+            Change::Remove
+        );
+    }
+
+    #[test]
+    fn nothing_changes_when_the_menu_shows_what_is_wanted() {
+        assert_eq!(menu_change(None, None), Change::None);
+        let shown = item("Install update 0.2.0", true);
+        assert_eq!(menu_change(Some(&shown), Some(shown.clone())), Change::None);
+    }
+
+    #[test]
+    fn a_shown_item_changes_only_what_differs() {
+        let shown = item("Install update 0.2.0", true);
+        assert_eq!(
+            menu_change(Some(&shown), Some(item("Install update 0.2.0", false))),
+            Change::Update {
+                text: None,
+                enabled: Some(false),
+            }
+        );
+        assert_eq!(
+            menu_change(Some(&shown), Some(item("Install update 0.3.0", true))),
+            Change::Update {
+                text: Some("Install update 0.3.0".to_owned()),
+                enabled: None,
+            }
+        );
+        assert_eq!(
+            menu_change(Some(&shown), Some(item("Install update 0.3.0", false))),
+            Change::Update {
+                text: Some("Install update 0.3.0".to_owned()),
+                enabled: Some(false),
+            }
+        );
     }
 }
