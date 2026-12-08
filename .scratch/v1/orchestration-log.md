@@ -345,3 +345,9 @@ Start here. Everything above is history. The user ended the run on 2026-12-08 an
     - Push when the user says so.
     - The DeskThing cleanup decision (Run 2).
     - Delete `~/tiny-thing-p8` on the VM and the old `target\handcheck`, `target\os14` and `target\p8` once no longer needed.
+
+## Run of 2026-12-08 (afternoon), deferred review findings
+
+- Tray app review (R1-R11): R1-R3 and R6 merged; R4, R5 (update_words.rs only), R7, R9, R10, R11 in Group B. R5's split of `commands.rs`'s autostart code skipped, since ticket 16 P2 rewrites it. **R8 deferred:** give the OS update history a storage seam (a `FakeHistory` that counts, fails the n-th save and refuses saves while the power is out) and expose the retry wait through the clock, so `crates/device-daemon/tests/os_update/power_loss.rs` stops scraping logs and planting `state.new`; then `os_update/sequences.rs` may go. Size L.
+- OS review (O1-O10): O1-O3 and O9 (trial guard) in `../tt-tg`; O4 and O10 handed to ticket 15. **Deferred until the user can Flash:** O5 (build `boot_a`/`boot_b` from `boot.vfat` with wic rawcopy, so Flash and OS update write the same bytes) with O6 (drop the zck copy in `superbird-boot-vfat.bbappend`). **Deferred until the user has watched ticket 29:** O7 (patch 0029 down to `osd1_enabled = false` with a short comment, rename to `tinything-0001-...`; needs a kernel build and the `scanmon` check again). **O8 decided: keep** `tinything-journal-cleanup.service` (cheap, verified, still useful for a Device updated from an old image).
+- Open user decision from ticket 16 P5: the release installer carries no `.ttos` (CI cannot build the OS, ADR-0005), so a release Tray app sends no OS update.
