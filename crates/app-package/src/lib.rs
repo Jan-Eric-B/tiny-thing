@@ -160,6 +160,15 @@ impl Verifier {
         self.payload.finish()?;
         Ok(self.manifest)
     }
+
+    /// The whole check of a package held in one piece, as a Device makes it
+    /// from Begin to End: hands back its manifest when `trusted` holds its
+    /// signer and the payload matches.
+    pub fn verify(package: &Package, trusted: &TrustedKeys) -> Result<Manifest, VerifyError> {
+        let mut verifier = Self::begin(package.signed_manifest(), trusted)?;
+        verifier.update(package.payload())?;
+        verifier.finish()
+    }
 }
 
 /// The check of a payload against its manifest, shared by the Device (the

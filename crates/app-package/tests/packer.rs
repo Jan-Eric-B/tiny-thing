@@ -44,9 +44,7 @@ fn keygen_then_pack_gives_a_package_the_new_key_verifies() {
     let package =
         Package::read_from(fs::File::open(dir.path().join("device-app.ttapp")).unwrap()).unwrap();
     let trusted = TrustedKeys::load(dir.path()).unwrap();
-    let mut verifier = Verifier::begin(package.signed_manifest(), &trusted).unwrap();
-    verifier.update(package.payload()).unwrap();
-    let manifest = verifier.finish().unwrap();
+    let manifest = Verifier::verify(&package, &trusted).unwrap();
     assert_eq!(manifest.version, SoftwareVersion::new(0, 3, 0));
     assert_eq!(manifest.local_protocol, LOCAL_PROTOCOL_VERSION);
     assert_eq!(manifest.target, "aarch64-unknown-linux-musl");

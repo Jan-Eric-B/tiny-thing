@@ -78,9 +78,7 @@ fn one_device_update_key_signs_both_kinds() {
     let mut os_check =
         OsVerifier::begin(os.signed_manifest(), &trusted, PartitionSizes::DEVICE).unwrap();
     os_check.update(os.payload()).unwrap();
-    let mut app_check = app_package::Verifier::begin(app.signed_manifest(), &trusted).unwrap();
-    app_check.update(app.payload()).unwrap();
 
     assert!(os_check.finish().is_ok());
-    assert!(app_check.finish().is_ok());
+    assert!(app_package::Verifier::verify(&app, &trusted).is_ok());
 }

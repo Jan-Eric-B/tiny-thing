@@ -126,11 +126,7 @@ fn run(command: Command) -> Result<(), String> {
                 .map_err(|error| error.to_string())
                 .and_then(|file| Package::read_from(file).map_err(|error| error.to_string()))
                 .map_err(|error| format!("{}: {error}", package.display()))?;
-            let checked = Verifier::begin(read.signed_manifest(), &trusted)
-                .and_then(|mut verifier| {
-                    verifier.update(read.payload())?;
-                    verifier.finish()
-                })
+            let checked = Verifier::verify(&read, &trusted)
                 .map_err(|error| format!("{}: {error}", package.display()))?;
             println!(
                 "{} is signed with {}: Device app {}, payload sha256 {}",
