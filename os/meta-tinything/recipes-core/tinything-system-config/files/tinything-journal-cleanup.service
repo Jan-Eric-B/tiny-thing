@@ -1,0 +1,23 @@
+# A persistent journal from an image before ticket 21 stays on the data
+# partition otherwise: journald with Storage=volatile leaves it there, and
+# journalctl would still show it. Removed at boot, once /var is mounted.
+#
+# Not a tmpfiles.d "R! /var/log/journal" rule: systemd-tmpfiles skips every
+# path below an R that has its own tmpfiles line, and systemd's systemd.conf
+# and journal-nocow.conf have lines for /var/log/journal/%m. The machine ID
+# is the same on every boot, so the folder with the old journal files was
+# skipped and the rmdir of the non-empty /var/log/journal failed silently.
+[Unit]
+Description=Remove the persistent system journal from older images
+Documentation=https://github.com/Jan-Eric-B/tiny-thing/blob/main/.scratch/v1/issues/21-device-logs-in-ram-only.md
+DefaultDependencies=no
+RequiresMountsFor=/var/log/journal
+ConditionPathExists=/var/log/journal
+Before=systemd-journal-flush.service systemd-tmpfiles-setup.service sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/rm -rf /var/log/journal
+
+[Install]
+WantedBy=sysinit.target

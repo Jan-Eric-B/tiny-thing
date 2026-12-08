@@ -8,12 +8,12 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda
 SRC_URI = " \
     file://journald-tinything.conf \
     file://system-tinything-watchdog.conf \
-    file://tinything-journal.tmpfiles \
+    file://tinything-journal-cleanup.service \
 "
 
 S = "${UNPACKDIR}"
 
-inherit allarch
+inherit allarch systemd
 
 do_configure[noexec] = "1"
 do_compile[noexec] = "1"
@@ -23,14 +23,17 @@ do_install() {
         ${D}${systemd_unitdir}/journald.conf.d/50-tinything.conf
     install -D -m 0644 ${S}/system-tinything-watchdog.conf \
         ${D}${systemd_unitdir}/system.conf.d/50-tinything-watchdog.conf
-    install -D -m 0644 ${S}/tinything-journal.tmpfiles \
-        ${D}${nonarch_libdir}/tmpfiles.d/00-tinything-journal.conf
+    install -D -m 0644 ${S}/tinything-journal-cleanup.service \
+        ${D}${systemd_system_unitdir}/tinything-journal-cleanup.service
 }
+
+SYSTEMD_SERVICE:${PN} = "tinything-journal-cleanup.service"
+SYSTEMD_AUTO_ENABLE = "enable"
 
 FILES:${PN} = " \
     ${systemd_unitdir}/journald.conf.d/50-tinything.conf \
     ${systemd_unitdir}/system.conf.d/50-tinything-watchdog.conf \
-    ${nonarch_libdir}/tmpfiles.d/00-tinything-journal.conf \
+    ${systemd_system_unitdir}/tinything-journal-cleanup.service \
 "
 
 RDEPENDS:${PN} = "systemd"
