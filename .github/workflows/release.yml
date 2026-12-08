@@ -1,0 +1,171 @@
+# Builds a TinyThing release (ticket 16).
+#
+# A `vX.Y.Z` tag makes a draft GitHub Release that the maintainer tests and
+# publishes by hand. Its assets:
+#   TinyThing_X.Y.Z_x64-setup.exe      the per-user NSIS installer, with the
+#                                      signed Device app package inside
+#   TinyThing_X.Y.Z_x64-setup.exe.sig  its updater signature
+#   latest.json                        the updater manifest; the Tray app reads
+#                                      it at releases/latest/download/latest.json
+# and, uploaded by hand before publishing (the OS is built on the build VM,
+# ADR-0005), tinything-os-X.Y.Z-flashthing.zip, the image the Flash guidance
+# downloads.
+#
+# Run by hand (workflow_dispatch), it is a dry run: it builds and signs the
+# same files and keeps them as workflow artifacts, with no release.
+#
+# The signing secrets live in the GitHub Environment `release` only:
+#   DEVICE_UPDATE_KEY                   the Device update release key's
+#                                       secret half (64 hex digits)
+#   TAURI_SIGNING_PRIVATE_KEY           the Tray updater release key
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password
+# Their public halves are committed: keys/release/device-update.pub and
+# keys/release/tray-updater.pub. A release fails while either is missing or
+# does not match.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# No build caches here: what is signed is built from the tagged sources alone.
+jobs:
+  verify:
+    name: Check the version and the keys
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      notes: ${{ steps.notes.outputs.notes }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked -p release-tool
+      - name: Check that the tag is the workspace version and has release notes
+        if: github.event_name == 'push'
+        run: target/debug/release-tool check-tag "$GITHUB_REF_NAME"
+      # The Tray app must trust the committed updater key, not the throwaway
+      # one of ticket 16 P4.
+      - name: Check the updater key against keys/release/tray-updater.pub
+        run: target/debug/release-tool check-updater-key
+      - name: Read the version
+        id: version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "tray-app") | .version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Read the release notes from the CHANGELOG
+        id: notes
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          {
+            echo "notes<<TINYTHING_RELEASE_NOTES"
+            target/debug/release-tool notes "$VERSION"
+            echo "TINYTHING_RELEASE_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
+  device:
+    name: Build the Device app
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      # The same static build as in ci.yml and os/README.md, "Device binaries".
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install ziglang==0.17.1 cargo-zigbuild==0.24.1
+      - run: cargo zigbuild --release --locked --target aarch64-unknown-linux-musl -p device-app --no-default-features --features device
+      - name: Check that it is a static aarch64 binary
+        run: |
+          file -b target/aarch64-unknown-linux-musl/release/device-app \
+            | grep 'ELF 64-bit LSB.*ARM aarch64.*statically linked'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: device-app-binary
+          path: target/aarch64-unknown-linux-musl/release/device-app
+          if-no-files-found: error
+
+  windows:
+    name: Build and sign the Tray app
+    needs: [verify, device]
+    runs-on: windows-latest
+    # The signing secrets; the environment's rules decide who may run this.
+    environment: release
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build the settings window
+        working-directory: crates/tray-app/ui
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/download-artifact@v8
+        with:
+          name: device-app-binary
+          path: target/device-app-binary
+      # The package tauri.release.conf.json bundles as device-app.ttapp next
+      # to tray-app.exe. The secret key exists only for this step.
+      - name: Sign the Device app package
+        env:
+          DEVICE_UPDATE_KEY: ${{ secrets.DEVICE_UPDATE_KEY }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          if [ -z "$DEVICE_UPDATE_KEY" ]; then
+            echo "::error::The secret DEVICE_UPDATE_KEY of the environment release is not set"
+            exit 1
+          fi
+          key=target/signing/device-update.key
+          trap 'rm -rf target/signing' EXIT
+          mkdir -p target/signing target/release-bundle
+          printf '%s\n' "$DEVICE_UPDATE_KEY" > "$key"
+          cargo run --release --locked -p app-package -- pack \
+            --key "$key" --version "$VERSION" \
+            target/device-app-binary/device-app -o target/release-bundle/device-app.ttapp
+      # Release images trust only this key: a package signed with another one
+      # would be refused by every Device.
+      - name: Check the package against keys/release/device-update.pub
+        run: cargo run --release --locked -p app-package -- verify --key keys/release/device-update.pub target/release-bundle/device-app.ttapp
+      - uses: actions/upload-artifact@v7
+        with:
+          name: device-app.ttapp
+          path: target/release-bundle/device-app.ttapp
+          if-no-files-found: error
+      - run: npm install -g @tauri-apps/cli@2.12.6
+      # Builds the NSIS installer and its updater signature, and on a tag
+      # makes the draft release with them and latest.json.
+      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: crates/tray-app
+          tauriScript: tauri
+          args: --config tauri.release.conf.json
+          tagName: ${{ github.event_name == 'push' && github.ref_name || '' }}
+          releaseName: ${{ github.event_name == 'push' && format('TinyThing {0}', needs.verify.outputs.version) || '' }}
+          releaseBody: ${{ needs.verify.outputs.notes }}
+          releaseDraft: true
+          updaterJsonPreferNsis: true
+          uploadWorkflowArtifacts: true

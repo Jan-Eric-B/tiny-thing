@@ -20,6 +20,10 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all --check
+      # The release workflow takes a version's release notes from the
+      # CHANGELOG; this keeps it readable between releases.
+      - name: Check that the CHANGELOG parses
+        run: cargo run --locked -p release-tool -- notes --unreleased > /dev/null
 
   build-and-test:
     name: Build and test (${{ matrix.os }})

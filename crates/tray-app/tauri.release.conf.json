@@ -4,6 +4,9 @@
     "active": true,
     "targets": ["nsis"],
     "createUpdaterArtifacts": true,
+    "resources": {
+      "../../target/release-bundle/device-app.ttapp": "device-app.ttapp"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",
