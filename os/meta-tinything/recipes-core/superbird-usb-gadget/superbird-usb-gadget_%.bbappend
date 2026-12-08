@@ -32,3 +32,68 @@ python tinything_pin_usb_address() {
 }
 
 do_install[postfuncs] += "tinything_pin_usb_address"
+
+# adbd only in the dev image. meta-superbird's gadget always has an ADB
+# function and leaves the bind of the gadget to adbd (its unit's
+# ExecStartPost), and the package pulls in adbd: a root shell, without a
+# password or key, for whatever is at the other end of the USB cable. Here the
+# adbd parts move to ${PN}-adb, which only the dev image installs, and the
+# script composes the ADB function only when adbd is installed and switched
+# on (/etc/usb-debugging-enabled); without it, the script binds the gadget
+# itself, with the USB network alone (ticket 15).
+PACKAGES =+ "${PN}-adb"
+FILES:${PN}-adb = " \
+    ${systemd_system_unitdir}/android-tools-adbd.service.d/superbird.conf \
+    ${sysconfdir}/usb-debugging-enabled \
+    ${bindir}/getprop \
+    ${bindir}/wm \
+    ${bindir}/dumpsys \
+"
+RDEPENDS:${PN} = "bash"
+RDEPENDS:${PN}-adb = "${PN} android-tools-adbd"
+
+python tinything_adb_only_with_adbd() {
+    import os
+    script = os.path.join(d.getVar('D') + d.getVar('libexecdir'), 'superbird-usb-gadget')
+    with open(script) as f:
+        lines = f.read().split('\n')
+
+    def replace(line, new):
+        if lines.count(line) != 1:
+            bb.fatal("superbird-usb-gadget: expected the line '%s' exactly once; "
+                     "update the adbd switch in meta-tinything" % line)
+        i = lines.index(line)
+        lines[i:i + 1] = new
+
+    replace('mkdir -p "$CFG/functions/ffs.adb"', [
+        '# TinyThing: the ADB function only with adbd installed and switched on.',
+        'if [[ -x /usr/bin/adbd && -e /etc/usb-debugging-enabled ]]; then ADB=yes; else ADB=no; fi',
+        'if [[ $ADB == yes ]]; then',
+        'mkdir -p "$CFG/functions/ffs.adb"',
+    ])
+    replace('mount -t functionfs adb "$FFS_MOUNT"', [
+        'mount -t functionfs adb "$FFS_MOUNT"',
+        'fi',
+    ])
+    replace('ln -sf "$CFG/functions/ffs.adb"  "$CFG/configs/c.1/"', [
+        'if [[ $ADB == yes ]]; then',
+        '    ln -sf "$CFG/functions/ffs.adb"  "$CFG/configs/c.1/"',
+        'fi',
+    ])
+    replace('echo "gadget composed for $UDC (UDC bind deferred to adbd)"', [
+        'if [[ $ADB == yes ]]; then',
+        '    echo "gadget composed for $UDC (UDC bind deferred to adbd)"',
+        'else',
+        '    printf "%s" "$UDC" > "$CFG/UDC"',
+        '    echo "gadget composed and bound to $UDC (no adbd)"',
+        'fi',
+    ])
+    replace('echo "  FFS-ADB  mounted at $FFS_MOUNT"', [
+        'if [[ $ADB == yes ]]; then echo "  FFS-ADB  mounted at $FFS_MOUNT"; fi',
+    ])
+    with open(script, 'w') as f:
+        f.write('\n'.join(lines))
+    bb.note("superbird-usb-gadget: ADB function only with adbd")
+}
+
+do_install[postfuncs] += "tinything_adb_only_with_adbd"
