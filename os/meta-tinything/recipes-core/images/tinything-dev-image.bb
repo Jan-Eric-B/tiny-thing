@@ -25,7 +25,6 @@ IMAGE_INSTALL = " \
     tinything-system-config \
     tinything-device-daemon \
     tinything-device-app \
-    tinything-trial-guard \
     tinything-update-keys-dev \
 "
 

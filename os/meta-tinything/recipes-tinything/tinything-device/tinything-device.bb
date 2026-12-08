@@ -95,9 +95,12 @@ FILES:${PN}-app = " \
     ${systemd_system_unitdir}/opt-overlay@tinything.service.d/10-tinything.conf \
 "
 
-# The Device daemon applies App updates under /opt/tinything (opt-overlay);
-# the Device app needs the fonts to start at all.
-RDEPENDS:${PN}-daemon = "opt-overlay"
+# The Device daemon applies App updates under /opt/tinything (opt-overlay).
+# For OS updates it reads and writes the boot environment with fw_printenv and
+# fw_setenv (libubootenv-bin, with /etc/fw_env.config from
+# superbird-base-files), and the trial guard reboots a Device whose OS trial it
+# did not Confirm in time. The Device app needs the fonts to start at all.
+RDEPENDS:${PN}-daemon = "opt-overlay libubootenv-bin superbird-base-files tinything-trial-guard"
 RDEPENDS:${PN}-app = "opt-overlay ${PN}-daemon tinything-fonts"
 
 # Static, already stripped release builds from outside Yocto: leave them as built.
