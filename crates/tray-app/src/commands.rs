@@ -2,6 +2,7 @@
 //! `command_names.rs` (for `build.rs`), registered in [`handler`] and granted
 //! in `capabilities/settings.json`; a test keeps the three together.
 
+use crate::HandCheckPackages;
 use crate::diagnostics::{self, DiagnosticsSource, SaveOutcome};
 use crate::self_update::{self, SelfUpdate};
 use crate::settings_store::SettingsStore;
@@ -11,7 +12,6 @@ use serde::{Serialize, Serializer};
 use std::fmt::Display;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
 use tauri::ipc::Channel;
@@ -172,24 +172,18 @@ impl Serialize for CommandError {
 pub fn autostart_args(
     device: SocketAddr,
     default_device: SocketAddr,
-    device_app_package: Option<&Path>,
-    os_package: Option<&Path>,
+    packages: &HandCheckPackages,
 ) -> Vec<String> {
     let mut args = Vec::new();
     if device != default_device {
         args.extend(["--device".to_owned(), device.to_string()]);
     }
-    for (option, package) in [
-        ("--device-app-package", device_app_package),
-        ("--os-package", os_package),
-    ] {
-        if let Some(package) = package {
-            let package = std::path::absolute(package).unwrap_or_else(|error| {
-                tracing::warn!(%error, option, package = %package.display(), "cannot make the package path absolute for autostart");
-                package.to_path_buf()
-            });
-            args.extend([option.to_owned(), package.display().to_string()]);
-        }
+    for (option, package) in packages.given() {
+        let package = std::path::absolute(package).unwrap_or_else(|error| {
+            tracing::warn!(%error, option, package = %package.display(), "cannot make the package path absolute for autostart");
+            package.to_path_buf()
+        });
+        args.extend([option.to_owned(), package.display().to_string()]);
     }
     args.iter().map(|arg| quote_argument(arg)).collect()
 }
@@ -447,6 +441,7 @@ mod tests {
     use crate::command_names::COMMANDS;
     use crate::views::ConnectionView;
     use std::cell::RefCell;
+    use std::path::Path;
     use tokio::sync::oneshot;
     use tray_core::LinkReason;
     use tray_core::os_update::OsUpdateProgress;
@@ -458,13 +453,17 @@ mod tests {
     #[test]
     fn the_default_device_adds_no_autostart_arguments() {
         let default = addr("127.0.0.1:7000");
-        assert!(autostart_args(default, default, None, None).is_empty());
+        assert!(autostart_args(default, default, &HandCheckPackages::default()).is_empty());
     }
 
     #[test]
     fn another_device_is_kept_in_the_autostart_arguments() {
         assert_eq!(
-            autostart_args(addr("192.168.7.2:7000"), addr("127.0.0.1:7000"), None, None),
+            autostart_args(
+                addr("192.168.7.2:7000"),
+                addr("127.0.0.1:7000"),
+                &HandCheckPackages::default()
+            ),
             ["--device", "192.168.7.2:7000"]
         );
     }
@@ -476,8 +475,10 @@ mod tests {
         let args = autostart_args(
             addr("127.0.0.1:7000"),
             addr("127.0.0.1:7000"),
-            Some(Path::new(r"D:\my builds\device app.ttapp")),
-            None,
+            &HandCheckPackages {
+                device_app: Some(r"D:\my builds\device app.ttapp".into()),
+                os: None,
+            },
         );
         assert_eq!(
             args,
@@ -491,8 +492,10 @@ mod tests {
         let args = autostart_args(
             addr("127.0.0.1:7000"),
             addr("127.0.0.1:7000"),
-            Some(Path::new(r"builds\app.ttapp")),
-            None,
+            &HandCheckPackages {
+                device_app: Some(r"builds\app.ttapp".into()),
+                os: None,
+            },
         );
         let package = Path::new(&args[1]);
         assert!(package.is_absolute(), "{package:?}");
@@ -505,8 +508,10 @@ mod tests {
         let args = autostart_args(
             default,
             default,
-            None,
-            Some(Path::new(r"os builds\tinything-os.ttos")),
+            &HandCheckPackages {
+                device_app: None,
+                os: Some(r"os builds\tinything-os.ttos".into()),
+            },
         );
         assert_eq!(args[0], "--os-package");
         assert!(args[1].starts_with('"'), "{args:?}");
@@ -526,8 +531,10 @@ mod tests {
             autostart_args(
                 default,
                 default,
-                Some(Path::new(r"D:\a.ttapp")),
-                Some(Path::new(r"D:\b.ttos"))
+                &HandCheckPackages {
+                    device_app: Some(r"D:\a.ttapp".into()),
+                    os: Some(r"D:\b.ttos".into()),
+                }
             ),
             [
                 "--device-app-package",

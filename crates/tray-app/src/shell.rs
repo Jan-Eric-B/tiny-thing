@@ -3,6 +3,7 @@
 //! from the icon's menu. The icon and its tooltip show the state of the
 //! connection to the Device.
 
+use crate::HandCheckPackages;
 use crate::commands::{self, StatusWatch};
 use crate::diagnostics::DiagnosticsSource;
 use crate::forwarding::{Stopped, forward_to_device};
@@ -13,7 +14,6 @@ use crate::tauri_notifier::TauriNotifier;
 use crate::windows_usb::WindowsUsbDevices;
 use crate::{bundled_file, connection_icon, logging, settings_window, single_instance};
 use std::net::SocketAddr;
-use std::path::Path;
 use std::time::Duration;
 use tauri::async_runtime::{self, JoinHandle};
 use tauri::image::Image;
@@ -58,13 +58,9 @@ pub enum ShellError {
 /// before Quit, the icon shows No link and the tooltip says why: the Tray app
 /// has no window, and a release build no console.
 ///
-/// `device_app_package` is the Device app package `--device-app-package` names
-/// (`None`: the one next to the executable, if there is one; without a
-/// package no App update is sent).
-///
-/// `os_package` is the TinyThing OS package `--os-package` names (`None`: the
-/// one next to the executable, if there is one; without a package no OS
-/// update is sent).
+/// `packages` are the Device app package and the TinyThing OS package the
+/// command line names (without one: the one next to the executable, if there
+/// is one; without a package no App update or OS update is sent).
 ///
 /// One Tray app runs at a time ([`single_instance`]): when another one runs,
 /// this call does not return. The other one opens its settings window and this
@@ -72,8 +68,7 @@ pub enum ShellError {
 pub fn run(
     device: SocketAddr,
     default_device: SocketAddr,
-    device_app_package: Option<&Path>,
-    os_package: Option<&Path>,
+    packages: &HandCheckPackages,
 ) -> Result<i32, ShellError> {
     let context = tauri::generate_context!();
     let self_updating = tauri_updater::configured(
@@ -81,23 +76,14 @@ pub fn run(
         context.config().plugins.0.contains_key("updater"),
     );
     // Before the plugin ends a second start, which says nothing afterwards.
-    single_instance::warn_when_options_are_ignored(
-        &context.config().identifier,
-        device_app_package,
-        os_package,
-    );
+    single_instance::warn_when_options_are_ignored(&context.config().identifier, packages);
     // The single-instance plugin first: it ends a second start while it is
     // set up, so no other plugin and nothing after it runs then.
     let builder = tauri::Builder::default().plugin(single_instance::plugin());
     let app = tauri_updater::with_plugin(builder, self_updating)
         .plugin(
             tauri_plugin_autostart::Builder::new()
-                .args(commands::autostart_args(
-                    device,
-                    default_device,
-                    device_app_package,
-                    os_package,
-                ))
+                .args(commands::autostart_args(device, default_device, packages))
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
@@ -119,7 +105,7 @@ pub fn run(
     // once the app is built.
     let settings_file = SettingsFile::new(app.path().app_config_dir()?.join("settings.json"));
     let (store, connection) = SettingsStore::open(settings_file, device);
-    let connection = with_bundled(connection, device_app_package, os_package);
+    let connection = with_bundled(connection, packages);
     let state = connection.state();
     let app_update = connection.app_update();
     // Before anything shows: a pending Tray app update installs here, and
@@ -219,16 +205,12 @@ impl FirstSetup {
 /// package it finds ([`bundled_file`]) to a Device that runs another Device
 /// app or an older TinyThing OS; without the one or the other, with a line in
 /// the log.
-fn with_bundled(
-    mut connection: Connection,
-    device_app_package: Option<&Path>,
-    os_package: Option<&Path>,
-) -> Connection {
+fn with_bundled(mut connection: Connection, packages: &HandCheckPackages) -> Connection {
     let executable = std::env::current_exe().ok();
-    if let Some(bundled) = bundled_file::device_app(device_app_package, executable.as_deref()) {
+    if let Some(bundled) = bundled_file::device_app(packages.device_app(), executable.as_deref()) {
         connection = connection.with_device_app(bundled);
     }
-    if let Some(bundled) = bundled_file::os(os_package, executable.as_deref()) {
+    if let Some(bundled) = bundled_file::os(packages.os(), executable.as_deref()) {
         connection = connection.with_os(bundled);
     }
     connection

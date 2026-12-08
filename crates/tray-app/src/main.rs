@@ -65,18 +65,60 @@ struct Args {
     #[arg(long)]
     simulator: bool,
 
+    #[command(flatten)]
+    packages: HandCheckPackages,
+}
+
+// The packages named on the command line for a hand check, instead of the
+// ones next to this program (`bundled_file`). A plain comment: clap would
+// make a doc comment the program's description in `--help`.
+#[cfg(windows)]
+#[derive(Debug, Default, Clone, clap::Args)]
+struct HandCheckPackages {
     /// The Device app package (`app-package pack`) to send to the Device when
     /// the Device runs another Device app, instead of `device-app.ttapp` next
     /// to this program. Without a package there, no App update is sent.
-    #[arg(long, value_name = "PATH")]
-    device_app_package: Option<std::path::PathBuf>,
+    #[arg(long = DEVICE_APP_PACKAGE.trim_start_matches('-'), value_name = "PATH")]
+    device_app: Option<std::path::PathBuf>,
 
     /// The TinyThing OS package (`release-tool`) to send to the Device when
     /// it runs an older TinyThing OS or, for this package, the same version
     /// with another hash, instead of `tinything-os.ttos` next to this
     /// program. Without a package there, no OS update is sent.
-    #[arg(long, value_name = "PATH")]
-    os_package: Option<std::path::PathBuf>,
+    #[arg(long = OS_PACKAGE.trim_start_matches('-'), value_name = "PATH")]
+    os: Option<std::path::PathBuf>,
+}
+
+/// The option that names the Device app package, as a command line spells it.
+#[cfg(windows)]
+const DEVICE_APP_PACKAGE: &str = "--device-app-package";
+
+/// The option that names the TinyThing OS package, as a command line spells it.
+#[cfg(windows)]
+const OS_PACKAGE: &str = "--os-package";
+
+#[cfg(windows)]
+impl HandCheckPackages {
+    /// The Device app package `--device-app-package` names.
+    fn device_app(&self) -> Option<&std::path::Path> {
+        self.device_app.as_deref()
+    }
+
+    /// The TinyThing OS package `--os-package` names.
+    fn os(&self) -> Option<&std::path::Path> {
+        self.os.as_deref()
+    }
+
+    /// The packages that are named, each with the option that names it, in
+    /// the order of the options' help.
+    fn given(&self) -> impl Iterator<Item = (&'static str, &std::path::Path)> {
+        [
+            (DEVICE_APP_PACKAGE, self.device_app()),
+            (OS_PACKAGE, self.os()),
+        ]
+        .into_iter()
+        .filter_map(|(option, package)| Some((option, package?)))
+    }
 }
 
 #[cfg(windows)]
@@ -116,12 +158,7 @@ fn main() -> ExitCode {
     // Logging starts inside `shell::run`, once the app's log folder is known.
     let args = Args::parse();
 
-    match shell::run(
-        args.device(),
-        default_device(),
-        args.device_app_package.as_deref(),
-        args.os_package.as_deref(),
-    ) {
+    match shell::run(args.device(), default_device(), &args.packages) {
         Ok(code) => {
             tracing::info!(code, "Tray app quit");
             u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
@@ -180,15 +217,23 @@ mod tests {
     fn the_simulator_is_kept_in_the_autostart_arguments() {
         // The default is the real Device, so the Simulator has to be spelled out.
         assert_eq!(
-            commands::autostart_args(device(&["--simulator"]), default_device(), None, None),
+            commands::autostart_args(
+                device(&["--simulator"]),
+                default_device(),
+                &HandCheckPackages::default()
+            ),
             ["--device", "127.0.0.1:47800"]
         );
     }
 
-    fn device_app_package(arguments: &[&str]) -> Option<std::path::PathBuf> {
+    fn packages(arguments: &[&str]) -> HandCheckPackages {
         Args::try_parse_from(std::iter::once("tray-app").chain(arguments.iter().copied()))
             .expect("arguments that parse")
-            .device_app_package
+            .packages
+    }
+
+    fn device_app_package(arguments: &[&str]) -> Option<std::path::PathBuf> {
+        packages(arguments).device_app
     }
 
     #[test]
@@ -211,17 +256,14 @@ mod tests {
             commands::autostart_args(
                 default_device(),
                 default_device(),
-                Some(std::path::Path::new("D:/builds/device-app.ttapp")),
-                None
+                &packages(&["--device-app-package", "D:/builds/device-app.ttapp"])
             ),
             ["--device-app-package", r"D:\builds\device-app.ttapp"]
         );
     }
 
     fn os_package(arguments: &[&str]) -> Option<std::path::PathBuf> {
-        Args::try_parse_from(std::iter::once("tray-app").chain(arguments.iter().copied()))
-            .expect("arguments that parse")
-            .os_package
+        packages(arguments).os
     }
 
     #[test]
@@ -244,8 +286,7 @@ mod tests {
             commands::autostart_args(
                 default_device(),
                 default_device(),
-                None,
-                Some(std::path::Path::new("D:/builds/tinything-os.ttos"))
+                &packages(&["--os-package", "D:/builds/tinything-os.ttos"])
             ),
             ["--os-package", r"D:\builds\tinything-os.ttos"]
         );
@@ -255,6 +296,24 @@ mod tests {
     fn the_two_packages_are_named_independently() {
         assert_eq!(device_app_package(&["--os-package", "os.ttos"]), None);
         assert_eq!(os_package(&["--device-app-package", "app.ttapp"]), None);
+    }
+
+    #[test]
+    fn the_given_packages_come_with_the_options_that_name_them() {
+        // What autostart and a second start say is what the command line takes.
+        let arguments = [
+            "--device-app-package",
+            "app.ttapp",
+            "--os-package",
+            "os.ttos",
+        ];
+        let named = packages(&arguments);
+        let given: Vec<String> = named
+            .given()
+            .flat_map(|(option, package)| [option.to_owned(), package.display().to_string()])
+            .collect();
+        assert_eq!(given, arguments);
+        assert_eq!(packages(&[]).given().count(), 0);
     }
 }
 

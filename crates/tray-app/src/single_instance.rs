@@ -12,13 +12,13 @@
 //! after a quit or a kill (the installer of a Tray app update does that) is
 //! the first one.
 
-use std::path::Path;
 use tauri::Wry;
 use tauri::plugin::TauriPlugin;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows_core::HSTRING;
 
+use crate::HandCheckPackages;
 use crate::settings_window;
 
 /// The plugin, to register before every other plugin. A second start makes
@@ -34,17 +34,8 @@ pub fn plugin() -> TauriPlugin<Wry> {
 /// What a second start says on stderr when it was given options the running
 /// Tray app will not use: the hand-check packages (`--device-app-package`,
 /// `--os-package`). `None` when it was given none, as autostart's start is.
-fn ignored_options_notice(
-    device_app_package: Option<&Path>,
-    os_package: Option<&Path>,
-) -> Option<String> {
-    let given: Vec<&str> = [
-        device_app_package.map(|_| "--device-app-package"),
-        os_package.map(|_| "--os-package"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+fn ignored_options_notice(packages: &HandCheckPackages) -> Option<String> {
+    let given: Vec<&str> = packages.given().map(|(option, _)| option).collect();
     if given.is_empty() {
         return None;
     }
@@ -59,12 +50,8 @@ fn ignored_options_notice(
 /// and this start was given the hand-check packages. Call it before the
 /// plugin starts: the second start ends inside the plugin, without a chance to
 /// say anything after. `identifier` is the app's identifier (`tauri.conf.json`).
-pub fn warn_when_options_are_ignored(
-    identifier: &str,
-    device_app_package: Option<&Path>,
-    os_package: Option<&Path>,
-) {
-    if let Some(notice) = ignored_options_notice(device_app_package, os_package)
+pub fn warn_when_options_are_ignored(identifier: &str, packages: &HandCheckPackages) {
+    if let Some(notice) = ignored_options_notice(packages)
         && another_tray_app_runs(identifier)
     {
         eprintln!("{notice}");
@@ -101,13 +88,16 @@ mod tests {
 
     #[test]
     fn a_start_without_the_packages_has_nothing_to_say() {
-        assert_eq!(ignored_options_notice(None, None), None);
+        assert_eq!(ignored_options_notice(&HandCheckPackages::default()), None);
     }
 
     #[test]
     fn a_start_with_a_device_app_package_says_it_is_ignored() {
-        let notice = ignored_options_notice(Some(Path::new("app.ttapp")), None)
-            .expect("a notice for a package");
+        let notice = ignored_options_notice(&HandCheckPackages {
+            device_app: Some("app.ttapp".into()),
+            os: None,
+        })
+        .expect("a notice for a package");
         assert!(notice.contains("already runs"), "{notice}");
         assert!(notice.contains("--device-app-package"), "{notice}");
         assert!(!notice.contains("--os-package"), "{notice}");
@@ -116,17 +106,22 @@ mod tests {
 
     #[test]
     fn a_start_with_an_os_package_says_it_is_ignored() {
-        let notice = ignored_options_notice(None, Some(Path::new("os.ttos")))
-            .expect("a notice for a package");
+        let notice = ignored_options_notice(&HandCheckPackages {
+            device_app: None,
+            os: Some("os.ttos".into()),
+        })
+        .expect("a notice for a package");
         assert!(notice.contains("--os-package"), "{notice}");
         assert!(!notice.contains("--device-app-package"), "{notice}");
     }
 
     #[test]
     fn a_start_with_both_packages_names_both() {
-        let notice =
-            ignored_options_notice(Some(Path::new("app.ttapp")), Some(Path::new("os.ttos")))
-                .expect("a notice for the packages");
+        let notice = ignored_options_notice(&HandCheckPackages {
+            device_app: Some("app.ttapp".into()),
+            os: Some("os.ttos".into()),
+        })
+        .expect("a notice for the packages");
         assert!(
             notice.contains("--device-app-package and --os-package"),
             "{notice}"
