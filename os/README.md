@@ -76,7 +76,7 @@ just build              # first build: many hours; later builds reuse sstate
 just check-no-chromium  # ADR-0007
 ```
 
-The build tree lives in `~/tinything-build`. Disk use before and after each build is appended to `~/tinything-build/build-disk-use.txt`. The image is `~/tinything-build/build/tmp/deploy/images/superbird/tinything-dev-image-superbird-flashthing.zip`.
+The build tree lives in `~/tinything-build`. Disk use before and after each build is appended to `~/tinything-build/build-disk-use.txt`. The image is `~/tinything-build/build/tmp/deploy/images/superbird/tinything-dev-image-superbird-flashthing.zip`. `just build release` builds the release image instead (see "Dev and release images" below).
 
 ## 5. USB mode and attaching the Car Thing to the VM
 
@@ -123,12 +123,35 @@ After the Flash, stop `just usb-follow` (Ctrl+C), detach the Car Thing on the VM
 
 - **USB network:** Windows shows a new network adapter, "UsbNcm Host Device", with Microsoft's own driver and no install. The Device is always `10.42.1.2`; the PC gets one of `10.42.1.3` to `.6` by DHCP. `Resolve-DnsName tinything.local` shows `10.42.1.2`.
 - **Both programs run under systemd:** `ssh tinything 'systemctl status tinything-daemon tinything-app --no-pager'` shows both `active (running)`; `journalctl -u tinything-daemon -u tinything-app -b --no-pager` has their output. `systemctl kill tinything-app` must bring it back within a second or two (`Restart=always`), the same for the daemon. `systemctl kill -s STOP tinything-app` (a hang) must bring it back within about 11 seconds, with "Watchdog timeout" in its journal; the same for the daemon. `systemctl show -p RuntimeWatchdogUSec` says `30s`.
-- **Fonts, keys, App update layout:** `ls /usr/share/tinything/fonts` lists four fonts and two licenses, `ls /usr/share/tinything/update-keys` the dev key. `ls -a /opt/tinything` is empty at first and, once the Device daemon is up, holds `versions`, `staging` and `state` (no `device-app`: the running one is `/usr/lib/tinything/device-app`, `cat /proc/$(systemctl show -p MainPID --value tinything-app)/cmdline` shows it); `journalctl -u tinything-daemon -b --no-pager | grep -i "app update"` shows no "refusing" line.
+- **Fonts, keys, App update layout:** `ls /usr/share/tinything/fonts` lists four fonts and two licenses, `ls /usr/share/tinything/update-keys` the dev key (`dev-device-update.pub`, and `device-update.pub` once the release key is committed). `ls -a /opt/tinything` is empty at first and, once the Device daemon is up, holds `versions`, `staging` and `state` (no `device-app`: the running one is `/usr/lib/tinything/device-app`, `cat /proc/$(systemctl show -p MainPID --value tinything-app)/cmdline` shows it); `journalctl -u tinything-daemon -b --no-pager | grep -i "app update"` shows no "refusing" line.
 - **Listening only on the USB network:** `journalctl -u tinything-daemon -b --no-pager | grep listening` names `uncm0` and port 47800 (the image has no `ss` or `netstat`); from Windows, `Test-NetConnection 10.42.1.2 -Port 47800` succeeds.
 - **No login prompt on the screen:** `systemctl is-enabled getty@tty1 autovt@tty2` says `masked` twice; `serial-getty@ttyAML0` stays.
 - **SSH by key**, from PowerShell: `ssh -i $env:USERPROFILE\.ssh\tinything_ed25519 root@tinything.local`.
 - **No root login without the key:** `ssh -o PubkeyAuthentication=no root@tinything.local` must be refused (`Permission denied (publickey)`).
 - **Boot time to a shell:** the image has no `systemd-analyze`; systemd logs the same figures: `journalctl -b -o short-monotonic --no-pager | grep -E "Startup finished|sshd|Reached target"`.
+- **No LLMNR:** `resolvectl status` shows `-LLMNR` (Global and `uncm0`), and nothing listens on port 5355: `grep -i ":14EB " /proc/net/tcp /proc/net/udp` prints nothing.
+
+## 9. Dev and release images
+
+| | Dev image (`just build`) | Release image (`just build release`) |
+| --- | --- | --- |
+| Recipe | `tinything-dev-image.bb` | `tinything-release-image.bb`; both take everything else from `tinything-image.inc` |
+| Ways in | SSH by key (step 3); adbd on the USB cable, a root shell for whatever is at the other end, without a key (`superbird-usb-gadget-adb`). The DeskThing desktop app, if it runs on the PC, finds it and sets up an `adb reverse` forward (the Device's `127.0.0.1:8891` to the PC's port 8891) | None: no SSH server, no `authorized_keys`, no adbd, and the USB gadget has only the USB network. Root's password is locked in both images, so the serial console takes no login either |
+| Trusts (`/usr/share/tinything/update-keys`) | `dev-device-update.pub` (`keys/dev/`), and `device-update.pub` (the release key) once `keys/release/device-update.pub` is committed | Only `device-update.pub`, the release key from `keys/release/device-update.pub`. The build stops while that file is missing |
+| Build check | | `os/scripts/check-release-rootfs.sh` runs on the root file system and stops the build unless the key folder holds only the release key (never the dev key), no SSH or adbd file is there and LLMNR is off; `sh os/scripts/test-check-release-rootfs.sh` tests it (CI runs it) |
+| Files | `tinything-dev-image-superbird-flashthing.zip`, `tinything-dev-image-superbird.squashfs` | `tinything-release-image-superbird-flashthing.zip`, `tinything-release-image-superbird.squashfs` |
+
+Both builds share the build tree and sstate; only the image tasks differ. Everything else (kernel, systemd units, the Device daemon and Device app, LLMNR off) is the same.
+
+### Switching a Device
+
+A Device on the release image has no shell: what it does shows only in the Tray app (Settings, Diagnostics), and only an update package signed with the release key or a Flash changes it.
+
+- **Dev to release by Flash:** `just build release`, then `just flash release` (step 7). A Flash writes an empty app partition: the built-in Device app runs until the Tray app sends its App update, which must then be signed with the release key.
+- **Dev to release by OS update:** sign the release image with a key the running dev image trusts: `just os-package <boot.vfat> <deploy>/tinything-release-image-superbird.squashfs`, the dev key by default, and send it with the Tray app (`--os-package`, ticket 14). The Device keeps its installed App update (it is checked when it arrives, not at every start). The other Slot keeps the dev image, but U-Boot only goes back to it when the release image fails its trial.
+- **Release to dev:** a release Device takes only packages signed with the release key: Flash the dev image from USB mode (`just flash`), or sign the dev image's OS update package with the release key (`just os-package <boot.vfat> <deploy>/tinything-dev-image-superbird.squashfs <version> <out.ttos> <release .key, outside the repository>`; `just` takes the parameters by position) and send it with the Tray app.
+
+`just os-package` signs with the dev key unless given another key; a release Device refuses such a package with "signing key not trusted" in Settings (`UntrustedKey` in the Device daemon's log).
 
 ## Device binaries
 
@@ -163,7 +186,7 @@ In the image:
 | Device app, the one that runs | `tinything-app.service` runs `/usr/libexec/tinything-app-launcher`, which `exec`s `/opt/tinything/current/device-app` (an installed App update) if that is an executable file, else the built-in copy. `exec` keeps the main PID that `Type=notify` and the watchdog need. The launcher decides at every start, so the Device daemon's switch of the `current` link and a rollback need only a restart of the unit |
 | App updates | `/opt/tinything`, the app partition (192 MB ext4, mounted `rw,noatime,sync` at `/var/lib/bandaid`, bound by `opt-overlay@tinything`). The Device daemon (`--app-dir /opt/tinything`) creates and owns everything in it: `versions/<hash>/`, the `current` and `previous` links, `staging/`, `state`. The image puts nothing there: a drop-in for `opt-overlay@tinything` creates the empty folder first, which stops opt-overlay from seeding it with a copy of the built-in Device app. A Flash writes an empty app partition, so a new image starts without installed App updates. Without the app partition the folder is the read-only `/usr/lib/tinything`: no App updates, the built-in copy runs |
 | Fonts | `/usr/share/tinything/fonts`: `Inter-Regular.ttf`, `Inter-Light.ttf`, `Inter-Bold.ttf`, `NotoSansCJK-Regular.ttc` and both license files, from `crates/device-app/fonts` (recipe `tinything-fonts`). The Device app memory-maps them and does not start without them; they change only with an OS update |
-| Device update keys | `/usr/share/tinything/update-keys/dev-device-update.pub`, the dev key from `keys/dev/` (recipe `tinything-update-keys-dev`, installed by the dev image only). The Device daemon (`--update-keys`) trusts every `*.pub` there, whatever its name, and refuses App and OS updates signed by another key. The dev key's secret half is in the repository: a release image (ticket 15) must not install this recipe and must ship its own key in the same folder |
+| Device update keys | `/usr/share/tinything/update-keys/`: `dev-device-update.pub`, the dev key from `keys/dev/` (recipe `tinything-update-keys-dev`, dev image only), and `device-update.pub`, the release key from `keys/release/` (recipe `tinything-update-keys-release`, the release image's only key). The Device daemon (`--update-keys`) trusts every `*.pub` there, whatever its name, and refuses App and OS updates signed by another key. The dev key's secret half is in the repository, so the release build checks that it is not there (section 9) |
 | Crash reports | `/var/lib/tinything/crashes`, on the data partition (kept across reboots) |
 
 The Device daemon runs with `--app-dir /opt/tinything --builtin-app /usr/lib/tinything/device-app --update-keys /usr/share/tinything/update-keys --app-supervisor systemd --os-updates /var/lib/tinything/os --rebooter systemd`; it restarts the Device app after an App update with `systemctl` (it runs as root, so no polkit rule is needed). Both programs write their Crash reports to `/var/lib/tinything/crashes`.
