@@ -1,5 +1,13 @@
 [Unit]
 Description=Trial guard: 10 minutes after boot, end a TinyThing OS trial that was not Confirmed
+# Started early in sysinit.target, not after it as by default: the guard also
+# covers a boot that stalls before basic.target (a unit that hangs, a
+# sysinit.target that never completes). The service still waits for the boot
+# environment's mount, so a stall before /mnt/uboot-env is mounted (local-fs)
+# stays uncovered; U-Boot's three tries only count boots that end.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Timer]
 # From boot, not from the last run: it fires once per boot. No Persistent=:
@@ -8,4 +16,4 @@ OnBootSec=10min
 AccuracySec=10s
 
 [Install]
-WantedBy=timers.target
+WantedBy=sysinit.target
