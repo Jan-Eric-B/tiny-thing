@@ -26,7 +26,10 @@
 
 pub use ed25519_dalek::{SigningKey, VerifyingKey};
 pub use head::{FormatError, HeadFormat, Kind, ReadError, SignatureError, SignedManifest};
-pub use keys::{KeyError, TrustedKeys, read_signing_key, read_verifying_key, write_key_pair};
+pub use keys::{
+    KeyError, TrustedKeys, read_signing_key, read_signing_key_from, read_verifying_key,
+    write_key_pair,
+};
 pub use package::{Package, PayloadCheck, PayloadError, PayloadReadError};
 pub use stream::{StreamCheck, StreamError};
 

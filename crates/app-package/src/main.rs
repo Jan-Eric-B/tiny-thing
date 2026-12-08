@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! app-package keygen <stem>     writes <stem>.key and <stem>.pub
-//! app-package pack --key <file> --version <v> [--local-protocol <n>] <elf> -o <out>
+//! app-package pack --key <file>|- --version <v> [--local-protocol <n>] <elf> -o <out>
 //! app-package verify --key <file.pub> <package>
 //! ```
 //!
@@ -10,13 +10,17 @@
 //! would: its signature, then its payload's length and hash. The release
 //! workflow runs it with the committed release key, so a release cannot
 //! bundle a package signed with another key.
+//!
+//! `pack --key -` reads the secret key (the text of a `.key` file) from
+//! standard input: the release workflow pipes its secret in, so it never
+//! lands in a file.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use app_package::{
-    AppInfo, MAX_PAYLOAD_LEN, Package, TrustedKeys, Verifier, read_signing_key, read_verifying_key,
-    write_key_pair,
+    AppInfo, MAX_PAYLOAD_LEN, Package, TrustedKeys, Verifier, read_signing_key,
+    read_signing_key_from, read_verifying_key, write_key_pair,
 };
 use clap::{Parser, Subcommand};
 use protocol::SoftwareVersion;
@@ -36,7 +40,8 @@ enum Command {
     Keygen { stem: PathBuf },
     /// Packs a Device app binary into a signed package.
     Pack {
-        /// The secret key file (<name>.key) to sign with.
+        /// The secret key file (<name>.key) to sign with; `-` reads it from
+        /// standard input.
         #[arg(long)]
         key: PathBuf,
         /// The Device app's version, as it reports it: major.minor.patch.
@@ -94,7 +99,12 @@ fn run(command: Command) -> Result<(), String> {
             binary,
             output,
         } => {
-            let key = read_signing_key(&key).map_err(|error| error.to_string())?;
+            let key = if key == Path::new("-") {
+                read_signing_key_from(std::io::stdin().lock(), Path::new("standard input"))
+            } else {
+                read_signing_key(&key)
+            }
+            .map_err(|error| error.to_string())?;
             let payload =
                 std::fs::read(&binary).map_err(|error| format!("{}: {error}", binary.display()))?;
             if !payload.starts_with(b"\x7fELF") {

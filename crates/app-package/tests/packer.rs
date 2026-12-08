@@ -4,8 +4,9 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use app_package::{Package, TrustedKeys, Verifier};
 use protocol::SoftwareVersion;
@@ -182,4 +183,78 @@ fn verify_fails_without_the_key_file() {
         String::from_utf8_lossy(&verify.stderr).contains("missing.pub"),
         "{verify:?}"
     );
+}
+
+/// Runs the packer with `stdin` as its standard input.
+fn packer_with_stdin(args: &[&str], dir: &Path, stdin: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_app-package"))
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// The release workflow pipes the secret key in, so it never lands in a file.
+#[test]
+fn pack_reads_the_secret_key_from_standard_input_with_key_dash() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("device-app"), b"\x7fELF stand-in").unwrap();
+    assert!(packer(&["keygen", "release"], dir.path()).status.success());
+    let key = fs::read(dir.path().join("release.key")).unwrap();
+    fs::remove_file(dir.path().join("release.key")).unwrap();
+
+    let pack = packer_with_stdin(
+        &[
+            "pack",
+            "--key",
+            "-",
+            "--version",
+            "0.3.0",
+            "device-app",
+            "-o",
+            "device-app.ttapp",
+        ],
+        dir.path(),
+        &key,
+    );
+    assert!(pack.status.success(), "{pack:?}");
+
+    let verify = packer(
+        &["verify", "--key", "release.pub", "device-app.ttapp"],
+        dir.path(),
+    );
+    assert!(verify.status.success(), "{verify:?}");
+}
+
+#[test]
+fn pack_refuses_standard_input_that_is_not_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("device-app"), b"\x7fELF stand-in").unwrap();
+
+    let pack = packer_with_stdin(
+        &[
+            "pack",
+            "--key",
+            "-",
+            "--version",
+            "0.3.0",
+            "device-app",
+            "-o",
+            "device-app.ttapp",
+        ],
+        dir.path(),
+        b"",
+    );
+
+    assert!(!pack.status.success(), "{pack:?}");
+    assert!(
+        String::from_utf8_lossy(&pack.stderr).contains("standard input"),
+        "{pack:?}"
+    );
+    assert!(!dir.path().join("device-app.ttapp").exists());
 }

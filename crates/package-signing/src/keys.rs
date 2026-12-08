@@ -10,7 +10,7 @@
 //! with nothing trusted every package is refused.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -90,7 +90,22 @@ impl KeyError {
 
 /// Reads the secret half of a key pair (`<name>.key`).
 pub fn read_signing_key(path: &Path) -> Result<SigningKey, KeyError> {
-    Ok(SigningKey::from_bytes(&read_key_bytes(path)?))
+    let file = fs::File::open(path).map_err(|source| KeyError::io(path, source))?;
+    read_signing_key_from(file, path)
+}
+
+/// Reads the secret half of a key pair from `reader` (the text of a
+/// `<name>.key` file), naming it `name` in errors: a key piped in, which
+/// never lands in a file.
+pub fn read_signing_key_from(mut reader: impl Read, name: &Path) -> Result<SigningKey, KeyError> {
+    let mut text = String::new();
+    reader
+        .read_to_string(&mut text)
+        .map_err(|source| KeyError::io(name, source))?;
+    let bytes = decode_hex(text.trim()).ok_or_else(|| KeyError::Invalid {
+        path: name.to_path_buf(),
+    })?;
+    Ok(SigningKey::from_bytes(&bytes))
 }
 
 /// Reads the public half of a key pair (`<name>.pub`).

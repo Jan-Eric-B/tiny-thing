@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 pub use package_signing::{
     DEV_PUBLIC_KEY, FormatError, KeyError, PayloadReadError, ReadError as PackageError,
     SignatureError, SigningKey, StreamError, TrustedKeys, VerifyingKey, read_signing_key,
-    read_verifying_key, write_key_pair,
+    read_signing_key_from, read_verifying_key, write_key_pair,
 };
 
 /// The version of the package layout, the last byte of [`MAGIC`].

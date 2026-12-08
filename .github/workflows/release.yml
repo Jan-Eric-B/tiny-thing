@@ -143,7 +143,9 @@ jobs:
           npm ci
           npm run build
       - run: npm install -g @tauri-apps/cli@2.12.6
-      - run: cargo build --release --locked -p release-tool
+      # Built here, with no secret in the environment; the steps that have a
+      # secret only run them.
+      - run: cargo build --release --locked -p release-tool -p app-package
       # The Tauri CLI only warns when TAURI_SIGNING_PRIVATE_KEY is not the pair
       # of the configured pubkey, and would make a release whose signature no
       # installed Tray app accepts. So sign a scratch file with the secret and
@@ -168,7 +170,9 @@ jobs:
           name: device-app-binary
           path: target/device-app-binary
       # The package tauri.release.conf.json bundles as device-app.ttapp next
-      # to tray-app.exe. The secret key exists only for this step.
+      # to tray-app.exe. The secret key exists only in this step's
+      # environment and reaches the packer through a pipe (printf is a bash
+      # builtin, so it is on no command line), never in a file.
       - name: Sign the Device app package
         env:
           DEVICE_UPDATE_KEY: ${{ secrets.DEVICE_UPDATE_KEY }}
@@ -178,24 +182,28 @@ jobs:
             echo "::error::The secret DEVICE_UPDATE_KEY of the environment release is not set"
             exit 1
           fi
-          key=target/signing/device-update.key
-          trap 'rm -rf target/signing' EXIT
-          mkdir -p target/signing target/release-bundle
-          printf '%s\n' "$DEVICE_UPDATE_KEY" > "$key"
-          cargo run --release --locked -p app-package -- pack \
-            --key "$key" --version "$VERSION" \
+          mkdir -p target/release-bundle
+          printf '%s\n' "$DEVICE_UPDATE_KEY" | target/release/app-package pack \
+            --key - --version "$VERSION" \
             target/device-app-binary/device-app -o target/release-bundle/device-app.ttapp
       # Release images trust only this key: a package signed with another one
       # would be refused by every Device.
       - name: Check the package against keys/release/device-update.pub
-        run: cargo run --release --locked -p app-package -- verify --key keys/release/device-update.pub target/release-bundle/device-app.ttapp
+        run: target/release/app-package verify --key keys/release/device-update.pub target/release-bundle/device-app.ttapp
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: device-app.ttapp
           path: target/release-bundle/device-app.ttapp
           if-no-files-found: error
       # Builds the NSIS installer and its updater signature, and on a tag
-      # makes the draft release with them and latest.json.
+      # makes the draft release with them and latest.json. The Tauri CLI reads
+      # the Tray updater key from the environment only, and tauri-action runs
+      # the whole build in this one step, so the key and its password are in
+      # the environment of everything that build runs (the build scripts and
+      # proc macros of every crate, npm scripts), not only of the signing.
+      # Accepted: those dependencies are locked (Cargo.lock,
+      # package-lock.json), and signing apart from the build would mean
+      # doing tauri-action's build, upload and latest.json by hand.
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
