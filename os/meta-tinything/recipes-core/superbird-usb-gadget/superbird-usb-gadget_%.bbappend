@@ -39,12 +39,27 @@ do_install[postfuncs] += "tinything_pin_usb_address"
 # password or key, for whatever is at the other end of the USB cable. Here the
 # adbd parts move to ${PN}-adb, which only the dev image installs, and the
 # script composes the ADB function only when adbd is installed and switched
-# on (/etc/usb-debugging-enabled); without it, the script binds the gadget
-# itself, with the USB network alone (ticket 15).
+# on; without it, the script binds the gadget itself, with the USB network
+# alone (ticket 15).
+#
+# The switch is the file /var/lib/tinything/usb-debugging-enabled on the data
+# partition, per Device and kept across OS updates: the root file system is
+# read-only, so meta-superbird's /etc/usb-debugging-enabled could not be
+# removed on the Device, and adbd would always be on. No image ships the
+# file, so adbd is off until it is switched on (os/README.md).
+FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
+SRC_URI += "file://adbd-tinything.conf"
+
+do_install:append() {
+    rm ${D}${sysconfdir}/usb-debugging-enabled
+    install -m 0644 ${UNPACKDIR}/adbd-tinything.conf \
+        ${D}${systemd_system_unitdir}/android-tools-adbd.service.d/tinything.conf
+}
+
 PACKAGES =+ "${PN}-adb"
 FILES:${PN}-adb = " \
     ${systemd_system_unitdir}/android-tools-adbd.service.d/superbird.conf \
-    ${sysconfdir}/usb-debugging-enabled \
+    ${systemd_system_unitdir}/android-tools-adbd.service.d/tinything.conf \
     ${bindir}/getprop \
     ${bindir}/wm \
     ${bindir}/dumpsys \
@@ -67,7 +82,7 @@ python tinything_adb_only_with_adbd() {
 
     replace('mkdir -p "$CFG/functions/ffs.adb"', [
         '# TinyThing: the ADB function only with adbd installed and switched on.',
-        'if [[ -x /usr/bin/adbd && -e /etc/usb-debugging-enabled ]]; then ADB=yes; else ADB=no; fi',
+        'if [[ -x /usr/bin/adbd && -e /var/lib/tinything/usb-debugging-enabled ]]; then ADB=yes; else ADB=no; fi',
         'if [[ $ADB == yes ]]; then',
         'mkdir -p "$CFG/functions/ffs.adb"',
     ])

@@ -1,14 +1,16 @@
 SUMMARY = "TinyThing OS dev image"
 DESCRIPTION = "Mainline kernel, systemd, USB network (CDC-NCM) at 10.42.1.2, \
-SSH by key, adbd on USB, and the Device daemon and Device app started by \
+SSH by key, adbd on USB (off until switched on), and the Device daemon and Device app started by \
 systemd. App updates and OS updates are accepted when signed with the dev key. \
 No browser, no compositor, no Bluetooth, no audio."
 
 require tinything-image.inc
 
 # Root's password stays locked (see tinything-image.inc): the ways in are the
-# key from tinything-root-ssh and adbd (superbird-usb-gadget-adb), which
-# lets in whatever is at the other end of the USB cable.
+# key from tinything-root-ssh and, once switched on per Device, adbd
+# (superbird-usb-gadget-adb), which lets in whatever is at the other end of
+# the USB cable. adbd is off until /var/lib/tinything/usb-debugging-enabled
+# exists (os/README.md section 9).
 IMAGE_FEATURES += " \
     ssh-server-openssh \
     allow-root-login \
