@@ -2,7 +2,7 @@
 //! commands. Pure, so they are tested without a window.
 
 use crate::guidance_words::{GuidanceView, not_seen_hint};
-use crate::update_words::{app_update_line, os_update_line};
+use crate::update_words::{app_update_line, os_update_line, os_version_line};
 use protocol::{BrightnessError, MinutesError};
 use serde::{Deserialize, Serialize};
 use tray_core::app_update::AppUpdateProgress;
@@ -63,6 +63,7 @@ impl From<ConnectionState> for ConnectionView {
 pub struct DeviceInfoView {
     pub daemon_version: Option<String>,
     pub app_version: Option<String>,
+    /// The TinyThing OS version and the kind of image ("0.2.0, dev image").
     pub os_version: Option<String>,
     /// The Slot the Device booted from.
     pub slot: Option<String>,
@@ -97,7 +98,7 @@ impl From<&DeviceInfo> for DeviceInfoView {
         Self {
             daemon_version: Some(info.daemon_version.to_string()),
             app_version: info.status.app_version.map(|version| version.to_string()),
-            os_version: info.status.update.os.map(|os| os.version.to_string()),
+            os_version: info.status.update.os.map(os_version_line),
             slot: info.status.update.slot.map(|slot| slot.to_string()),
             app_update: None,
             os_update: None,
@@ -457,6 +458,7 @@ mod tests {
                     os: Some(protocol::OsIdentity {
                         version: SoftwareVersion::new(0, 1, 5),
                         sha256: None,
+                        image: protocol::ImageKind::Dev,
                     }),
                     slot: Some(Slot::B),
                     ..protocol::UpdateStatus::default()
@@ -473,7 +475,10 @@ mod tests {
         assert_eq!(status.connection, ConnectionView::Connected);
         assert_eq!(status.device.daemon_version.as_deref(), Some("0.3.1"));
         assert_eq!(status.device.app_version.as_deref(), Some("0.3.2"));
-        assert_eq!(status.device.os_version.as_deref(), Some("0.1.5"));
+        assert_eq!(
+            status.device.os_version.as_deref(),
+            Some("0.1.5, dev image")
+        );
         assert_eq!(status.device.slot.as_deref(), Some("B"));
         assert_eq!(status.device.app_update, None);
     }

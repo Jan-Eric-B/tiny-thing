@@ -230,6 +230,49 @@ pub struct OsIdentity {
     /// Slot, as its head states it, kept by the Device daemon when it
     /// installed it; `None` for a Slot written by a Flash.
     pub sha256: Option<Sha256Hash>,
+    /// Whether it is a dev or a release image, as its os-release states it
+    /// (`VARIANT_ID`). A release Tray app updates only a release image's OS
+    /// (ADR-0012).
+    pub image: ImageKind,
+}
+
+/// Which kind of TinyThing OS image a Device runs. Travels as a one-byte
+/// code, so a kind added by a newer Device daemon still reads, as
+/// [`Unknown`](Self::Unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "u8", into = "u8")]
+pub enum ImageKind {
+    /// The image does not say (its os-release has no `VARIANT_ID`): an image
+    /// built before the kind was stated.
+    NotStated,
+    /// The release image: no way in, only release-signed updates.
+    Release,
+    /// The dev image: SSH, adbd, and dev-signed updates too.
+    Dev,
+    /// A code this side does not know, from a newer Device daemon.
+    Unknown(u8),
+}
+
+impl From<u8> for ImageKind {
+    fn from(code: u8) -> Self {
+        match code {
+            0 => Self::NotStated,
+            1 => Self::Release,
+            2 => Self::Dev,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+impl From<ImageKind> for u8 {
+    fn from(kind: ImageKind) -> Self {
+        match kind {
+            ImageKind::NotStated => 0,
+            ImageKind::Release => 1,
+            ImageKind::Dev => 2,
+            ImageKind::Unknown(code) => code,
+        }
+    }
 }
 
 /// One of the two places on the Device that each hold a complete TinyThing OS.

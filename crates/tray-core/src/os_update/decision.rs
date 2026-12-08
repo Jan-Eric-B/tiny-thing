@@ -154,6 +154,7 @@ mod tests {
             os: Some(OsIdentity {
                 version,
                 sha256: Some(Sha256Hash([hash; 32])),
+                image: protocol::ImageKind::Dev,
             }),
             ..UpdateStatus::default()
         }
@@ -205,6 +206,7 @@ mod tests {
             os: Some(OsIdentity {
                 version: OLD,
                 sha256: None,
+                image: protocol::ImageKind::Dev,
             }),
             ..UpdateStatus::default()
         };

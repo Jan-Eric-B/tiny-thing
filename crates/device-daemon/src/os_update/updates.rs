@@ -34,7 +34,8 @@ pub struct OsUpdateConfig {
     /// Reboots the Device once it has switched Slots.
     pub rebooter: Arc<dyn Rebooter>,
     /// The booted TinyThing OS's os-release file (`/etc/os-release` on the
-    /// Device): its `VERSION_ID` is the OS version the status reports.
+    /// Device): its `VERSION_ID` is the OS version the status reports, its
+    /// `VARIANT_ID` the image kind.
     pub os_release: PathBuf,
 }
 

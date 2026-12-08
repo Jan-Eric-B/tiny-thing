@@ -130,12 +130,12 @@ impl Runner {
                 boot: slots.capacity(SlotPart::Boot, inactive)?,
                 root: slots.capacity(SlotPart::Root, inactive)?,
             };
-            let version = os_release::version(&updates.inner.os_release);
-            Ok::<_, io::Error>((booted, sizes, version))
+            let release = os_release::read(&updates.inner.os_release);
+            Ok::<_, io::Error>((booted, sizes, release))
         })
         .await
         .and_then(|found| found);
-        let (booted, sizes, version) = match found {
+        let (booted, sizes, release) = match found {
             Ok(found) => found,
             Err(error) => {
                 tracing::error!(%error, "cannot tell the Slots apart");
@@ -154,9 +154,10 @@ impl Runner {
         })
         .await;
         tracing::info!(slot = %booted.slot(), boot = ?decided.boot, history = ?decided.history, "OS updates ready");
-        let os = version.map(|version| OsIdentity {
-            version,
+        let os = release.map(|release| OsIdentity {
+            version: release.version,
             sha256: decided.os_sha256,
+            image: release.image,
         });
         self.updates.set_status(|status| {
             status.slot = Some(booted.slot());

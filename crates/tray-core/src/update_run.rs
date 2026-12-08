@@ -439,6 +439,7 @@ mod tests {
             os: Some(OsIdentity {
                 version: OLD,
                 sha256: Some(app(OLD, 1).sha256),
+                image: protocol::ImageKind::Dev,
             }),
             ..app_fixtures::running(OLD, 1)
         }

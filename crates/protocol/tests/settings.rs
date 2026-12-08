@@ -170,6 +170,7 @@ async fn device_status_survives_the_trip_with_every_field_known_or_not() {
             os: Some(OsIdentity {
                 version: SoftwareVersion::new(1, 2, 3),
                 sha256: None,
+                image: protocol::ImageKind::Dev,
             }),
             slot: Some(Slot::B),
             ..UpdateStatus::default()

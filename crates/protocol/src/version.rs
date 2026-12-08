@@ -34,7 +34,9 @@ pub struct ProtocolVersion(pub u16);
 ///    checked); the update status counts the Begins the Device daemon has
 ///    handled, so a Tray app tells the answer to its Begin from an older
 ///    status.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(12);
+/// 13: the update status's TinyThing OS states whether it is a dev or a
+///    release image (ADR-0012).
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(13);
 
 impl fmt::Display for ProtocolVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

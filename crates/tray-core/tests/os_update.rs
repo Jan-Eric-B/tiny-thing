@@ -77,6 +77,7 @@ fn booted(version: SoftwareVersion, hash: u8) -> UpdateStatus {
         os: Some(OsIdentity {
             version,
             sha256: Some(Sha256Hash([hash; 32])),
+            image: protocol::ImageKind::Dev,
         }),
         ..UpdateStatus::default()
     }
@@ -88,6 +89,7 @@ fn running_os(identity: PackageIdentity) -> UpdateStatus {
         os: Some(OsIdentity {
             version: identity.version,
             sha256: Some(identity.sha256),
+            image: protocol::ImageKind::Dev,
         }),
         ..UpdateStatus::default()
     }

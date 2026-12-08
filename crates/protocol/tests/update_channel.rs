@@ -8,7 +8,7 @@
 
 use protocol::{
     AppUpdateState, DeviceMessage, DeviceUpdateMessage, Exchanged, FallbackReason, Handshake,
-    HandshakeError, MAX_PACKAGE_HEAD, MAX_UPDATE_CHUNK, MessageReader, MessageWriter,
+    HandshakeError, ImageKind, MAX_PACKAGE_HEAD, MAX_UPDATE_CHUNK, MessageReader, MessageWriter,
     MismatchedPeer, OsIdentity, OsUpdateState, PROTOCOL_VERSION, PackageHead, PackageIdentity,
     ProtocolVersion, RefusedReason, RollbackReason, Sha256Hash, Slot, SoftwareVersion, TrayMessage,
     TrayUpdateMessage, UPDATE_CHANNEL_VERSION, UpdateChannelVersion, UpdateChunk, UpdatePart,
@@ -132,9 +132,10 @@ fn the_device_daemons_update_channel_messages_are_frozen() {
     expected.extend(0..32);
     // app_update: Receiving.
     expected.push(1);
-    // os: Some, version 2.0.1, hash Some.
+    // os: Some, version 2.0.1, hash Some, a dev image (code 2).
     expected.extend([1, 2, 0, 1, 1]);
     expected.extend([0x22; 32]);
+    expected.push(2);
     // slot: Some(B); os_update: Trial of 2.0.1 with its hash.
     expected.extend([1, 1, 3, 2, 0, 1]);
     expected.extend([0x22; 32]);
@@ -150,6 +151,7 @@ fn the_device_daemons_update_channel_messages_are_frozen() {
             os: Some(OsIdentity {
                 version: SoftwareVersion::new(2, 0, 1),
                 sha256: Some(Sha256Hash([0x22; 32])),
+                image: ImageKind::Dev,
             }),
             slot: Some(Slot::B),
             os_update: OsUpdateState::Trial {
@@ -188,9 +190,10 @@ fn a_flashed_os_has_no_package_hash() {
     let flashed = OsIdentity {
         version: SoftwareVersion::new(1, 0, 0),
         sha256: None,
+        image: ImageKind::Release,
     };
 
-    assert_eq!(bytes(&flashed), [1, 0, 0, 0]);
+    assert_eq!(bytes(&flashed), [1, 0, 0, 0, 1]);
     assert_eq!(bytes(&Slot::A), [0]);
 }
 
@@ -311,6 +314,38 @@ fn every_reason_keeps_its_code() {
     for (reason, code) in fell_back {
         assert_eq!(bytes(&reason), [code], "{reason:?}");
     }
+}
+
+#[test]
+fn every_image_kind_keeps_its_code() {
+    let kinds = [
+        (ImageKind::NotStated, 0),
+        (ImageKind::Release, 1),
+        (ImageKind::Dev, 2),
+    ];
+    for (kind, code) in kinds {
+        assert_eq!(bytes(&kind), [code], "{kind:?}");
+        assert_eq!(postcard::from_bytes::<ImageKind>(&[code]).unwrap(), kind);
+    }
+}
+
+#[test]
+fn an_image_kind_from_a_newer_device_is_read_as_unknown() {
+    // os: Some, version 0.3.0, no hash, image kind 9: a kind added later
+    // still reads, and the rest of the status after it too.
+    let raw = [0, 0, 1, 0, 3, 0, 0, 9, 1, 0, 0, 7];
+    let status: UpdateStatus = postcard::from_bytes(&raw).unwrap();
+    assert_eq!(
+        status.os,
+        Some(OsIdentity {
+            version: SoftwareVersion::new(0, 3, 0),
+            sha256: None,
+            image: ImageKind::Unknown(9),
+        })
+    );
+    assert_eq!(status.slot, Some(Slot::A));
+    assert_eq!(status.begins, 7);
+    assert_eq!(bytes(&ImageKind::Unknown(9)), [9]);
 }
 
 #[test]

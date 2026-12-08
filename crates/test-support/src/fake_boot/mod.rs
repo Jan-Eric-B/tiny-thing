@@ -60,6 +60,9 @@ struct State {
     /// The TinyThing OS version in each Slot (A, B), which os-release
     /// states once it booted.
     versions: [String; 2],
+    /// The image kind (`VARIANT_ID`) os-release states in each Slot once it
+    /// booted; `None`: no `VARIANT_ID` line.
+    variants: [Option<String>; 2],
     /// How many writes through [`BootEnv::write`] changed the boot
     /// environment.
     writes: usize,
@@ -90,6 +93,7 @@ impl FakeBoot {
                 env: Some(uboot::default_env()),
                 booted: Slot::A,
                 versions: [FLASHED_VERSION.to_owned(), FLASHED_VERSION.to_owned()],
+                variants: [None, None],
                 writes: 0,
                 failing_writes: 0,
                 attempts: 0,
@@ -135,6 +139,13 @@ impl FakeBoot {
     /// states it once `slot` boots.
     pub fn set_os_version(&self, slot: Slot, version: &str) {
         self.state().versions[slot_index(slot)] = version.to_owned();
+    }
+
+    /// The image kind of the TinyThing OS in `slot` is `variant` from now on:
+    /// its os-release states it as `VARIANT_ID` once `slot` boots, or states
+    /// none for `None`.
+    pub fn set_os_variant(&self, slot: Slot, variant: Option<&str>) {
+        self.state().variants[slot_index(slot)] = variant.map(str::to_owned);
     }
 
     /// Holds every read of the boot environment until the returned guard is
@@ -227,14 +238,14 @@ impl FakeBoot {
         .unwrap();
         let root = self.partition(SlotPart::Root, slot);
         std::fs::write(self.root_record_path(), root.to_string_lossy().as_bytes()).unwrap();
-        std::fs::write(
-            self.os_release_path(),
-            format!(
-                "ID=tinything\nVERSION_ID=\"{}\"\n",
-                state.versions[slot_index(slot)]
-            ),
-        )
-        .unwrap();
+        let mut os_release = format!(
+            "ID=tinything\nVERSION_ID=\"{}\"\n",
+            state.versions[slot_index(slot)]
+        );
+        if let Some(variant) = &state.variants[slot_index(slot)] {
+            os_release.push_str(&format!("VARIANT_ID={variant}\n"));
+        }
+        std::fs::write(self.os_release_path(), os_release).unwrap();
         slot
     }
 

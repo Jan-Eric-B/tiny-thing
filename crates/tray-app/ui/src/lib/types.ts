@@ -7,6 +7,7 @@ export type Connection = 'noLink' | 'link' | 'connected';
 export interface DeviceInfo {
   daemonVersion: string | null;
   appVersion: string | null;
+  /** The TinyThing OS version and the kind of image ("0.2.0, dev image"). */
   osVersion: string | null;
   /** The Slot the Device booted from. */
   slot: string | null;

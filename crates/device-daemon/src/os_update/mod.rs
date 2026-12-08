@@ -61,8 +61,8 @@
 //!    environment (up to `FW_TIMEOUT`); the Device daemon's thread reads the
 //!    history the gate publishes.
 //!
-//! The status's `os` (the version os-release states, and the package
-//! `tt_os_<booted>` names) is published together with the `os_update` the
+//! The status's `os` (the version and image kind os-release states, and
+//! the package `tt_os_<booted>` names) is published together with the `os_update` the
 //! start decided, never before it: a Tray app sends nothing while `os` is
 //! unknown, and would take an Idle shown with it for a Device with no update
 //! under way. A Begin sent before that is refused as busy, and the Tray app

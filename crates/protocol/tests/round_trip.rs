@@ -246,6 +246,7 @@ fn device_message_samples() -> Vec<DeviceMessage> {
         os: Some(OsIdentity {
             version: SoftwareVersion::new(1, 2, 3),
             sha256: Some(Sha256Hash([0x3C; 32])),
+            image: protocol::ImageKind::Release,
         }),
         slot: Some(Slot::B),
         begins: 70_000,
@@ -305,6 +306,7 @@ fn device_message_samples() -> Vec<DeviceMessage> {
             os: Some(OsIdentity {
                 version: SoftwareVersion::new(1, 0, 0),
                 sha256: None,
+                image: protocol::ImageKind::NotStated,
             }),
             ..known
         }));

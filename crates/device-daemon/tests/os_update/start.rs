@@ -7,8 +7,8 @@
 use super::busy::{NEW_APP, NEW_APP_VERSION, send_app};
 use super::*;
 use protocol::{
-    AppUpdateState, ArtworkId, DeviceStatus, FallbackReason, NowPlaying, OsIdentity, PlaybackState,
-    RefusedReason,
+    AppUpdateState, ArtworkId, DeviceStatus, FallbackReason, ImageKind, NowPlaying, OsIdentity,
+    PlaybackState, RefusedReason,
 };
 use test_support::{FLASHED_VERSION, StandIn, keep_clock_still};
 
@@ -26,6 +26,7 @@ fn flashed_os() -> Option<OsIdentity> {
     Some(OsIdentity {
         version: FLASHED_VERSION.parse().unwrap(),
         sha256: None,
+        image: ImageKind::NotStated,
     })
 }
 
@@ -82,6 +83,7 @@ async fn a_reset_into_the_new_slot_puts_its_trial_back_once_it_reads_back_as_the
         Some(OsIdentity {
             version: NEW_OS,
             sha256: Some(os.sha256),
+            image: ImageKind::NotStated,
         })
     );
     let env = daemon.boot().env().unwrap();
@@ -285,8 +287,39 @@ async fn the_first_status_naming_the_os_after_a_reboot_shows_its_trial() {
         Some(OsIdentity {
             version: NEW_OS,
             sha256: Some(os.sha256),
+            image: ImageKind::NotStated,
         })
     );
+}
+
+/// The status names the image kind the booted Slot's os-release states in
+/// `VARIANT_ID`; an os-release without one, or with a kind this Device daemon
+/// does not know, states none.
+#[tokio::test(start_paused = true)]
+async fn the_status_names_the_image_kind_the_booted_os_release_states() {
+    let _still = keep_clock_still();
+    let mut daemon = daemon_on_slot_a().await;
+    let image = |status: UpdateStatus| status.os.map(|os| os.image);
+    assert_eq!(
+        image(status_now(daemon.tray_address()).await),
+        Some(ImageKind::NotStated)
+    );
+
+    for (variant, kind) in [
+        (Some("dev"), ImageKind::Dev),
+        (Some("release"), ImageKind::Release),
+        (Some("beta"), ImageKind::NotStated),
+        (None, ImageKind::NotStated),
+    ] {
+        daemon.boot().set_os_variant(Slot::A, variant);
+        assert_eq!(daemon.reboot().await, Slot::A);
+
+        assert_eq!(
+            image(status_now(daemon.tray_address()).await),
+            Some(kind),
+            "{variant:?}"
+        );
+    }
 }
 
 /// A Tray app at the Device daemon's protocol version: a session.

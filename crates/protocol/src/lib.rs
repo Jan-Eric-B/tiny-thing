@@ -62,7 +62,7 @@ pub use settings::{
 };
 pub use status::DeviceStatus;
 pub use update_channel::{
-    AppUpdateState, DeviceUpdateMessage, FIRST_WITH_UPDATE_CHANNEL, FallbackReason,
+    AppUpdateState, DeviceUpdateMessage, FIRST_WITH_UPDATE_CHANNEL, FallbackReason, ImageKind,
     MAX_PACKAGE_HEAD, MAX_UPDATE_CHUNK, OsIdentity, OsUpdateState, PackageHead, PackageIdentity,
     RefusedReason, RollbackReason, Sha256Hash, Slot, TooLong, TrayUpdateMessage,
     UPDATE_CHANNEL_VERSION, UpdateChannelVersion, UpdateChunk, UpdatePart, UpdateStatus,

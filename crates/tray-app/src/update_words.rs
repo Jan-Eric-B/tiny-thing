@@ -1,10 +1,26 @@
 //! The words of the Device info lines about Device updates: a failed App
 //! update or OS update says which version failed and why, and which version
-//! the Device kept. Pure, so it is tested without a window.
+//! the Device kept; the TinyThing OS version says which kind of image it is.
+//! Pure, so it is tested without a window.
 
-use protocol::{FallbackReason, RefusedReason, RollbackReason, SoftwareVersion};
+use protocol::{
+    FallbackReason, ImageKind, OsIdentity, RefusedReason, RollbackReason, SoftwareVersion,
+};
 use tray_core::app_update::{AppUpdateProgress, UpdateFailure};
 use tray_core::os_update::{OsUpdateFailure, OsUpdateProgress};
+
+/// The Device info's TinyThing OS version: the version, then the kind of
+/// image ("0.2.0, dev image"); only the version for an image that does not
+/// state its kind.
+pub fn os_version_line(os: OsIdentity) -> String {
+    let version = os.version;
+    match os.image {
+        ImageKind::Release => format!("{version}, release image"),
+        ImageKind::Dev => format!("{version}, dev image"),
+        ImageKind::NotStated => version.to_string(),
+        ImageKind::Unknown(_) => format!("{version}, unknown kind of image"),
+    }
+}
 
 /// The Device info line about the App update `progress`: only a failed one
 /// has something to say: which version failed and why, and which version the
@@ -131,6 +147,32 @@ mod tests {
             kept,
             reason,
         }
+    }
+
+    fn os(image: ImageKind) -> OsIdentity {
+        OsIdentity {
+            version: SoftwareVersion::new(0, 2, 0),
+            sha256: None,
+            image,
+        }
+    }
+
+    #[test]
+    fn the_tinything_os_version_says_which_kind_of_image_it_is() {
+        assert_eq!(os_version_line(os(ImageKind::Dev)), "0.2.0, dev image");
+        assert_eq!(
+            os_version_line(os(ImageKind::Release)),
+            "0.2.0, release image"
+        );
+        assert_eq!(
+            os_version_line(os(ImageKind::Unknown(7))),
+            "0.2.0, unknown kind of image"
+        );
+    }
+
+    #[test]
+    fn an_image_that_does_not_state_its_kind_shows_only_the_version() {
+        assert_eq!(os_version_line(os(ImageKind::NotStated)), "0.2.0");
     }
 
     #[test]

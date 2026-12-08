@@ -6,7 +6,7 @@ use super::busy::{NEW_APP, NEW_APP_VERSION, identity_of_app, send_app};
 use super::*;
 use device_daemon::DEVICE_DAEMON_VERSION;
 use protocol::local::{LOCAL_PROTOCOL_VERSION, LocalProtocolVersion};
-use protocol::{AppUpdateState, FallbackReason, OsIdentity, RefusedReason};
+use protocol::{AppUpdateState, FallbackReason, ImageKind, OsIdentity, RefusedReason};
 use test_support::{BUILTIN_APP, FLASHED_VERSION, StandIn, keep_clock_still};
 
 #[tokio::test(start_paused = true)]
@@ -25,6 +25,7 @@ async fn a_good_os_is_confirmed_30_seconds_after_its_device_app_drew() {
         Some(OsIdentity {
             version: NEW_OS,
             sha256: Some(os.sha256),
+            image: ImageKind::NotStated,
         })
     );
     seconds_pass(29).await;
@@ -116,6 +117,7 @@ async fn a_crashing_device_app_gives_the_slot_up_and_its_package_is_never_taken_
         Some(OsIdentity {
             version: FLASHED_VERSION.parse().unwrap(),
             sha256: None,
+            image: ImageKind::NotStated,
         })
     );
     assert!(!daemon.boot().env().unwrap().contains_key("tt_trial"));

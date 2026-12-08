@@ -318,6 +318,7 @@ mod tests {
             os: Some(OsIdentity {
                 version,
                 sha256: Some(sha256),
+                image: protocol::ImageKind::Dev,
             }),
             os_update,
             ..UpdateStatus::default()
