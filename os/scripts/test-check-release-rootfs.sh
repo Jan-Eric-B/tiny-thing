@@ -26,6 +26,16 @@ good_rootfs() {
     cp "$work/release.pub" "$root/usr/share/tinything/update-keys/device-update.pub"
     printf '[Resolve]\n#LLMNR=yes\n#MulticastDNS=yes\n' > "$root/etc/systemd/resolved.conf"
     printf '[Resolve]\nLLMNR=no\n' > "$root/usr/lib/systemd/resolved.conf.d/50-tinything.conf"
+    os_release 'ID=tinything\nVERSION_ID="0.1.0"\nVARIANT="Release image"\nVARIANT_ID=release\n'
+}
+
+# os_release <printf format>: the root file system's os-release, in /usr/lib
+# with /etc/os-release linking to it, as Yocto installs it.
+os_release() {
+    # shellcheck disable=SC2059
+    printf "$1" > "$root/usr/lib/os-release"
+    rm -f "$root/etc/os-release"
+    ln -s ../usr/lib/os-release "$root/etc/os-release"
 }
 
 passes() {
@@ -121,5 +131,26 @@ fails "LLMNR switched back on by a later drop-in" "LLMNR"
 good_rootfs
 printf '[Resolve]\nLLMNR=yes\n' > "$root/etc/systemd/resolved.conf"
 passes "LLMNR on in resolved.conf, off in a drop-in"
+
+good_rootfs
+os_release 'ID=tinything\nVERSION_ID="0.1.0"\nVARIANT_ID="release"\n'
+passes "a quoted VARIANT_ID of release"
+
+good_rootfs
+os_release 'ID=tinything\nVERSION_ID="0.1.0"\nVARIANT="Dev image"\nVARIANT_ID=dev\n'
+fails "a dev image's os-release" "VARIANT_ID"
+
+good_rootfs
+os_release 'ID=tinything\nVERSION_ID="0.1.0"\n'
+fails "an os-release without VARIANT_ID" "VARIANT_ID"
+
+good_rootfs
+rm -f "$root/etc/os-release" "$root/usr/lib/os-release"
+fails "no os-release" "os-release"
+
+good_rootfs
+rm -f "$root/etc/os-release"
+printf 'ID=tinything\nVARIANT_ID=dev\n' > "$root/etc/os-release"
+fails "a dev os-release in /etc beside the release one in /usr/lib" "/etc/os-release"
 
 [ "$failures" -eq 0 ] && echo "all passed" || { echo "$failures failed"; exit 1; }

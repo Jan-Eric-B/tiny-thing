@@ -5,10 +5,16 @@ Needs keys/release/device-update.pub."
 
 require tinything-image.inc
 
+# os-release says so: VARIANT_ID=release (tinything-image.inc), which the
+# check below requires.
+TINYTHING_VARIANT_ID = "release"
+TINYTHING_VARIANT = "Release image"
+
 IMAGE_INSTALL += "tinything-update-keys-release"
 
-# The build stops unless the root file system holds only the release key and
-# no SSH, adbd or LLMNR (os/scripts/check-release-rootfs.sh, tested in CI).
+# The build stops unless the root file system holds only the release key, no
+# SSH, adbd or LLMNR, and an os-release that says VARIANT_ID=release
+# (os/scripts/check-release-rootfs.sh, tested in CI).
 TINYTHING_RELEASE_CHECK = "${TINYTHING_REPO_DIR}/os/scripts/check-release-rootfs.sh"
 
 tinything_check_release_rootfs() {

@@ -6,6 +6,10 @@ No browser, no compositor, no Bluetooth, no audio."
 
 require tinything-image.inc
 
+# os-release says so: VARIANT_ID=dev (tinything-image.inc).
+TINYTHING_VARIANT_ID = "dev"
+TINYTHING_VARIANT = "Dev image"
+
 # Root's password stays locked (see tinything-image.inc): the ways in are the
 # key from tinything-root-ssh and, once switched on per Device, adbd
 # (superbird-usb-gadget-adb), which lets in whatever is at the other end of

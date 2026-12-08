@@ -109,4 +109,24 @@ case "$llmnr" in
     *) problem "systemd-resolved's LLMNR is '${llmnr:-its default, on}', not no" ;;
 esac
 
+# os-release says it is a release image (VARIANT_ID=release, quoted or not):
+# the Device daemon reports that kind, and a release Tray app updates only
+# the OS of a release image (ADR-0012). /etc/os-release, which is read first,
+# and /usr/lib/os-release (where Yocto puts it, /etc linking to it) both, as
+# far as they are there.
+os_releases=0
+for path in etc/os-release usr/lib/os-release; do
+    file="$rootfs/$path"
+    [ -e "$file" ] || [ -L "$file" ] || continue
+    # An absolute link points into the root file system, not the host's.
+    if [ -L "$file" ]; then
+        target=$(readlink "$file")
+        case "$target" in /*) file="$rootfs$target" ;; esac
+    fi
+    os_releases=$((os_releases + 1))
+    variant=$(sed -n 's/^[[:space:]]*VARIANT_ID=//p' "$file" 2> /dev/null | head -n 1 | tr -d "\"' \t\r")
+    [ "$variant" = release ] || problem "/$path states VARIANT_ID '${variant:-(none)}', not release"
+done
+[ "$os_releases" -gt 0 ] || problem "no /etc/os-release or /usr/lib/os-release"
+
 [ "$problems" -eq 0 ]
