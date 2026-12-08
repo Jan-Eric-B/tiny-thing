@@ -1,0 +1,52 @@
+name: Build the Device binaries
+description: >
+  Cross-compiles the Device daemon and the Device app as static aarch64 musl
+  binaries with cargo-zigbuild and checks that they are static. Used by ci.yml
+  and release.yml, so the two cannot build differently. It needs a checkout
+  and a Rust toolchain with the aarch64-unknown-linux-musl target. It uses no
+  cache: release.yml builds without one, ci.yml caches outside this action.
+  The binaries land in target/aarch64-unknown-linux-musl/release/.
+
+# The tool versions the workflows build with are pinned here.
+# os/scripts/host-setup.sh and os/README.md ("Device binaries") name the same
+# versions; os/scripts/test-device-build-pins.sh (run by ci.yml) fails when
+# they differ from the defaults below.
+inputs:
+  python-version:
+    description: The Python that pip installs ziglang and cargo-zigbuild into
+    default: "3.13"
+  ziglang-version:
+    description: ziglang from PyPI, the zig that links
+    default: "0.17.1"
+  cargo-zigbuild-version:
+    description: cargo-zigbuild from PyPI
+    default: "0.24.1"
+
+runs:
+  using: composite
+  steps:
+    # A Python of its own: the runner's system Python refuses pip installs
+    # (externally managed).
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+    - name: Install zig and cargo-zigbuild
+      shell: bash
+      env:
+        ZIGLANG_VERSION: ${{ inputs.ziglang-version }}
+        CARGO_ZIGBUILD_VERSION: ${{ inputs.cargo-zigbuild-version }}
+      run: pip install "ziglang==$ZIGLANG_VERSION" "cargo-zigbuild==$CARGO_ZIGBUILD_VERSION"
+    # The same static build as os/Justfile (`just device-binaries`) and
+    # os/README.md, "Device binaries".
+    - name: Build the Device daemon and the Device app
+      shell: bash
+      run: |
+        cargo zigbuild --release --locked --target aarch64-unknown-linux-musl -p device-daemon
+        cargo zigbuild --release --locked --target aarch64-unknown-linux-musl -p device-app --no-default-features --features device
+    - name: Check that they are static aarch64 binaries
+      shell: bash
+      run: |
+        for bin in device-daemon device-app; do
+          file -b "target/aarch64-unknown-linux-musl/release/$bin" \
+            | grep 'ELF 64-bit LSB.*ARM aarch64.*statically linked'
+        done

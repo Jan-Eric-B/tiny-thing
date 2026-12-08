@@ -23,6 +23,10 @@ jobs:
       # The release image build runs this check on its root file system.
       - name: Test the release image check
         run: sh os/scripts/test-check-release-rootfs.sh
+      # The Device build tools are pinned in the device-build action, the
+      # OS build VM's setup script and os/README.md; they must agree.
+      - name: Check that the Device build pins agree
+        run: sh os/scripts/test-device-build-pins.sh
 
   build-and-test:
     name: Build and test (${{ matrix.os }})
@@ -72,12 +76,7 @@ jobs:
           targets: aarch64-unknown-linux-musl
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # A Python of its own: the runner's system Python refuses pip installs
-      # (externally managed).
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-      # The same static build as in os/README.md, "Device binaries".
-      - run: pip install ziglang==0.17.1 cargo-zigbuild==0.24.1
       - run: cargo clippy --target aarch64-unknown-linux-musl -p device-app --no-default-features --features device --all-targets -- -D warnings
-      - run: cargo zigbuild --release --target aarch64-unknown-linux-musl -p device-daemon -p device-app --no-default-features --features device-app/device
+      # The same build as the release workflow (a composite action), which
+      # also checks that the binaries are static.
+      - uses: ./.github/actions/device-build

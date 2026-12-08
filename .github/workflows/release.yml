@@ -103,16 +103,10 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-unknown-linux-musl
-      # The same static build as in ci.yml and os/README.md, "Device binaries".
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - run: pip install ziglang==0.17.1 cargo-zigbuild==0.24.1
-      - run: cargo zigbuild --release --locked --target aarch64-unknown-linux-musl -p device-app --no-default-features --features device
-      - name: Check that it is a static aarch64 binary
-        run: |
-          file -b target/aarch64-unknown-linux-musl/release/device-app \
-            | grep 'ELF 64-bit LSB.*ARM aarch64.*statically linked'
+      # The same build as in ci.yml: one composite action, which also checks
+      # that the binaries are static aarch64 ELF. Its actions are pinned by
+      # commit too, and it has no cache.
+      - uses: ./.github/actions/device-build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: device-app-binary

@@ -9,7 +9,8 @@ FLASHTHING_VERSION="v0.6.0"
 FLASHTHING_SHA256="9148cf88b2c19e0ef4acf8f0eb94c7a5127400ea08e7b0af2d3539e564a99141"
 SUPERBIRD_TOOL_COMMIT="5975545205c7894ccc53c285726ce5350834f0d4"
 PYAMLBOOT_COMMIT="d2857f4371bcdb7a90d885f24987e03b6d647a8a"
-# Same versions as on Windows (README.md, "Device binaries").
+# Same versions as on Windows (README.md, "Device binaries") and in CI (the
+# device-build action); os/scripts/test-device-build-pins.sh checks that they agree.
 RUST_VERSION="1.100.0"
 CARGO_ZIGBUILD_VERSION="0.24.1"
 ZIGLANG_VERSION="0.17.1"
