@@ -58,5 +58,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A Device that ran an image from before 2026-12-06 now deletes its old system journal on flash at the first boot of a new OS, so only the RAM journal remains. The earlier cleanup rule never removed it.
+- When the Device does not come back after restarting for a TinyThing OS update, the tray tooltip now says "No link (Device restarting for TinyThing OS X)" instead of only "Restarting Device for TinyThing OS X" for as long as the link is gone.
 
 [Unreleased]: https://github.com/Jan-Eric-B/tiny-thing/commits/main
