@@ -8,34 +8,60 @@
 # Device whose trial is still open. U-Boot counts every unconfirmed boot and
 # falls back to the other Slot after the third.
 #
-# It only ever reboots, and only when tt_trial names the booted Slot
-# (superbird.slot= on the kernel command line). A boot environment it cannot
-# read, or a command line without a Slot, leaves the Device as it is.
-set -u
+# It only ever reboots when tt_trial names the booted Slot (superbird.slot= on
+# the kernel command line). A command line without a Slot leaves the Device as
+# it is. A boot environment it cannot read never causes a reboot either, but
+# fails the run (exit 1, fw_printenv's error in the journal): on a normal boot
+# tt_trial is unset, so only reading slot_active, which is always set, tells a
+# missing or damaged environment (or an /mnt/uboot-env that did not mount)
+# apart from "no trial".
+#
+# The inputs can be replaced for the tests (crates/device-daemon/tests/
+# trial_guard.rs); the Device runs it without any TT_ variables.
+#
+# A guard reboot can meet the Device daemon's Confirm when that comes just
+# before the 10 minutes: either the guard read tt_trial before the Confirm and
+# reboots a Slot that is Confirmed by then (harmless: U-Boot boots it again,
+# kept), or the reboot kills fw_setenv halfway, and U-Boot finds a boot
+# environment whose CRC fails and uses its default one: the boot environment
+# reset the Device daemon handles at its next start.
+set -uf
 
-slot=
-for arg in $(cat /proc/cmdline); do
-    case "$arg" in
-        superbird.slot=*) slot=${arg#superbird.slot=} ;;
-    esac
-done
-case "$slot" in
-    a|b) ;;
+CMDLINE=${TT_CMDLINE:-/proc/cmdline}
+FW_PRINTENV=${TT_FW_PRINTENV:-/usr/bin/fw_printenv}
+# --force: no orderly stop of the units. The trial guard runs because
+# something hangs, and a hanging unit could hold a normal reboot up for its
+# stop timeout. Nothing is lost: the root is a read-only squashfs, the boot
+# environment is mounted sync, /var is ext4 (journaled), and systemd still
+# kills every process and unmounts or remounts read-only before the reboot.
+REBOOT=${TT_REBOOT:-systemctl reboot --force}
+KMSG=${TT_KMSG:-/dev/kmsg}
+
+cmdline=
+read -r cmdline < "$CMDLINE" || true
+case " $cmdline " in
+    *" superbird.slot=a "*) slot=a ;;
+    *" superbird.slot=b "*) slot=b ;;
     *) echo "tinything-trial-guard: no Slot on the kernel command line, leaving it"; exit 0 ;;
 esac
 
-# An unset or empty tt_trial (no trial, or Confirmed) is not an error; a
-# missing boot environment is, and does not justify a reboot.
-if ! trial=$(/usr/bin/fw_printenv -n tt_trial 2>/dev/null); then
-    echo "tinything-trial-guard: tt_trial is not set or the boot environment cannot be read, leaving it"
-    exit 0
+# fw_printenv's own error (stderr) reaches the journal.
+if ! "$FW_PRINTENV" -n slot_active > /dev/null; then
+    echo "tinything-trial-guard: cannot read the boot environment (is /mnt/uboot-env mounted?), not rebooting" >&2
+    exit 1
 fi
+
+# The environment can be read, so a failure here means tt_trial is not set:
+# no trial. An empty one (Confirmed) is no trial either.
+trial=$("$FW_PRINTENV" -n tt_trial 2> /dev/null) || trial=
 
 if [ "$trial" = "$slot" ]; then
     msg="tinything-trial-guard: Slot $slot is still on trial 10 minutes after boot, rebooting"
     echo "$msg"
     # The journal is in RAM; the kernel log reaches ramoops (pstore) as well.
-    echo "<3>$msg" > /dev/kmsg 2>/dev/null
-    exec systemctl reboot
+    echo "<3>$msg" 2> /dev/null > "$KMSG"
+    # Word splitting on purpose (a command and its options); globbing is off.
+    # shellcheck disable=SC2086
+    exec $REBOOT
 fi
 echo "tinything-trial-guard: Slot $slot is not on trial (tt_trial='$trial')"
