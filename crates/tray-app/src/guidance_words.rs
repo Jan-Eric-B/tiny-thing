@@ -38,17 +38,21 @@ pub enum GuidanceKindView {
     Flash,
 }
 
-/// One step of a guidance: what to do, a command or address to copy for it,
-/// shown as text to select (there is no clipboard), or a web page to open in
-/// the browser. The settings window's capability allows opening only the
-/// pages named in it (capabilities/settings.json): a new link needs an entry
-/// there.
+/// One step of a guidance: what to do, and what goes with it, if anything.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StepView {
     pub text: String,
-    pub code: Option<String>,
-    pub link: Option<String>,
+    pub extra: Option<StepExtra>,
+}
+
+/// What goes with a step: a command or address to copy, shown as text to
+/// select (there is no clipboard), or a web page to open in the browser.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum StepExtra {
+    Code(String),
+    Link(Page),
 }
 
 /// The words of a guidance: a title, paragraphs before the numbered steps,
@@ -66,24 +70,21 @@ pub struct GuidanceView {
 fn step(text: &str) -> StepView {
     StepView {
         text: text.to_owned(),
-        code: None,
-        link: None,
+        extra: None,
     }
 }
 
 fn step_with_code(text: &str, code: &str) -> StepView {
     StepView {
         text: text.to_owned(),
-        code: Some(code.to_owned()),
-        link: None,
+        extra: Some(StepExtra::Code(code.to_owned())),
     }
 }
 
-fn step_with_link(text: &str, url: &str) -> StepView {
+fn step_with_link(text: &str, page: Page) -> StepView {
     StepView {
         text: text.to_owned(),
-        code: None,
-        link: Some(url.to_owned()),
+        extra: Some(StepExtra::Link(page)),
     }
 }
 
@@ -155,7 +156,7 @@ fn flash_view() -> GuidanceView {
             ),
             step_with_link(
                 "Once per computer, the Car Thing needs the WinUSB driver, which the free tool Zadig binds to it. Download Zadig from its page:",
-                Page::Zadig.url(),
+                Page::Zadig,
             ),
             step("Run Zadig as administrator and choose Options > List All Devices. Choose GX-CHIP in the list: that is the Car Thing in recovery mode. Check that the USB ID fields below the list show 1B8E and C003. Set the driver to WinUSB and click Replace Driver (or Install Driver when no driver is installed yet)."),
             step_with_code(
@@ -226,13 +227,29 @@ mod tests {
         GuidanceView::from(Guidance::for_car_thing(CarThing::OldFirmware(firmware)).unwrap())
     }
 
+    /// The command or address of `step` to copy, if any.
+    fn code(step: &StepView) -> Option<&str> {
+        match &step.extra {
+            Some(StepExtra::Code(code)) => Some(code),
+            _ => None,
+        }
+    }
+
+    /// The page `step` links to, if any.
+    fn link(step: &StepView) -> Option<Page> {
+        match step.extra {
+            Some(StepExtra::Link(page)) => Some(page),
+            _ => None,
+        }
+    }
+
     /// Everything a view says, as one text.
     fn all_words(view: &GuidanceView) -> String {
         let mut words = vec![view.title.clone()];
         words.extend(view.text.iter().cloned());
         for step in &view.steps {
             words.push(step.text.clone());
-            words.extend(step.code.clone());
+            words.extend(code(step).map(str::to_owned));
         }
         words.extend(view.notes.iter().cloned());
         words.join("\n")
@@ -243,8 +260,7 @@ mod tests {
         view.steps
             .iter()
             .position(|step| {
-                step.text.contains(text)
-                    || step.code.as_deref().is_some_and(|code| code.contains(text))
+                step.text.contains(text) || code(step).is_some_and(|code| code.contains(text))
             })
             .unwrap_or_else(|| panic!("no step mentions {text}"))
     }
@@ -257,7 +273,7 @@ mod tests {
         assert!(words.contains("recovery mode"), "{words}");
         assert!(words.contains("buttons 1 and 4"), "{words}");
         assert!(words.contains("dark"), "{words}");
-        assert!(view.steps.iter().all(|step| step.code.is_none()));
+        assert!(view.steps.iter().all(|step| step.extra.is_none()));
     }
 
     #[test]
@@ -338,11 +354,17 @@ mod tests {
     fn the_zadig_step_links_the_zadig_page_and_the_list_names_the_car_thing_gx_chip() {
         let view = flash();
         let zadig = &view.steps[step_with(&view, "Zadig")];
-        assert_eq!(zadig.link.as_deref(), Some("https://zadig.akeo.ie/"));
+        assert_eq!(link(zadig), Some(Page::Zadig));
         // Zadig's list has no USB ID: the entry is found by its name.
         let driver = &view.steps[step_with(&view, "GX-CHIP")];
         assert!(!driver.text.contains("entry with the USB ID"));
-        assert!(view.steps.iter().filter(|step| step.link.is_some()).count() == 1);
+        assert!(
+            view.steps
+                .iter()
+                .filter(|step| link(step).is_some())
+                .count()
+                == 1
+        );
     }
 
     #[test]
@@ -350,7 +372,7 @@ mod tests {
         let view = flash();
         let check = &view.steps[step_with(&view, FLASHTHING_WINDOWS_SHA256)];
         assert_eq!(
-            check.code.as_deref(),
+            code(check),
             Some(
                 r"(Get-FileHash .\flashthing-cli-windows-x86_64.exe).Hash -eq '9791ab9d1493dbc1e9376dc286a17cee929a6cd99dea0ed1515b16bc6c8f8e32'"
             )
@@ -365,7 +387,7 @@ mod tests {
         let zip = format!("tinything-os-{version}-flashthing.zip");
         let download = step_with(&view, &zip);
         assert_eq!(
-            view.steps[download].code.as_deref(),
+            code(&view.steps[download]),
             Some(
                 format!(
                     "https://github.com/Jan-Eric-B/tiny-thing/releases/download/v{version}/{zip}"
@@ -377,8 +399,8 @@ mod tests {
         let flash = step_with(&view, &format!(r"'.\{zip}'"));
         assert!(download < flash);
         assert_eq!(
-            view.steps[flash].code,
-            Some(format!(r".\flashthing-cli-windows-x86_64.exe '.\{zip}'"))
+            code(&view.steps[flash]),
+            Some(format!(r".\flashthing-cli-windows-x86_64.exe '.\{zip}'").as_str())
         );
     }
 
@@ -441,10 +463,23 @@ mod tests {
         assert!(json["title"].is_string());
         assert!(json["text"].is_array());
         assert!(json["steps"][0]["text"].is_string());
-        assert!(json["steps"][0]["code"].is_null());
-        assert!(json["steps"][0]["link"].is_null());
+        assert!(json["steps"][0]["extra"].is_null());
         let flash_json = serde_json::to_value(flash()).unwrap();
-        assert_eq!(flash_json["steps"][3]["link"], "https://zadig.akeo.ie/");
+        let step_json = |text: &str| {
+            flash_json["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|step| step["text"].as_str().unwrap().contains(text))
+                .unwrap_or_else(|| panic!("no step mentions {text}"))
+                .clone()
+        };
+        assert_eq!(
+            step_json("Download Zadig")["extra"],
+            serde_json::json!({ "kind": "link", "value": "https://zadig.akeo.ie/" })
+        );
+        assert_eq!(step_json("PowerShell")["extra"]["kind"], "code");
+        assert!(step_json("PowerShell")["extra"]["value"].is_string());
         assert!(json["notes"].is_array());
         assert_eq!(serde_json::to_value(flash()).unwrap()["kind"], "flash");
     }

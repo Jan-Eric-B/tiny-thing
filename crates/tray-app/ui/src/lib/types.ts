@@ -17,13 +17,15 @@ export interface DeviceInfo {
 }
 
 /**
- * One numbered step of a guidance; `code` is a command or address to select
- * and copy, `link` a web page that opens in the browser.
+ * What goes with a step: `code` is a command or address to select and copy,
+ * `link` a web page that opens in the browser.
  */
+export type StepExtra = { kind: 'code'; value: string } | { kind: 'link'; value: string };
+
+/** One numbered step of a guidance. */
 export interface GuidanceStep {
   text: string;
-  code: string | null;
-  link: string | null;
+  extra: StepExtra | null;
 }
 
 /**

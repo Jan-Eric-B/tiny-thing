@@ -208,11 +208,10 @@
       {#each guidance.steps as step, index (index)}
         <li>
           {step.text}
-          {#if step.link}
-            <a href={step.link} target="_blank" rel="noopener noreferrer">{step.link}</a>
-          {/if}
-          {#if step.code}
-            <pre><code>{step.code}</code></pre>
+          {#if step.extra?.kind === 'link'}
+            <a href={step.extra.value} target="_blank" rel="noopener noreferrer">{step.extra.value}</a>
+          {:else if step.extra?.kind === 'code'}
+            <pre><code>{step.extra.value}</code></pre>
           {/if}
         </li>
       {/each}
