@@ -57,6 +57,10 @@ _Avoid_: Install, burn
 The state in which a Car Thing takes a Flash over USB. It enters it when buttons 1 and 4 are held while the cable is plugged in; the screen stays dark, and the Car Thing reconnects several times during a Flash.
 _Avoid_: USB mode, burn mode, maskrom
 
+**Tray app update**:
+The Tray app replacing itself with a newer release from GitHub Releases (Tauri updater, signed with the Tray updater key). It is not a Device update: it changes nothing on the Device by itself, though a new Tray app may carry a newer Device app.
+_Avoid_: Self update, TinyThing update (in code), auto update
+
 **Device update**:
 Replacing software on a running Device over its USB network connection, without recovery mode. Either an App update or an OS update.
 _Avoid_: Push, deploy, flash
