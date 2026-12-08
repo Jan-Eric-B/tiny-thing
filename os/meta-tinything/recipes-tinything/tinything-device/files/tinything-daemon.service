@@ -1,6 +1,7 @@
 [Unit]
 Description=TinyThing Device daemon
-# uncm0 exists once the USB gadget is bound (adbd binds it). Until then the
+# uncm0 exists once the USB gadget is bound (by adbd when USB debugging is
+# on, otherwise by the gadget script). Until then the
 # daemon cannot listen, exits and is started again. It needs the interface,
 # not a network that is "online" (ticket 22).
 After=superbird-usb-gadget.service android-tools-adbd.service systemd-networkd.service network.target

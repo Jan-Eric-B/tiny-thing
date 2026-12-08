@@ -136,12 +136,25 @@ After the Flash, stop `just usb-follow` (Ctrl+C), detach the Car Thing on the VM
 | | Dev image (`just build`) | Release image (`just build release`) |
 | --- | --- | --- |
 | Recipe | `tinything-dev-image.bb` | `tinything-release-image.bb`; both take everything else from `tinything-image.inc` |
-| Ways in | SSH by key (step 3); adbd on the USB cable, a root shell for whatever is at the other end, without a key (`superbird-usb-gadget-adb`). The DeskThing desktop app, if it runs on the PC, finds it and sets up an `adb reverse` forward (the Device's `127.0.0.1:8891` to the PC's port 8891) | None: no SSH server, no `authorized_keys`, no adbd, and the USB gadget has only the USB network. Root's password is locked in both images, so the serial console takes no login either |
+| Ways in | SSH by key (step 3). adbd (`superbird-usb-gadget-adb`) is installed but off: the USB gadget has only the USB network until USB debugging is switched on for the Device (below) | None: no SSH server, no `authorized_keys`, no adbd, and the USB gadget has only the USB network. Root's password is locked in both images, so the serial console takes no login either |
 | Trusts (`/usr/share/tinything/update-keys`) | `dev-device-update.pub` (`keys/dev/`), and `device-update.pub` (the release key) once `keys/release/device-update.pub` is committed | Only `device-update.pub`, the release key from `keys/release/device-update.pub`. The build stops while that file is missing |
 | Build check | | `os/scripts/check-release-rootfs.sh` runs on the root file system and stops the build unless the key folder holds only the release key (never the dev key), no SSH or adbd file is there and LLMNR is off; `sh os/scripts/test-check-release-rootfs.sh` tests it (CI runs it) |
 | Files | `tinything-dev-image-superbird-flashthing.zip`, `tinything-dev-image-superbird.squashfs` | `tinything-release-image-superbird-flashthing.zip`, `tinything-release-image-superbird.squashfs` |
 
 Both builds share the build tree and sstate; only the image tasks differ. Everything else (kernel, systemd units, the Device daemon and Device app, LLMNR off) is the same.
+
+### USB debugging (adbd) on a dev Device
+
+adbd is a root shell, without a password or a key, for whatever is at the other end of the USB cable, so the dev image ships it off; SSH by key is the normal way in. Switched on, the USB gadget gets an ADB function beside the USB network and adbd starts; the DeskThing desktop app, if it runs on the PC, then finds the Device and sets up an `adb reverse` forward (the Device's `127.0.0.1:8891` to the PC's port 8891).
+
+The switch is the file `/var/lib/tinything/usb-debugging-enabled` on the data partition (the root, with `/etc`, is read-only). It belongs to the Device: it stays across reboots and OS updates, and a Flash removes it. The USB gadget is composed at boot, so the change takes a reboot (ssh drops, and the Device is back after about 30 seconds):
+
+```sh
+ssh tinything 'mkdir -p /var/lib/tinything && touch /var/lib/tinything/usb-debugging-enabled && reboot'   # on
+ssh tinything 'rm -f /var/lib/tinything/usb-debugging-enabled && reboot'                                  # off
+```
+
+Check: `ssh tinything 'ls /sys/kernel/config/usb_gadget/*/configs/*/; systemctl is-active android-tools-adbd'` lists `ffs.adb` beside `ncm.usb0` and says `active` when on, only `ncm.usb0` and `inactive` when off; `adb devices` on the PC lists the Device only when on. The release image has no adbd, so the file does nothing there.
 
 ### Switching a Device
 
