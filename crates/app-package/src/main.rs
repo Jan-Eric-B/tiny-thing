@@ -3,12 +3,21 @@
 //! ```text
 //! app-package keygen <stem>     writes <stem>.key and <stem>.pub
 //! app-package pack --key <file> --version <v> [--local-protocol <n>] <elf> -o <out>
+//! app-package verify --key <file.pub> <package>
 //! ```
+//!
+//! `verify` checks a package as a Device that trusts only that public key
+//! would: its signature, then its payload's length and hash. The release
+//! workflow runs it with the committed release key, so a release cannot
+//! bundle a package signed with another key.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use app_package::{AppInfo, MAX_PAYLOAD_LEN, Package, read_signing_key, write_key_pair};
+use app_package::{
+    AppInfo, MAX_PAYLOAD_LEN, Package, TrustedKeys, Verifier, read_signing_key, read_verifying_key,
+    write_key_pair,
+};
 use clap::{Parser, Subcommand};
 use protocol::SoftwareVersion;
 use protocol::local::{LOCAL_PROTOCOL_VERSION, LocalProtocolVersion};
@@ -45,6 +54,14 @@ enum Command {
         /// Where to write the package.
         #[arg(short = 'o', long)]
         output: PathBuf,
+    },
+    /// Checks that a package is whole and signed with one public key.
+    Verify {
+        /// The public key file (<name>.pub) the package must be signed with.
+        #[arg(long)]
+        key: PathBuf,
+        /// The package.
+        package: PathBuf,
     },
 }
 
@@ -99,6 +116,29 @@ fn run(command: Command) -> Result<(), String> {
             write_package(&package, &output)
                 .map_err(|error| format!("{}: {error}", output.display()))?;
             println!("wrote {}", output.display());
+            Ok(())
+        }
+        Command::Verify { key, package } => {
+            let trusted = TrustedKeys::from_keys([
+                read_verifying_key(&key).map_err(|error| error.to_string())?
+            ]);
+            let read = std::fs::File::open(&package)
+                .map_err(|error| error.to_string())
+                .and_then(|file| Package::read_from(file).map_err(|error| error.to_string()))
+                .map_err(|error| format!("{}: {error}", package.display()))?;
+            let checked = Verifier::begin(read.signed_manifest(), &trusted)
+                .and_then(|mut verifier| {
+                    verifier.update(read.payload())?;
+                    verifier.finish()
+                })
+                .map_err(|error| format!("{}: {error}", package.display()))?;
+            println!(
+                "{} is signed with {}: Device app {}, payload sha256 {}",
+                package.display(),
+                key.display(),
+                checked.version,
+                checked.payload_sha256
+            );
             Ok(())
         }
     }

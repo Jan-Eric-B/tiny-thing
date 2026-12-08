@@ -116,3 +116,72 @@ fn pack_refuses_a_version_that_is_not_major_minor_patch() {
         assert!(!dir.path().join("out.ttapp").exists(), "{version}");
     }
 }
+
+/// A folder with a fresh key pair `<stem>.key`/`.pub` and a Device app
+/// package `device-app.ttapp` signed with the key `signer`.
+fn packed_with(dir: &Path, signer: &str) {
+    fs::write(dir.join("device-app"), b"\x7fELF stand-in").unwrap();
+    assert!(packer(&["keygen", signer], dir).status.success());
+    let pack = packer(
+        &[
+            "pack",
+            "--key",
+            &format!("{signer}.key"),
+            "--version",
+            "0.3.0",
+            "device-app",
+            "-o",
+            "device-app.ttapp",
+        ],
+        dir,
+    );
+    assert!(pack.status.success(), "{pack:?}");
+}
+
+#[test]
+fn verify_passes_a_package_the_key_signed() {
+    let dir = tempfile::tempdir().unwrap();
+    packed_with(dir.path(), "release");
+
+    let verify = packer(
+        &["verify", "--key", "release.pub", "device-app.ttapp"],
+        dir.path(),
+    );
+
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(
+        String::from_utf8_lossy(&verify.stdout).contains("0.3.0"),
+        "{verify:?}"
+    );
+}
+
+#[test]
+fn verify_fails_for_a_package_another_key_signed() {
+    let dir = tempfile::tempdir().unwrap();
+    packed_with(dir.path(), "other");
+    assert!(packer(&["keygen", "release"], dir.path()).status.success());
+
+    let verify = packer(
+        &["verify", "--key", "release.pub", "device-app.ttapp"],
+        dir.path(),
+    );
+
+    assert!(!verify.status.success(), "{verify:?}");
+}
+
+#[test]
+fn verify_fails_without_the_key_file() {
+    let dir = tempfile::tempdir().unwrap();
+    packed_with(dir.path(), "release");
+
+    let verify = packer(
+        &["verify", "--key", "missing.pub", "device-app.ttapp"],
+        dir.path(),
+    );
+
+    assert!(!verify.status.success(), "{verify:?}");
+    assert!(
+        String::from_utf8_lossy(&verify.stderr).contains("missing.pub"),
+        "{verify:?}"
+    );
+}
