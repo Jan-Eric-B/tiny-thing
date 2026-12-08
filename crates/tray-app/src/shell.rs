@@ -63,7 +63,8 @@ pub enum ShellError {
 /// is one; without a package no App update or OS update is sent).
 ///
 /// One Tray app runs at a time ([`single_instance`]): when another one runs,
-/// this call does not return. The other one opens its settings window and this
+/// this call does not return. The other one opens its settings window (and
+/// says in a notification when it ignores `packages`) and this
 /// process ends, before the session, the logs and the tray icon start.
 pub fn run(
     device: SocketAddr,
@@ -75,8 +76,6 @@ pub fn run(
         cfg!(debug_assertions),
         context.config().plugins.0.contains_key("updater"),
     );
-    // Before the plugin ends a second start, which says nothing afterwards.
-    single_instance::warn_when_options_are_ignored(&context.config().identifier, packages);
     // The single-instance plugin first: it ends a second start while it is
     // set up, so no other plugin and nothing after it runs then.
     let builder = tauri::Builder::default().plugin(single_instance::plugin());
