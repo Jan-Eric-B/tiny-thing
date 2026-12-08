@@ -18,6 +18,24 @@ const ZADIG_URL: &str = "https://zadig.akeo.ie/";
 /// The name of the flashthing-cli download for Windows.
 const FLASHTHING_WINDOWS_EXE: &str = "flashthing-cli-windows-x86_64.exe";
 
+/// The TinyThing OS image of this version: an asset of its GitHub Release,
+/// uploaded by hand (the OS is built on the build VM, ADR-0005), named
+/// `tinything-os-<version>-flashthing.zip`.
+const IMAGE_ZIP: &str = concat!(
+    "tinything-os-",
+    env!("CARGO_PKG_VERSION"),
+    "-flashthing.zip"
+);
+
+/// Where [`IMAGE_ZIP`] is downloaded from: the release of this version.
+const IMAGE_URL: &str = concat!(
+    "https://github.com/Jan-Eric-B/tiny-thing/releases/download/v",
+    env!("CARGO_PKG_VERSION"),
+    "/tinything-os-",
+    env!("CARGO_PKG_VERSION"),
+    "-flashthing.zip"
+);
+
 /// Which step [`GuidanceView`] is at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,14 +155,18 @@ fn flash_view() -> GuidanceView {
                 "Check the download in PowerShell, in its folder. The command prints True when the file is the right one; do not go on if it prints False:",
                 &format!("(Get-FileHash .\\{FLASHTHING_WINDOWS_EXE}).Hash -eq '{FLASHTHING_WINDOWS_SHA256}'"),
             ),
+            step_with_code(
+                "Download the TinyThing OS image of this version into the same folder:",
+                IMAGE_URL,
+            ),
             step_with_link(
                 "Once per computer, the Car Thing needs the WinUSB driver, which the free tool Zadig binds to it. Download Zadig from its page:",
                 ZADIG_URL,
             ),
             step("Run Zadig as administrator and choose Options > List All Devices. Choose GX-CHIP in the list: that is the Car Thing in recovery mode. Check that the USB ID fields below the list show 1B8E and C003. Set the driver to WinUSB and click Replace Driver (or Install Driver when no driver is installed yet)."),
             step_with_code(
-                "Flash it in PowerShell, in the folder of the tool, while the Car Thing is still in recovery mode. Put the path of the TinyThing OS image zip in place of <image zip>, inside the quotes. Do not touch the cable until it ends:",
-                &format!(".\\{FLASHTHING_WINDOWS_EXE} '<image zip>'"),
+                "Flash it in PowerShell, in the folder of the tool and the image, while the Car Thing is still in recovery mode. Do not touch the cable until it ends:",
+                &format!(".\\{FLASHTHING_WINDOWS_EXE} '.\\{IMAGE_ZIP}'"),
             ),
             step("It worked when the last line of its output is done! The tool exits with code 0 even when the Flash failed, so read that line (failed to flash device: ... means it failed)."),
             step("Unplug the Car Thing and plug it in again normally, without holding any button. It then connects by itself."),
@@ -285,13 +307,15 @@ mod tests {
             &format!("/releases/download/v{FLASHTHING_VERSION}/flashthing-cli-windows-x86_64.exe"),
         );
         let check = step_with(&view, FLASHTHING_WINDOWS_SHA256);
+        let image = step_with(&view, "-flashthing.zip");
         let zadig = step_with(&view, "Zadig");
         let driver = step_with(&view, "GX-CHIP");
-        let flash = step_with(&view, "'<image zip>'");
+        let flash = step_with(&view, "-flashthing.zip'");
         let result = step_with(&view, "done!");
         let replug = step_with(&view, "plug it in again");
         assert!(download < check, "{words}");
-        assert!(check < zadig, "{words}");
+        assert!(check < image, "{words}");
+        assert!(image < zadig, "{words}");
         assert!(zadig < driver, "{words}");
         assert!(driver < flash, "{words}");
         assert!(flash < result, "{words}");
@@ -341,12 +365,26 @@ mod tests {
     }
 
     #[test]
-    fn the_flash_command_quotes_the_image_zip() {
+    fn the_image_is_the_release_asset_of_this_version_flashed_from_the_folder_of_the_tool() {
         let view = flash();
-        let flash = &view.steps[step_with(&view, "<image zip>")];
+        let version = env!("CARGO_PKG_VERSION");
+        let zip = format!("tinything-os-{version}-flashthing.zip");
+        let download = step_with(&view, &zip);
         assert_eq!(
-            flash.code.as_deref(),
-            Some(r".\flashthing-cli-windows-x86_64.exe '<image zip>'")
+            view.steps[download].code.as_deref(),
+            Some(
+                format!(
+                    "https://github.com/Jan-Eric-B/tiny-thing/releases/download/v{version}/{zip}"
+                )
+                .as_str()
+            )
+        );
+        assert!(view.steps[download].text.contains("same folder"));
+        let flash = step_with(&view, &format!(r"'.\{zip}'"));
+        assert!(download < flash);
+        assert_eq!(
+            view.steps[flash].code,
+            Some(format!(r".\flashthing-cli-windows-x86_64.exe '.\{zip}'"))
         );
     }
 
@@ -412,7 +450,7 @@ mod tests {
         assert!(json["steps"][0]["code"].is_null());
         assert!(json["steps"][0]["link"].is_null());
         let flash_json = serde_json::to_value(flash()).unwrap();
-        assert_eq!(flash_json["steps"][2]["link"], "https://zadig.akeo.ie/");
+        assert_eq!(flash_json["steps"][3]["link"], "https://zadig.akeo.ie/");
         assert!(json["notes"].is_array());
         assert_eq!(serde_json::to_value(flash()).unwrap()["kind"], "flash");
     }
