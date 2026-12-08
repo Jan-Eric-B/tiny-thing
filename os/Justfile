@@ -71,21 +71,25 @@ os-package boot root version=workspace_version out=("../target/os-update/tinythi
   ls -l "{{out}}"
   sha256sum "{{out}}"
 
-# Build the dev image. Records disk use before and after in build-disk-use.txt.
-build:
+# Build an image: `dev` (SSH by key, trusts the dev key; the default) or `release` (no SSH, no adbd, trusts only the committed keys/release/device-update.pub). Records disk use before and after in build-disk-use.txt.
+build variant="dev":
   #!/usr/bin/env bash
   set -euo pipefail
-  test -s "{{key_dir}}/authorized_keys" || { echo "No SSH key yet: run 'just ssh-key' first" >&2; exit 1; }
+  case "{{variant}}" in
+    dev) test -s "{{key_dir}}/authorized_keys" || { echo "No SSH key yet: run 'just ssh-key' first" >&2; exit 1; } ;;
+    release) test -s ../keys/release/device-update.pub || { echo "No release Device update key: commit keys/release/device-update.pub first (see keys/README.md)" >&2; exit 1; } ;;
+    *) echo "Give dev or release, not '{{variant}}'" >&2; exit 1 ;;
+  esac
   for bin in device-daemon device-app; do
     test -s "{{bin_dir}}/$bin" || { echo "No $bin yet: run 'just device-binaries' first" >&2; exit 1; }
   done
   mkdir -p "$KAS_WORK_DIR"
   log="$KAS_WORK_DIR/build-disk-use.txt"
   { echo "== before $(date -Is)"; df -h "$KAS_WORK_DIR"; du -sh "$KAS_WORK_DIR"; } >> "$log"
-  cd .. && kas-container build "{{kas_file}}"
+  cd .. && kas-container build "os/kas/tinything-{{variant}}.yml"
   { echo "== after $(date -Is)"; df -h "$KAS_WORK_DIR"; du -sh "$KAS_WORK_DIR"/*; } >> "$log"
   echo "Disk use logged to $log"
-  ls -lh "{{deploy}}"/{{image}}-superbird-flashthing.zip
+  ls -lh "{{deploy}}"/tinything-{{variant}}-image-superbird-flashthing.zip
 
 # Bitbake shell inside the kas container.
 shell:
@@ -137,8 +141,8 @@ backup-env dir=(env_var('HOME') / "carthing-backup"):
   (cd "{{dir}}" && sha256sum env.dump env.txt > SHA256SUMS)
   ls -lh "{{dir}}"
 
-# Flash the dev image. Device in USB mode, `just usb-follow` running.
-flash:
-  flashthing-cli "{{deploy}}/{{image}}-superbird-flashthing.zip"
+# Flash the dev image, or with `release` the release image (no way in afterwards but a Flash or an OS update, see README.md). Device in USB mode, `just usb-follow` running.
+flash variant="dev":
+  flashthing-cli "{{deploy}}/tinything-{{variant}}-image-superbird-flashthing.zip"
 
 # SSH to the Device runs from Windows, where its USB network appears (see README.md).

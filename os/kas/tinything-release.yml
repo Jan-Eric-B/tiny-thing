@@ -1,0 +1,12 @@
+# TinyThing OS release image: everything from tinything-dev.yml (the pinned
+# layers and build settings), building tinything-release-image instead.
+# It has no SSH and no adbd and trusts only keys/release/device-update.pub,
+# which must be committed first.
+#
+# Build on the Ubuntu build VM with `just build release` from os/ (see os/README.md).
+header:
+  version: 18
+  includes:
+    - os/kas/tinything-dev.yml
+
+target: tinything-release-image

@@ -34,3 +34,8 @@ EOF
 }
 
 ROOTFS_POSTPROCESS_COMMAND:append = " tinything_sshd_key_only; "
+
+# The release key too, once it is committed (ticket 16), so a dev Device also
+# takes release-signed App and OS updates. Until then the dev image builds
+# without it.
+IMAGE_INSTALL += "${@'tinything-update-keys-release' if os.path.isfile(d.expand('${TINYTHING_REPO_DIR}/keys/release/device-update.pub')) else ''}"
