@@ -2,7 +2,7 @@ use app_package::TrustedKeys;
 use clap::Parser;
 use clap::ValueEnum;
 use device_crash::{CrashDir, install_panic_hook};
-use device_daemon::os_update::FwEnv;
+use device_daemon::os_update::{FwEnv, HistoryFolder};
 use device_daemon::{
     AppDir, AppSupervisor, AppUpdateConfig, BacklightOutput, DEVICE_DAEMON_VERSION, DaemonConfig,
     DeviceDaemon, LoggingBacklight, NoRebooter, NoSupervisor, OsUpdateConfig, RamLog, Rebooter,
@@ -127,7 +127,7 @@ impl Args {
     /// Device's Slots and boot environment. Trusts no key when the key folder
     /// cannot be read (logged).
     fn os_updates(&self) -> Option<OsUpdateConfig> {
-        let history_folder = self.os_updates.clone()?;
+        let history_folder = self.os_updates.as_ref()?;
         let rebooter: Arc<dyn Rebooter> = match self.rebooter? {
             RebooterKind::Systemd => Arc::new(SystemdRebooter::default()),
             RebooterKind::None => Arc::new(NoRebooter),
@@ -135,7 +135,7 @@ impl Args {
         Some(OsUpdateConfig {
             slots: SlotDevices::device(),
             boot_env: Arc::new(FwEnv::new()),
-            history_folder,
+            history: Arc::new(HistoryFolder::new(history_folder)),
             trusted_keys: self.trusted_keys(),
             rebooter,
             os_release: PathBuf::from("/etc/os-release"),
@@ -365,7 +365,10 @@ mod tests {
         .expect("OS updates");
 
         assert_eq!(config.slots, SlotDevices::device());
-        assert_eq!(config.history_folder, Path::new("/var/lib/tinything/os"));
+        assert_eq!(
+            format!("{:?}", config.history),
+            format!("{:?}", HistoryFolder::new("/var/lib/tinything/os"))
+        );
         assert!(config.trusted_keys.is_empty());
     }
 

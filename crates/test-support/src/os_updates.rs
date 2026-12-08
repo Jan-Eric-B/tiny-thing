@@ -12,7 +12,7 @@
 //! ```
 
 use crate::{AppUpdateDaemon, FakeBoot};
-use device_daemon::{OsUpdateConfig, Rebooter};
+use device_daemon::{HistoryFolder, OsUpdateConfig, Rebooter};
 use os_package::{OsPackage, SigningKey, TrustedKeys};
 use protocol::SoftwareVersion;
 use std::path::{Path, PathBuf};
@@ -53,7 +53,7 @@ impl OsParts {
         OsUpdateConfig {
             slots: self.boot.slot_devices(),
             boot_env: Arc::new(self.boot.clone()),
-            history_folder: self.history_folder.clone(),
+            history: Arc::new(HistoryFolder::new(&self.history_folder)),
             trusted_keys: TrustedKeys::from_keys([key.verifying_key()]),
             rebooter: self.rebooter.clone(),
             os_release: self.boot.os_release_path(),

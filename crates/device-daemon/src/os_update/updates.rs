@@ -3,7 +3,7 @@
 //! runner keeps up to date ([`Phase`], the history, the status).
 
 use super::boot_env::BootEnv;
-use super::history::{HistoryFile, OsHistory};
+use super::history::{HistoryStorage, OsHistory};
 use super::rebooter::Rebooter;
 use super::runner::Runner;
 use super::slots::{Booted, Inactive, SlotDevices};
@@ -24,9 +24,10 @@ pub struct OsUpdateConfig {
     pub slots: SlotDevices,
     /// U-Boot's boot environment.
     pub boot_env: Arc<dyn BootEnv>,
-    /// The folder of the OS update history (`state`), on the data partition
-    /// both Slots share: `/var/lib/tinything/os` on the Device.
-    pub history_folder: PathBuf,
+    /// Where the OS update history is kept, on the data partition both
+    /// Slots share: a [`HistoryFolder`](super::HistoryFolder) of
+    /// `/var/lib/tinything/os` on the Device.
+    pub history: Arc<dyn HistoryStorage>,
     /// The keys packages must be signed with (the Device update keys, the
     /// same as for App updates); none refuses every package.
     pub trusted_keys: os_package::TrustedKeys,
@@ -109,7 +110,7 @@ pub(super) struct Inner {
     pub(super) slots: SlotDevices,
     pub(super) boot_env: Arc<dyn BootEnv>,
     pub(super) os_release: PathBuf,
-    history_file: HistoryFile,
+    history_storage: Arc<dyn HistoryStorage>,
     /// The history as last saved (or about to be: a change that failed
     /// leaves it as it was, and is applied again). Locked only off the
     /// Device daemon's thread, around a whole step; the Device daemon's
@@ -173,7 +174,7 @@ impl OsUpdates {
                 slots: config.slots,
                 boot_env: config.boot_env,
                 os_release: config.os_release,
-                history_file: HistoryFile::in_folder(&config.history_folder),
+                history_storage: config.history,
                 history: Mutex::default(),
                 status,
                 gate: watch::Sender::new(Gate {
@@ -218,7 +219,7 @@ impl OsUpdates {
     /// Blocks.
     pub(crate) fn load_history(&self) -> io::Result<OsHistory> {
         let mut history = lock(&self.inner.history);
-        let loaded = self.inner.history_file.load()?;
+        let loaded = OsHistory::load(&*self.inner.history_storage)?;
         *history = loaded.clone();
         self.publish(|gate| gate.history = loaded.clone());
         Ok(loaded)
@@ -247,8 +248,8 @@ impl OsUpdates {
     ) -> io::Result<(OsHistory, T)> {
         let mut history = lock(&self.inner.history);
         let (change, found) = step(&history)?;
-        let file = &self.inner.history_file;
-        let next = change.apply(|history| file.save(history), &*self.inner.boot_env)?;
+        let storage = &*self.inner.history_storage;
+        let next = change.apply(|history| history.save_to(storage), &*self.inner.boot_env)?;
         *history = next.clone();
         self.publish(|gate| gate.history = next.clone());
         Ok((next, found))

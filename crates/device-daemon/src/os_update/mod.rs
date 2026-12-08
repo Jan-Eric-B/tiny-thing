@@ -16,8 +16,9 @@
 //! - [`SlotDevices`]: which Slot booted (`Booted`), and the Slots'
 //!   partitions, which an OS update streams into and reads back; only the
 //!   Slot not booted (`Inactive`) can be written.
-//! - `history`: the `state` file, where the last OS update has got to and
-//!   which packages failed.
+//! - `history`: where the last OS update has got to and which packages
+//!   failed, kept in a [`HistoryStorage`] ([`HistoryFolder`] on the Device:
+//!   the `state` file).
 //! - `steps`: each step of an OS update as a `Change` to the history and
 //!   the boot environment, and `Change::apply`, the one order every change
 //!   is persisted in: the history first, then the boot environment.
@@ -84,6 +85,7 @@ mod updates;
 
 pub use boot_env::{BootEnv, FW_TIMEOUT, FwEnv};
 pub use boot_vars::EnvWrites;
+pub use history::{HistoryFolder, HistoryStorage};
 pub use rebooter::{NoRebooter, Rebooter, SystemdRebooter};
 pub use slots::{MountedRoot, SlotDevices, SlotPart};
 pub use updates::{OsUpdateConfig, OsUpdates};

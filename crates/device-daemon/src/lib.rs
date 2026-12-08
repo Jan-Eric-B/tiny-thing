@@ -61,7 +61,8 @@ pub use app_update::{
 };
 pub use backlight::{BacklightOutput, LoggingBacklight, SysfsBacklight};
 pub use os_update::{
-    NoRebooter, OsUpdateConfig, OsUpdates, Rebooter, SlotDevices, SystemdRebooter,
+    HistoryFolder, HistoryStorage, NoRebooter, OsUpdateConfig, OsUpdates, Rebooter, SlotDevices,
+    SystemdRebooter,
 };
 pub use ram_log::{Chunks, RamLog};
 

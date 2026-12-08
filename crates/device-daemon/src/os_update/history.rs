@@ -1,6 +1,7 @@
 //! What the Device daemon keeps about OS updates across reboots, also across
-//! a fall back to the other Slot: the `state` file on the data partition,
-//! which both Slots share ([`OsHistory`]). Which Slot boots and which one is
+//! a fall back to the other Slot ([`OsHistory`]): on the data partition,
+//! which both Slots share, in a [`HistoryStorage`] (the `state` file of a
+//! [`HistoryFolder`] on the Device). Which Slot boots and which one is
 //! on trial is not here but in the boot environment
 //! ([`boot_vars`](super::boot_vars)), which U-Boot reads.
 //!
@@ -110,57 +111,65 @@ impl OsOutcome {
     }
 }
 
-/// The `state` file in a folder on the data partition, which both Slots
-/// share (`/var/lib/tinything/os` on the Device).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HistoryFile {
-    path: PathBuf,
+/// Where the history is kept: the bytes of its last save, on the data
+/// partition both Slots share. On the Device [`HistoryFolder`] keeps them;
+/// what they mean (their format, what an unreadable history becomes) is the
+/// history's own ([`OsHistory::load`], [`OsHistory::save_to`]).
+///
+/// Every call blocks, on the Device for as long as the data partition takes:
+/// the runner makes them off the Device daemon's thread, as it does the
+/// [`BootEnv`](super::BootEnv)'s.
+pub trait HistoryStorage: Send + Sync + std::fmt::Debug {
+    /// The bytes last saved; `None` when none were saved yet, or they were
+    /// set aside since. An error only when they cannot be read at all.
+    fn read(&self) -> io::Result<Option<Vec<u8>>>;
+
+    /// Replaces the bytes with `bytes`, on the storage when this returns.
+    /// All or nothing: a power loss during it leaves the old bytes or the
+    /// new ones, never a mix.
+    fn save(&self, bytes: &[u8]) -> io::Result<()>;
+
+    /// Sets the bytes aside (they do not read as a history) for a person to
+    /// look at: none are read from then on, until the next save.
+    fn set_aside(&self) -> io::Result<()>;
 }
 
-impl HistoryFile {
-    /// The `state` file in `folder`.
-    pub(crate) fn in_folder(folder: &Path) -> Self {
+/// The history in the `state` file of a folder on the data partition, which
+/// both Slots share (`/var/lib/tinything/os` on the Device); bytes set aside
+/// go to `state.unreadable` next to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryFolder {
+    state: PathBuf,
+}
+
+impl HistoryFolder {
+    /// The `state` file in `folder` (made, with the folder, at the first
+    /// save).
+    pub fn new(folder: impl AsRef<Path>) -> Self {
         Self {
-            path: folder.join("state"),
+            state: folder.as_ref().join("state"),
+        }
+    }
+}
+
+impl HistoryStorage for HistoryFolder {
+    fn read(&self) -> io::Result<Option<Vec<u8>>> {
+        match std::fs::read(&self.state) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
-    /// The history the file holds: none yet when there is no file, and none
-    /// either when its bytes do not decode (damaged, another format), which
-    /// are set aside as `state.unreadable` for a person to look at. An error
-    /// only when the file cannot be read at all: that says nothing about the
-    /// history, so read it again later.
-    ///
-    /// Blocks: run it off the Device daemon's thread.
-    pub(crate) fn load(&self) -> io::Result<OsHistory> {
-        let bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(OsHistory::default());
-            }
-            Err(error) => return Err(error),
-        };
-        match OsHistory::from_bytes(&bytes) {
-            Ok(history) => Ok(history),
-            Err(error) => {
-                tracing::error!(%error, path = %self.path.display(), "the OS update history cannot be read; starting a new one");
-                let aside = self.path.with_file_name("state.unreadable");
-                if let Err(error) = std::fs::rename(&self.path, &aside) {
-                    tracing::warn!(%error, "cannot set the unreadable OS update history aside");
-                }
-                Ok(OsHistory::default())
-            }
-        }
-    }
-
-    /// Saves `history`, on the storage when this returns (made with its
-    /// folder if there is none yet). For [`Change::apply`](super::steps::Change::apply)
-    /// only; blocks.
-    pub(crate) fn save(&self, history: &OsHistory) -> io::Result<()> {
-        if let Some(folder) = self.path.parent() {
+    fn save(&self, bytes: &[u8]) -> io::Result<()> {
+        if let Some(folder) = self.state.parent() {
             std::fs::create_dir_all(folder)?;
         }
-        persisted::write_replacing(&self.path, &history.to_bytes())
+        persisted::write_replacing(&self.state, bytes)
+    }
+
+    fn set_aside(&self) -> io::Result<()> {
+        std::fs::rename(&self.state, self.state.with_file_name("state.unreadable"))
     }
 }
 
@@ -284,6 +293,35 @@ impl OsHistory {
             outcome,
             ..self.clone()
         }
+    }
+
+    /// The history `storage` holds: none yet when it holds no bytes, and none
+    /// either when its bytes do not decode (damaged, another format), which
+    /// are set aside for a person to look at. An error only when they cannot
+    /// be read at all: that says nothing about the history, so read it again
+    /// later.
+    ///
+    /// Blocks: run it off the Device daemon's thread.
+    pub(crate) fn load(storage: &dyn HistoryStorage) -> io::Result<Self> {
+        let Some(bytes) = storage.read()? else {
+            return Ok(Self::default());
+        };
+        match Self::from_bytes(&bytes) {
+            Ok(history) => Ok(history),
+            Err(error) => {
+                tracing::error!(%error, ?storage, "the OS update history cannot be read; starting a new one");
+                if let Err(error) = storage.set_aside() {
+                    tracing::warn!(%error, "cannot set the unreadable OS update history aside");
+                }
+                Ok(Self::default())
+            }
+        }
+    }
+
+    /// Saves the history into `storage`, on the storage when this returns.
+    /// For [`Change::apply`](super::steps::Change::apply) only; blocks.
+    pub(crate) fn save_to(&self, storage: &dyn HistoryStorage) -> io::Result<()> {
+        storage.save(&self.to_bytes())
     }
 
     /// The `state` file's bytes: [`FORMAT`], then the history (postcard).
@@ -509,6 +547,43 @@ mod tests {
         assert_eq!(
             OsHistory::from_bytes(&[2, 0, 0]),
             Err(FormatError::Format(Some(2)))
+        );
+    }
+
+    #[test]
+    fn a_history_folder_keeps_the_last_save_in_its_state_file() {
+        let temp = test_support::TempFolder::new("history-folder");
+        let folder = temp.path().join("os");
+        let storage = HistoryFolder::new(&folder);
+        assert_eq!(storage.read().unwrap(), None);
+        let history = OsHistory::default().switching(os(1), Slot::B);
+
+        history.save_to(&storage).unwrap();
+        OsHistory::default()
+            .on_trial(os(1), Slot::B)
+            .save_to(&storage)
+            .unwrap();
+
+        let trial = OsHistory::default().on_trial(os(1), Slot::B);
+        assert_eq!(
+            std::fs::read(folder.join("state")).unwrap(),
+            trial.to_bytes()
+        );
+        assert_eq!(OsHistory::load(&storage).unwrap(), trial);
+    }
+
+    #[test]
+    fn an_unreadable_history_starts_a_new_one_and_is_set_aside() {
+        let temp = test_support::TempFolder::new("history-unreadable");
+        let storage = HistoryFolder::new(temp.path());
+        std::fs::write(temp.path().join("state"), [2, 0, 0]).unwrap();
+
+        assert_eq!(OsHistory::load(&storage).unwrap(), OsHistory::default());
+
+        assert_eq!(storage.read().unwrap(), None);
+        assert_eq!(
+            std::fs::read(temp.path().join("state.unreadable")).unwrap(),
+            [2, 0, 0]
         );
     }
 }
