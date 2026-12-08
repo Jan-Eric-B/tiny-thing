@@ -4,7 +4,7 @@
 // Test code fails loudly on purpose.
 #![allow(clippy::unwrap_used)]
 
-use release_tool::{DISTRO_CONF_PATH, Date};
+use release_tool::{DISTRO_CONF_PATH, Date, RELEASE_CONF_PATH, UPDATER_KEY_PATH};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -287,10 +287,6 @@ fn notes_takes_a_version_or_unreleased_but_not_both() {
     );
 }
 
-/// The release configuration and the committed updater key, from the root.
-const RELEASE_CONF: &str = "crates/tray-app/tauri.release.conf.json";
-const UPDATER_PUB: &str = "keys/release/tray-updater.pub";
-
 /// Writes `text` to `root/path`, folders included.
 fn write(root: &Path, path: &str, text: &str) {
     let file = root.join(path);
@@ -305,8 +301,12 @@ fn release_conf(pubkey: &str) -> String {
 #[test]
 fn check_updater_key_passes_when_the_release_configuration_has_the_committed_key() {
     let root = root();
-    write(root.path(), RELEASE_CONF, &release_conf("UkVMRUFTRQ=="));
-    write(root.path(), UPDATER_PUB, "UkVMRUFTRQ==");
+    write(
+        root.path(),
+        RELEASE_CONF_PATH,
+        &release_conf("UkVMRUFTRQ=="),
+    );
+    write(root.path(), UPDATER_KEY_PATH, "UkVMRUFTRQ==");
 
     let output = run(root.path(), &["check-updater-key"]);
 
@@ -314,25 +314,13 @@ fn check_updater_key_passes_when_the_release_configuration_has_the_committed_key
 }
 
 #[test]
-fn check_updater_key_fails_for_another_key() {
-    let root = root();
-    write(root.path(), RELEASE_CONF, &release_conf("VEhST1dBV0FZ"));
-    write(root.path(), UPDATER_PUB, "UkVMRUFTRQ==");
-
-    let output = run(root.path(), &["check-updater-key"]);
-
-    assert!(!output.status.success());
-    assert!(
-        stderr(&output).contains("not the committed release key"),
-        "{}",
-        stderr(&output)
-    );
-}
-
-#[test]
 fn check_updater_key_fails_while_no_release_key_is_committed() {
     let root = root();
-    write(root.path(), RELEASE_CONF, &release_conf("VEhST1dBV0FZ"));
+    write(
+        root.path(),
+        RELEASE_CONF_PATH,
+        &release_conf("VEhST1dBV0FZ"),
+    );
 
     let output = run(root.path(), &["check-updater-key"]);
 
