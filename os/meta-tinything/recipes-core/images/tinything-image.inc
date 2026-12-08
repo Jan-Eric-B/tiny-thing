@@ -39,17 +39,18 @@ ROOTFS_POSTPROCESS_COMMAND:append = " tinything_no_vt_getty; "
 
 # Standalone squashfs so root_a can be flashed alone during bring-up.
 IMAGE_FSTYPES = "wic squashfs"
-WKS_FILE = "superbird-mainline.wks.in"
+# The fork's partition layout, but boot_a and boot_b are copies of boot.vfat
+# (files/wic/tinything.wks.in): a Flash writes the same boot partition an OS
+# update writes, so the two cannot drift apart.
+WKS_FILE = "tinything.wks.in"
 
+# The env partition's image and boot.vfat, the boot partition's FAT image
+# (kernel, device tree, extlinux.conf and logo.bmp), which `just os-package`
+# also signs into an OS update package together with the squashfs (ADR-0011).
 do_image_wic[depends] += " \
-    virtual/kernel:do_deploy \
     superbird-uenv:do_deploy \
-    superbird-extlinux:do_deploy \
-    superbird-logo:do_deploy \
+    superbird-boot-vfat:do_deploy \
 "
 
 # U-Boot ships separately for boot0/boot1, not packed into the wic GPT.
-# superbird-boot-vfat deploys boot.vfat, the boot partition's FAT image, which
-# `just os-package` signs into an OS update package together with the
-# squashfs (ADR-0011).
 EXTRA_IMAGEDEPENDS += "superbird-uboot superbird-boot-vfat"

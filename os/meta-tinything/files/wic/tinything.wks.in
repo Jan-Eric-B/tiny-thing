@@ -1,0 +1,20 @@
+# TinyThing: the fork's superbird-mainline.wks.in (meta-superbird/files/wic)
+# with one change: boot_a and boot_b are boot.vfat from superbird-boot-vfat,
+# copied byte for byte (rawcopy), the same FAT image an OS update writes into a
+# Slot (ADR-0011). A Flash and an OS update then put the same boot partition on
+# the Device, logo.bmp included. No --label on them: rawcopy would relabel the
+# copy (dosfslabel) and change its bytes; the FAT label stays BOOT, which
+# nothing reads (U-Boot and Linux find the Slots by GPT name, --part-name).
+# boot.vfat is SUPERBIRD_BOOT_PART_SIZE MiB, so it fills the partition; wic
+# stops if it ever grows beyond it.
+#
+# env / boot_a / root_a / boot_b / root_b / bandaid; data is carved at first boot.
+
+part env     --source rawcopy --sourceparams="file=superbird-uenv.vfat" --part-name env     --label env     --fstype=vfat --align 4096 --fixed-size ${SUPERBIRD_ENV_PART_SIZE}M
+part boot_a  --source rawcopy --sourceparams="file=boot.vfat"           --part-name boot_a                  --fstype=vfat --align 4096 --fixed-size ${SUPERBIRD_BOOT_PART_SIZE}M
+part root_a  --source rootfs                                            --part-name root_a                  --fstype=${SUPERBIRD_WKS_ROOTFS_FSTYPE} --align 4096 --fixed-size ${SUPERBIRD_ROOT_PART_SIZE}M
+part boot_b  --source rawcopy --sourceparams="file=boot.vfat"           --part-name boot_b                  --fstype=vfat --align 4096 --fixed-size ${SUPERBIRD_BOOT_PART_SIZE}M
+part root_b  --source rootfs                                            --part-name root_b                  --fstype=${SUPERBIRD_WKS_ROOTFS_FSTYPE} --align 4096 --fixed-size ${SUPERBIRD_ROOT_PART_SIZE}M
+part bandaid                                                            --part-name bandaid --label bandaid --fstype=ext4 --align 4096 --fixed-size ${SUPERBIRD_BANDAID_PART_SIZE}M
+
+bootloader --ptable gpt
