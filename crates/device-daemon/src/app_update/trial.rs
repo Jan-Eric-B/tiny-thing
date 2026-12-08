@@ -11,7 +11,9 @@
 //! What the rule does not count against a Device app, so a good one is not
 //! rolled back for it:
 //!
-//! - Links opened before the trial began (the Device app being replaced).
+//! - Links opened before the restart that began the trial (the Device app
+//!   being replaced). A link opened during the restart counts: the new
+//!   Device app may connect before the Device daemon is done noting it.
 //! - A link that reports another version: that is not the new Device app (the
 //!   old one reconnecting just before it is stopped, say); it is ignored, and
 //!   only names the reason if the deadline passes.
@@ -66,6 +68,9 @@ pub enum Decision {
 pub struct Trial {
     /// The version the Device app must report; `None`: any.
     expected: Option<SoftwareVersion>,
+    /// The first link that counts: the links before it belong to the Device
+    /// app being replaced.
+    first: LinkId,
     deadline: Instant,
     watched: Option<Watched>,
     saw_wrong_version: bool,
@@ -83,22 +88,26 @@ struct Watched {
 }
 
 impl Trial {
-    /// A trial of a Device app that must report `expected`, starting `now`.
+    /// A trial of a Device app that must report `expected`, starting `now`,
+    /// of the links from `first` on: take it before asking for the restart
+    /// ([`AppHealth::next_link`](super::health::AppHealth::next_link)), so a
+    /// new Device app that links before the restart returns counts.
     #[must_use]
-    pub fn start(expected: SoftwareVersion, now: Instant) -> Self {
-        Self::new(Some(expected), now)
+    pub fn start(expected: SoftwareVersion, first: LinkId, now: Instant) -> Self {
+        Self::new(Some(expected), first, now)
     }
 
     /// A trial of a Device app of any version, starting `now`: the first
     /// link since then that reports a version is the one watched.
     #[must_use]
     pub fn any_version(now: Instant) -> Self {
-        Self::new(None, now)
+        Self::new(None, LinkId(0), now)
     }
 
-    fn new(expected: Option<SoftwareVersion>, now: Instant) -> Self {
+    fn new(expected: Option<SoftwareVersion>, first: LinkId, now: Instant) -> Self {
         Self {
             expected,
+            first,
             deadline: now + TRIAL_DEADLINE,
             watched: None,
             saw_wrong_version: false,
@@ -111,6 +120,7 @@ impl Trial {
     /// [`Decision::Unhealthy`], the trial is over.
     pub fn on(&mut self, event: TrialEvent, now: Instant) -> Decision {
         if let TrialEvent::Link(event) = event
+            && event.link() >= self.first
             && let Some(failed) = self.take(event, now)
         {
             return failed;
@@ -206,7 +216,7 @@ mod tests {
         fn new() -> Self {
             let t0 = Instant::now();
             Self {
-                trial: Trial::start(NEW, t0),
+                trial: Trial::start(NEW, LinkId(1), t0),
                 t0,
             }
         }
@@ -237,6 +247,23 @@ mod tests {
             Decision::WaitUntil(run.t0 + seconds(32))
         );
         assert_eq!(run.timer(seconds(32)), Decision::Healthy);
+    }
+
+    #[test]
+    fn a_link_opened_before_the_first_that_counts_is_left_out() {
+        let mut run = Run::new();
+        run.at(seconds(0), LinkEvent::Opened(LinkId(0)));
+        run.at(seconds(0), LinkEvent::Version(LinkId(0), NEW));
+        run.at(seconds(1), LinkEvent::Drawn(LinkId(0)));
+
+        assert_eq!(
+            run.at(seconds(2), LinkEvent::Ended(LinkId(0))),
+            Decision::WaitUntil(run.t0 + seconds(60))
+        );
+        assert_eq!(
+            run.timer(seconds(60)),
+            Decision::Unhealthy(RollbackReason::NeverHealthy)
+        );
     }
 
     #[test]

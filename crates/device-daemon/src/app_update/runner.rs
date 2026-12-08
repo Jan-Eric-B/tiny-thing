@@ -5,7 +5,7 @@
 //! the App update fields of the Device status.
 
 use super::disk::{self, CommitError, Install, PrepareError};
-use super::health::{AppHealth, LinkEvent};
+use super::health::{AppHealth, LinkEvent, LinkId};
 use super::state::UpdateState;
 use super::trial::{Decision, Trial, TrialEvent};
 use super::{
@@ -17,7 +17,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 
@@ -70,7 +70,7 @@ impl Runner {
         health: AppHealth,
         mut events: broadcast::Receiver<LinkEvent>,
     ) {
-        let Some(mut trial) = self.open(&health, &mut events).await else {
+        let Some(mut trial) = self.open(&health).await else {
             return;
         };
         let mut wake = trial
@@ -84,7 +84,7 @@ impl Runner {
                         let _ = blocking(move || remove_staged(&staged.path)).await;
                         continue;
                     }
-                    trial = self.install(staged, &mut events).await;
+                    trial = self.install(staged, &health).await;
                     trial.as_mut().map(|trial| trial.on(TrialEvent::Timer, Instant::now()))
                 }
                 event = events.recv() => match event {
@@ -121,11 +121,7 @@ impl Runner {
     /// the switch and the restart). A `state` that cannot be read and links
     /// that cannot be written are tried again until they work. `None` when
     /// the folder cannot be used.
-    async fn open(
-        &mut self,
-        health: &AppHealth,
-        events: &mut broadcast::Receiver<LinkEvent>,
-    ) -> Option<Option<Trial>> {
+    async fn open(&mut self, health: &AppHealth) -> Option<Option<Trial>> {
         // A state that cannot be read is tried again; a folder that cannot be
         // used is given up on.
         let prepared = until_done_or_given_up("cannot get App updates ready", || {
@@ -163,7 +159,7 @@ impl Runner {
             // Every link opened before the restart is asked for belongs to
             // the Device app it stops.
             let first = health.next_link();
-            let trial = self.restart_and_start_trial(events).await;
+            let trial = self.restart_and_start_trial(first).await;
             self.updates
                 .publish(|gate| gate.restarted_at_start = Some(first));
             trial
@@ -187,11 +183,7 @@ impl Runner {
 
     /// Moves `staged` into place, switches to it and starts the Device app
     /// again; the trial that follows, or `None` when nothing was switched.
-    async fn install(
-        &mut self,
-        staged: Staged,
-        events: &mut broadcast::Receiver<LinkEvent>,
-    ) -> Option<Trial> {
+    async fn install(&mut self, staged: Staged, health: &AppHealth) -> Option<Trial> {
         let app = identity_of(&staged.manifest);
         self.publish(Phase::Installing);
         let installed = self.updates.inner.status.borrow().update.installed_app;
@@ -229,7 +221,7 @@ impl Runner {
             }
         }
         tracing::info!(version = %app.version, sha256 = %app.sha256, "new Device app installed; on trial");
-        let trial = self.restart_and_start_trial(events).await;
+        let trial = self.restart_and_start_trial(health.next_link()).await;
         let installed = self.installed().await;
         self.updates.set_status(|status| {
             status.installed_app = installed;
@@ -240,22 +232,18 @@ impl Runner {
     }
 
     /// Has the Device app started again, then starts the trial of the one
-    /// on trial, if one is: only links opened from here on count. The links that
-    /// opened before are left out even when they open during the restart
-    /// (the Device app being replaced reconnecting): `systemctl --no-block`
-    /// returns long before a new Device app can connect.
-    async fn restart_and_start_trial(
-        &mut self,
-        events: &mut broadcast::Receiver<LinkEvent>,
-    ) -> Option<Trial> {
+    /// on trial, if one is, of the links from `first` on: the next link when
+    /// the restart was about to be asked for. The links before it belong to
+    /// the Device app being replaced and stay out; the new Device app counts
+    /// even when it links before the restart returns, as it can while the
+    /// restart is noted on the disk, and its events wait in the feed. A link
+    /// of the Device app being replaced that opens during the restart counts
+    /// too; the trial ignores it when it reports another version.
+    async fn restart_and_start_trial(&mut self, first: LinkId) -> Option<Trial> {
         self.restart().await;
-        while !matches!(
-            events.try_recv(),
-            Err(TryRecvError::Empty | TryRecvError::Closed)
-        ) {}
         self.state
             .on_trial()
-            .map(|app| Trial::start(app.version, Instant::now()))
+            .map(|app| Trial::start(app.version, first, Instant::now()))
     }
 
     /// The new Device app passed its trial: keep it.
@@ -427,7 +415,9 @@ async fn sleep_until(wake: Option<Decision>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_update::health::LinkGuard;
     use crate::app_update::layout::{Faults, Loaded};
+    use crate::app_update::trial::{HEALTHY_HOLD, TRIAL_DEADLINE};
     use crate::app_update::{AppDir, AppUpdateConfig};
     use app_package::{AppInfo, SigningKey, TrustedKeys};
     use protocol::local::LOCAL_PROTOCOL_VERSION;
@@ -564,19 +554,72 @@ mod tests {
         dir: AppDir,
         supervisor: Arc<dyn AppSupervisor>,
     ) -> (watch::Sender<DeviceStatus>, AppUpdates) {
+        running_with(dir, supervisor, AppHealth::default())
+    }
+
+    /// [`running`], following the Device app's links on `health`.
+    fn running_with(
+        dir: AppDir,
+        supervisor: Arc<dyn AppSupervisor>,
+        health: AppHealth,
+    ) -> (watch::Sender<DeviceStatus>, AppUpdates) {
         let status = watch::Sender::new(DeviceStatus::default());
         let (updates, runner) = AppUpdates::new(
             AppUpdateConfig::new(dir, TrustedKeys::none(), supervisor),
             status.clone(),
             crate::update_kinds::UnderWay::default(),
         );
-        let health = super::super::AppHealth::default();
         let feed = health.subscribe();
         tokio::spawn(async move {
             // The feed stays open for as long as the runner runs.
             runner.run(health, feed).await;
         });
         (status, updates)
+    }
+
+    /// A supervisor whose Device app, at `version`, has connected, reported
+    /// its version and drawn by the time a restart returns: a fast Device
+    /// app, or a Device daemon slow to note the restart.
+    #[derive(Debug)]
+    struct LinksAtOnce {
+        health: AppHealth,
+        version: SoftwareVersion,
+        link: Mutex<Option<LinkGuard>>,
+    }
+
+    impl AppSupervisor for LinksAtOnce {
+        fn restart(&self) -> io::Result<()> {
+            let mut link = self.link.lock().unwrap();
+            // The Device app running stops, and its link ends.
+            link.take();
+            let new = self.health.opened();
+            self.health
+                .publish(LinkEvent::Version(new.id(), self.version));
+            self.health.publish(LinkEvent::Drawn(new.id()));
+            *link = Some(new);
+            Ok(())
+        }
+    }
+
+    /// A new Device app that links during its restart, before the trial
+    /// begins, still counts for the trial: it is kept after its 30 seconds,
+    /// not rolled back at the trial's deadline for never having linked.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_device_app_that_links_during_its_restart_passes_its_trial() {
+        let on_trial = on_trial("runner-links-during-restart");
+        let health = AppHealth::default();
+        let supervisor = Arc::new(LinksAtOnce {
+            health: health.clone(),
+            version: on_trial.app.version,
+            link: Mutex::default(),
+        });
+
+        let (status, updates) = running_with(on_trial.dir.clone(), supervisor, health);
+        updates.opened().await;
+        tokio::time::sleep(HEALTHY_HOLD + TRIAL_DEADLINE).await;
+
+        assert_eq!(status.borrow().update.app_update, AppUpdateState::Idle);
+        assert_eq!(status.borrow().update.installed_app, Some(on_trial.app));
     }
 
     /// A link that cannot be written while the folder is got ready at start
