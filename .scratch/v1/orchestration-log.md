@@ -389,3 +389,5 @@ Start here; this replaces the "Next session" list above where they differ.
 - **O7:** shrink patch 0029 only after the user's ticket 29 screen check (next session).
 - **Ticket 29 screen check:** next session.
 - **Ticket 16 P6:** a wizard script for the release keys (agent in `../tt-wiz`); the user runs it.
+- **Ticket 30 answers:** separate OS version (not one version for everything); a release Tray app never updates a dev image; the release `.ttos` is signed on the build VM with the key from stdin; on metered or roaming connections the download waits, with "Download now"; "Check for updates" does not gate it. Revision of ticket 30 and ADR-0012 in `../tt-30b`.
+- **adbd:** done (switch moved to `/var/lib/tinything/usb-debugging-enabled`; verified on the Device; left off).
