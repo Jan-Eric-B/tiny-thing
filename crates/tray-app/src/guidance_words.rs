@@ -4,7 +4,7 @@
 //! the plugged-in Car Thing calls for ([`Guidance`]). Pure, so it is tested
 //! without a window.
 
-use crate::links::Page;
+use crate::links::{Page, RELEASES_URL};
 use serde::Serialize;
 use tray_core::guidance::{FLASHTHING_VERSION, FLASHTHING_WINDOWS_SHA256, Guidance, GuidanceKind};
 use tray_core::usb::OldFirmware;
@@ -13,19 +13,13 @@ use tray_core::usb::OldFirmware;
 const FLASHTHING_WINDOWS_EXE: &str = "flashthing-cli-windows-x86_64.exe";
 
 /// The TinyThing OS image of this version: an asset of its GitHub Release,
-/// uploaded by hand (the OS is built on the build VM, ADR-0005), named
-/// `tinything-os-<version>-flashthing.zip`.
+/// named `tinything-os-<version>-flashthing.zip`. The OS is built on the build
+/// VM (ADR-0005): `just release-asset` in `os/` names the release image's
+/// Flash zip so and the maintainer uploads it; the Publish workflow
+/// (`release-tool check-release-assets`) holds the release back until it is
+/// there. Downloaded from `releases/download/v<version>/` of [`RELEASES_URL`].
 const IMAGE_ZIP: &str = concat!(
     "tinything-os-",
-    env!("CARGO_PKG_VERSION"),
-    "-flashthing.zip"
-);
-
-/// Where [`IMAGE_ZIP`] is downloaded from: the release of this version.
-const IMAGE_URL: &str = concat!(
-    "https://github.com/Jan-Eric-B/tiny-thing/releases/download/v",
-    env!("CARGO_PKG_VERSION"),
-    "/tinything-os-",
     env!("CARGO_PKG_VERSION"),
     "-flashthing.zip"
 );
@@ -152,7 +146,7 @@ fn flash_view() -> GuidanceView {
             ),
             step_with_code(
                 "Download the TinyThing OS image of this version into the same folder:",
-                IMAGE_URL,
+                &format!("{RELEASES_URL}/download/v{}/{IMAGE_ZIP}", env!("CARGO_PKG_VERSION")),
             ),
             step_with_link(
                 "Once per computer, the Car Thing needs the WinUSB driver, which the free tool Zadig binds to it. Download Zadig from its page:",
@@ -402,6 +396,14 @@ mod tests {
             code(&view.steps[flash]),
             Some(format!(r".\flashthing-cli-windows-x86_64.exe '.\{zip}'").as_str())
         );
+    }
+
+    /// The publish check (`release-tool check-release-assets`) holds a
+    /// release back until it has an asset of exactly this name.
+    #[test]
+    fn the_image_is_an_asset_the_publish_check_requires() {
+        let version: release_tool::Version = env!("CARGO_PKG_VERSION").parse().unwrap();
+        assert!(release_tool::release_assets(version).contains(&IMAGE_ZIP.to_owned()));
     }
 
     #[test]

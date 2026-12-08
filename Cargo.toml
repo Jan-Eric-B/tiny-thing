@@ -19,6 +19,7 @@ test-support = { path = "crates/test-support" }
 app-package = { path = "crates/app-package" }
 package-signing = { path = "crates/package-signing" }
 os-package = { path = "crates/os-package" }
+release-tool = { path = "crates/release-tool" }
 
 clap = { version = "4.6.9", features = ["derive"] }
 # Signs and checks update packages (pure Rust). Its curve25519-dalek is

@@ -7839,6 +7839,7 @@ dependencies = [
  "image",
  "os-package",
  "protocol",
+ "release-tool",
  "serde",
  "serde_json",
  "tauri",

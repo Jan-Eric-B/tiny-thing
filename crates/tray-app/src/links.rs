@@ -13,8 +13,9 @@ use serde::{Serialize, Serializer};
 const ZADIG_URL: &str = "https://zadig.akeo.ie/";
 
 /// The page of TinyThing's releases, for a build that does not update
-/// itself. Written as the webview reports it, like [`ZADIG_URL`].
-const RELEASES_URL: &str = "https://github.com/Jan-Eric-B/tiny-thing/releases";
+/// itself. Written as the webview reports it, like [`ZADIG_URL`]. The
+/// Flash guidance downloads the OS image from below it.
+pub(crate) const RELEASES_URL: &str = "https://github.com/Jan-Eric-B/tiny-thing/releases";
 
 /// A page the settings window may open. Sent as its URL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
