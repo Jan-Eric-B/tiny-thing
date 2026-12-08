@@ -54,10 +54,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Device's system journal is kept in RAM only (at most 4 MiB; the Device log of record stays the Device daemon's 8 MiB RAM ring) and starts empty on every boot, so it no longer writes the eMMC; a journal kept on the data partition by an earlier image is removed at the next boot. Crash reports in `/var/lib/tinything/crashes` stay the only Device logs that survive a reboot.
 - The Device app starts without waiting for the USB network, adbd or the Device daemon, so the first screen (not connected) shows earlier; it connects to the Device daemon once that is up. Neither program waits for the network to be online.
 - When an OS update is cut short (power lost around the Slot switch or the Confirm, or a reset boot environment), Settings now says it was interrupted and will be sent again, instead of "failed (boot environment was reset)".
+- TinyThing OS no longer answers LLMNR name queries on the USB network. A new release image has no SSH and no ADB and accepts only Device updates signed with the TinyThing release key; its build stops while that key is missing and checks the finished root file system for SSH, ADB and the dev key.
 
 ### Fixed
 
 - A Device that ran an image from before 2026-12-06 now deletes its old system journal on flash at the first boot of a new OS, so only the RAM journal remains. The earlier cleanup rule never removed it.
 - When the Device does not come back after restarting for a TinyThing OS update, the tray tooltip now says "No link (Device restarting for TinyThing OS X)" instead of only "Restarting Device for TinyThing OS X" for as long as the link is gone.
+- The trial guard, which restarts a Device whose new OS never confirms itself, now also covers a boot that stalls before the basic system is up, and reports an unreadable boot environment as a failure instead of passing silently.
 
 [Unreleased]: https://github.com/Jan-Eric-B/tiny-thing/commits/main
