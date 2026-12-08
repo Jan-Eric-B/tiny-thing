@@ -15,7 +15,7 @@
 
 use crate::held::{Held, HoldPoint};
 use crate::os_updates::{FakeRebooter, OsParts};
-use crate::{FakeBoot, PATIENCE, RunningDaemon, TempFolder};
+use crate::{FakeBoot, FakeHistory, PATIENCE, RunningDaemon, TempFolder};
 use app_package::{AppInfo, Package, SigningKey, TrustedKeys};
 use device_daemon::app_update::DEVICE_TARGET;
 use device_daemon::{
@@ -297,8 +297,9 @@ pub async fn start_device_daemon_with_app_updates() -> AppUpdateDaemon {
 }
 
 /// [`start_device_daemon_with_app_updates`], that also applies OS updates
-/// to `boot`: packages signed by the same key, the history in the temporary
-/// folder, the Device rebooted by a [`FakeRebooter`] (which only counts).
+/// to `boot`: packages signed by the same key, the history a [`FakeHistory`]
+/// in the temporary folder, the Device rebooted by a [`FakeRebooter`] (which
+/// only counts).
 pub async fn start_device_daemon_with_os_updates(boot: FakeBoot) -> AppUpdateDaemon {
     start(Some(boot)).await
 }
@@ -319,7 +320,7 @@ async fn start(boot: Option<FakeBoot>) -> AppUpdateDaemon {
         app_dir,
         key,
         os: boot.map(|boot| OsParts {
-            history_folder: folder.path().join("os"),
+            history: FakeHistory::new(&folder.path().join("os"), &boot),
             boot,
             rebooter: Arc::new(FakeRebooter::default()),
         }),

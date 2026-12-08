@@ -22,9 +22,11 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 
 /// How long the runner waits before it tries again a step that must not be
-/// skipped (a switch of the links, a restart of the Device app), at first;
-/// it doubles up to [`MAX_RETRY_WAIT`].
-const FIRST_RETRY_WAIT: Duration = Duration::from_secs(1);
+/// skipped (a switch of the links, a restart of the Device app; each step of
+/// an OS update), at first; it doubles up to [`MAX_RETRY_WAIT`]. Public so a
+/// test on a paused clock can move it on by the wait after a failure it
+/// caused.
+pub const FIRST_RETRY_WAIT: Duration = Duration::from_secs(1);
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
 /// The runner of App updates ([module docs](self)).

@@ -4,7 +4,7 @@
 //! a paused clock kept still while messages travel over them, a capture of
 //! what is logged, a temporary folder, and a Device's boot for OS updates
 //! ([`FakeBoot`]: its boot environment, its Slots, and U-Boot's choice of
-//! Slot).
+//! Slot) with its OS update history ([`FakeHistory`]).
 //!
 //! A dev-dependency only. It depends on `device-daemon`, which also uses it in
 //! its own integration tests; Cargo allows that cycle for dev-dependencies,
@@ -15,6 +15,7 @@
 
 mod app_updates;
 mod fake_boot;
+mod fake_history;
 mod held;
 mod log_capture;
 mod os_updates;
@@ -25,6 +26,7 @@ pub use app_updates::{
     start_device_daemon_with_app_updates, start_device_daemon_with_os_updates,
 };
 pub use fake_boot::{EnvCut, FAKE_BOOT_PARTITION, FAKE_ROOT_PARTITION, FLASHED_VERSION, FakeBoot};
+pub use fake_history::{FakeHistory, SaveCut};
 pub use held::Held;
 pub use log_capture::{LogCapture, capture_logs};
 pub use os_updates::FakeRebooter;

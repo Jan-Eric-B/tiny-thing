@@ -6,12 +6,12 @@
 //! step short in every way it can end, and checks where the Device ends up.
 //!
 //! The Device daemon's `os_update` tests (`power_loss`) sweep power losses
-//! and failures through the real runner, the transfer and the start, so
+//! and failures, at every write of the boot environment and every save of
+//! the history, through the real runner, the transfer and the start, so
 //! they cannot drift from the runner's order as this copy of it can. This
 //! sweep stays for what they leave out, in milliseconds: the Device daemon
 //! stopped (systemd restarting it) at every write while the Device runs on,
-//! the power lost at the history's saves themselves, and an update after
-//! one Confirmed before.
+//! and an update after one Confirmed before.
 
 use crate::os_update::after_boot::{Boot, after_boot};
 use crate::os_update::boot_env::BootEnv;

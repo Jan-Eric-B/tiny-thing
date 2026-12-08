@@ -32,6 +32,7 @@ mod supervisor;
 mod trial;
 
 pub use layout::AppDir;
+pub use runner::FIRST_RETRY_WAIT;
 pub use supervisor::{AppSupervisor, NoSupervisor, SystemdSupervisor};
 
 pub(crate) use health::{AppHealth, LinkEvent, LinkId};

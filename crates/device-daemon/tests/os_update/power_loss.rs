@@ -15,39 +15,45 @@
 //!   history until the next boot, as nothing does once the power is gone;
 //! - the n-th write of the boot environment failing, the Device daemon
 //!   running on;
-//! - the n-th save of the history failing, the Device daemon running on
-//!   (the history file's temporary file is a folder for that save);
+//! - the n-th save of the history, cut by a power loss before it or after
+//!   it ([`SaveCut`]; the history is replaced all or nothing, so one torn
+//!   ends as one of those), with the same power as the boot environment's;
+//! - the n-th save of the history failing, the Device daemon running on;
 //! - the power lost while the package streams into the inactive Slot.
+//!
+//! The boot environment ([`FakeBoot`]) and the history ([`FakeHistory`])
+//! count their writes and cut them short themselves. A write that fails is
+//! taken again by the runner after [`FIRST_RETRY_WAIT`], which the clock is
+//! moved on by ([`serve_retry`]).
 //!
 //! What every case checks: a booted Slot holds the old TinyThing OS or the
 //! whole new one; one holding the new package the history did not Confirm
 //! is never kept (no trial, fresh tries); the booted Slot's partitions are
 //! never written; a good package ends Confirmed in its Slot (or, after a
-//! power loss tore the switch before it was written, fell back as a reset,
-//! not a failure) and is never refused as failed before; a bad one is given
+//! power loss cut the switch short once the history had saved it, fell back
+//! as interrupted, not a failure) and is never refused as failed before; a bad one is given
 //! up and the old Slot boots; and the end stays as it is over reboots.
 //!
 //! A bad TinyThing OS's Device app starts once the Device daemon's start
 //! has run, and crashes then: the start's save (Trial) and the give-up's
-//! follow each other with no write of the boot environment between them, and
-//! this way each one is a position of its own.
+//! are two steps, each cut short on its own.
 //!
 //! Each case runs on its own Device daemon, with the clock kept still only
 //! for that case; the sweeps are split per lifecycle, Slot and fault so that
 //! the test harness runs them side by side. A Device daemon stopped at a
 //! write without a power loss (systemd restarting it, the Device running on)
-//! is left to the crash-point sweep of the pure core (`os_update::sequences`).
+//! and an update after one Confirmed before are left to the crash-point
+//! sweep of the pure core (`os_update::sequences`).
 
 use super::*;
-use device_daemon::DEVICE_DAEMON_VERSION;
 use device_daemon::os_update::SlotPart;
+use device_daemon::{DEVICE_DAEMON_VERSION, FIRST_RETRY_WAIT};
 use os_package::OsPackage;
 use protocol::{FallbackReason, RefusedReason};
+use std::convert::Infallible;
 use std::fmt::Write as _;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use test_support::{
-    BUILTIN_APP, EnvCut, LogCapture, StandIn, advance_and_settle, capture_logs, keep_clock_still,
+    BUILTIN_APP, EnvCut, FakeHistory, SaveCut, StandIn, advance_and_settle, keep_clock_still,
     start_device_daemon_with_os_updates,
 };
 
@@ -65,8 +71,8 @@ enum Lifecycle {
 enum Fault {
     /// The n-th write of the boot environment ends as [`EnvCut`] says.
     Env(EnvCut),
-    /// The n-th save of the history fails once.
-    SaveFails,
+    /// The n-th save of the history ends as [`SaveCut`] says.
+    Save(SaveCut),
     /// The power goes while the package streams in (one position).
     PowerLostStreaming,
 }
@@ -76,7 +82,7 @@ enum Fault {
 async fn sweep(lifecycle: Lifecycle, from: Slot, fault: Fault) {
     let positions = match fault {
         Fault::Env(_) => clean_run(lifecycle, from).await.env_writes,
-        Fault::SaveFails => clean_run(lifecycle, from).await.saves,
+        Fault::Save(_) => clean_run(lifecycle, from).await.saves,
         Fault::PowerLostStreaming => 1,
     };
     if fault != Fault::PowerLostStreaming {
@@ -91,13 +97,17 @@ async fn sweep(lifecycle: Lifecycle, from: Slot, fault: Fault) {
             reset += 1;
         }
     }
-    // Only a power loss can tear the switch before it is written.
-    if !matches!(fault, Fault::Env(EnvCut::Torn | EnvCut::PowerLostBefore)) {
+    // Only a power loss can cut the switch short once the history has
+    // saved it.
+    if !matches!(
+        fault,
+        Fault::Env(EnvCut::Torn | EnvCut::PowerLostBefore) | Fault::Save(SaveCut::PowerLostAfter)
+    ) {
         assert_eq!(reset, 0, "{lifecycle:?} from {from} {fault:?}");
     }
 }
 
-/// How many writes and saves an update takes with nothing going wrong.
+/// How many writes and saves an update tries with nothing going wrong.
 struct Counted {
     env_writes: usize,
     saves: usize,
@@ -106,11 +116,12 @@ struct Counted {
 async fn clean_run(lifecycle: Lifecycle, from: Slot) -> Counted {
     let _still = keep_clock_still();
     let mut case = Case::new(lifecycle, from, None).await;
-    let first_write = case.daemon.boot().env_write_attempts();
+    let first_write = case.boot().env_write_attempts();
+    let first_save = case.history.save_attempts();
     let end = case.run().await;
     let counted = Counted {
-        env_writes: case.daemon.boot().env_write_attempts() - first_write,
-        saves: case.history.saves(),
+        env_writes: case.boot().env_write_attempts() - first_write,
+        saves: case.history.save_attempts() - first_save,
     };
     case.check_end(end).await;
     assert_eq!(
@@ -126,27 +137,26 @@ async fn clean_run(lifecycle: Lifecycle, from: Slot) -> Counted {
 /// Runs one update with `fault` at its position, and checks its end.
 async fn run_case(lifecycle: Lifecycle, from: Slot, fault: (Fault, usize)) -> End {
     let _still = keep_clock_still();
-    let logs = capture_logs("error");
     let mut case = Case::new(lifecycle, from, Some(fault)).await;
     let end = match fault.0 {
-        Fault::Env(EnvCut::Fails) | Fault::SaveFails => {
-            let history = Arc::clone(&case.history);
+        Fault::Env(EnvCut::Fails) | Fault::Save(SaveCut::Fails) => {
+            let (boot, history) = (case.boot().clone(), case.history.clone());
             tokio::select! {
                 end = case.run() => end,
-                never = serve_retries(&logs, &history) => match never {},
+                never = serve_retry(&boot, &history) => match never {},
             }
         }
         _ => case.run().await,
     };
     match fault.0 {
         Fault::Env(_) => assert!(
-            case.daemon.boot().env_write_cut().is_some(),
+            case.boot().env_write_cut().is_some(),
             "the write was never cut: {}",
             case.context()
         ),
-        Fault::SaveFails => assert!(
-            case.history.failed(),
-            "the save never failed: {}",
+        Fault::Save(_) => assert!(
+            case.history.save_cut().is_some(),
+            "the save was never cut: {}",
             case.context()
         ),
         Fault::PowerLostStreaming => assert!(
@@ -159,33 +169,31 @@ async fn run_case(lifecycle: Lifecycle, from: Slot, fault: (Fault, usize)) -> En
     end
 }
 
-/// Moves the clock on by the wait of every retry the Device daemon logs, so
-/// the step that failed is taken again; lets the history's save through
-/// before.
-async fn serve_retries(logs: &LogCapture, history: &HistoryFaults) -> std::convert::Infallible {
-    let mut served = 0;
-    loop {
+/// Serves the retry of the write that fails: once it has failed, the
+/// runner waits [`FIRST_RETRY_WAIT`] before it takes the step again, with
+/// the same write, so the clock moves on by that wait until the write is
+/// tried again. A step taken again at once (a Begin's first step, which the
+/// runner takes over) needs no wait.
+async fn serve_retry(boot: &FakeBoot, history: &FakeHistory) -> Infallible {
+    let failed = || boot.env_write_cut().is_some() || history.save_cut().is_some();
+    let tried_again = || match (boot.env_write_cut(), history.save_cut()) {
+        (Some(cut), _) => boot.env_write_attempts() > cut + 1,
+        (None, Some(cut)) => history.save_attempts() > cut + 1,
+        (None, None) => false,
+    };
+    while !failed() {
         real_sleep(5).await;
-        let text = logs.text();
-        let waits: Vec<u64> = text
-            .lines()
-            .filter(|line| line.contains("trying again"))
-            .map(retry_wait)
-            .collect();
-        for &wait in &waits[served..] {
-            history.retried();
-            advance_and_settle(Duration::from_secs(wait)).await;
-        }
-        served = waits.len();
     }
-}
-
-/// The seconds `wait=1s` names in a retry's log line.
-fn retry_wait(line: &str) -> u64 {
-    line.split_once("wait=")
-        .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|seconds| seconds.parse().ok())
-        .unwrap_or(1)
+    for _ in 0..10 {
+        // Lets the runner get to its wait before the clock moves.
+        real_sleep(20).await;
+        if tried_again() {
+            break;
+        }
+        advance_and_settle(FIRST_RETRY_WAIT).await;
+    }
+    assert!(tried_again(), "the write that failed was never tried again");
+    std::future::pending().await
 }
 
 /// Waits in real time, the clock kept still.
@@ -202,115 +210,9 @@ enum End {
     Confirmed,
     /// Given up (or fallen back after three boots): the old Slot kept.
     GivenUp,
-    /// The switch torn before it was written: the old Slot kept, the
-    /// package not counted failed.
+    /// The switch cut short by a power loss after the history saved it:
+    /// the old Slot kept, the package not counted failed (interrupted).
     Reset,
-}
-
-/// The history's `state` file seen from outside: its saves counted, and one
-/// of them failed, or all of them while the Device has no power, by a folder
-/// where `write_replacing` creates its temporary file (`state.new`).
-#[derive(Debug)]
-struct HistoryFaults {
-    folder: PathBuf,
-    state: Mutex<Saves>,
-}
-
-#[derive(Debug, Default)]
-struct Saves {
-    /// The `state` file when last looked at.
-    last: Option<Vec<u8>>,
-    /// How many saves were seen.
-    saves: usize,
-    /// The save to fail, counted from 0.
-    fail: Option<usize>,
-    /// Saves fail now.
-    blocked: bool,
-    /// The save to fail did.
-    failed: bool,
-}
-
-impl HistoryFaults {
-    fn new(folder: PathBuf, fail: Option<usize>) -> Self {
-        let last = std::fs::read(folder.join("state")).ok();
-        Self {
-            folder,
-            state: Mutex::new(Saves {
-                last,
-                fail,
-                ..Saves::default()
-            }),
-        }
-    }
-
-    fn state(&self) -> MutexGuard<'_, Saves> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Counts a save if the `state` file changed since the last look (a save
-    /// always changes it), and has the next one fail if it is the one to.
-    /// Called at every write of the boot environment and at the test's own
-    /// steps, so no two saves pass between two looks.
-    fn look(&self) {
-        let mut state = self.state();
-        let now = std::fs::read(self.folder.join("state")).ok();
-        if now != state.last {
-            state.saves += 1;
-            state.last = now;
-        }
-        if state.fail == Some(state.saves) && !state.blocked && !state.failed {
-            self.block();
-            state.blocked = true;
-        }
-    }
-
-    fn saves(&self) -> usize {
-        self.look();
-        self.state().saves
-    }
-
-    fn failed(&self) -> bool {
-        self.state().failed
-    }
-
-    /// A step failed and is taken again: the save blocked goes through then.
-    fn retried(&self) {
-        let mut state = self.state();
-        if state.blocked && state.fail.is_some() {
-            self.unblock();
-            state.blocked = false;
-            state.failed = true;
-        }
-    }
-
-    /// The power went: no save reaches the storage until it is back.
-    fn power_lost(&self) {
-        let mut state = self.state();
-        if !state.blocked {
-            self.block();
-            state.blocked = true;
-        }
-    }
-
-    /// The power is back (the Device daemon stopped).
-    fn power_back(&self) {
-        let mut state = self.state();
-        if state.blocked && state.fail.is_none() {
-            self.unblock();
-            state.blocked = false;
-        }
-    }
-
-    fn block(&self) {
-        std::fs::create_dir_all(&self.folder).unwrap();
-        let temporary = self.folder.join("state.new");
-        let _ = std::fs::remove_file(&temporary);
-        std::fs::create_dir(&temporary).unwrap();
-    }
-
-    fn unblock(&self) {
-        std::fs::remove_dir(self.folder.join("state.new")).unwrap();
-    }
 }
 
 /// What the driver does next.
@@ -337,7 +239,7 @@ struct Case {
     fault: Option<(Fault, usize)>,
     package: OsPackage,
     os: PackageIdentity,
-    history: Arc<HistoryFaults>,
+    history: FakeHistory,
     /// The reboots asked for that were taken.
     reboots: usize,
     /// The Device app's links before the last reboot.
@@ -362,28 +264,13 @@ impl Case {
         assert_eq!(boot.reboot(), from);
         let daemon = start_device_daemon_with_os_updates(boot).await;
         let package = daemon.os_package(NEW_OS, &boot_image(), &root_image());
-        let fail_save = match fault {
-            Some((Fault::SaveFails, at)) => Some(at),
-            _ => None,
-        };
-        let history = Arc::new(HistoryFaults::new(
-            daemon.os_history_folder().to_owned(),
-            fail_save,
-        ));
         let boot = daemon.boot().clone();
-        let cut = match fault {
-            Some((Fault::Env(cut), at)) => {
-                let attempt = boot.env_write_attempts() + at;
-                boot.cut_env_write(attempt, cut);
-                Some((attempt, cut))
-            }
-            _ => None,
-        };
-        let hook = Arc::clone(&history);
-        boot.on_env_write(move |attempt| match cut {
-            Some((at, cut)) if at == attempt && cut != EnvCut::Fails => hook.power_lost(),
-            _ => hook.look(),
-        });
+        let history = daemon.os_history().clone();
+        match fault {
+            Some((Fault::Env(cut), at)) => boot.cut_env_write(boot.env_write_attempts() + at, cut),
+            Some((Fault::Save(cut), at)) => history.cut_save(history.save_attempts() + at, cut),
+            Some((Fault::PowerLostStreaming, _)) | None => {}
+        }
         let booted = snapshot(&boot, from);
         Self {
             os: os_identity(&package),
@@ -503,7 +390,6 @@ impl Case {
     /// Sends the package, and waits until the Device daemon has switched
     /// and asked for its reboot, refused it, or lost its power.
     async fn install(&mut self) -> Next {
-        self.history.look();
         let address = self.daemon.tray_address();
         let mut client = ChannelClient::connect(address).await;
         let before = client.status().await.begins;
@@ -550,7 +436,6 @@ impl Case {
         let first = chunks(self.package.payload()).next().unwrap();
         client.send(first).await;
         wait_until(|| std::fs::read(&root).unwrap() != before).await;
-        self.history.power_lost();
         self.boot().lose_power();
         self.streaming_cut = true;
         drop(client);
@@ -583,8 +468,6 @@ impl Case {
         self.daemon.power_off().await;
         // A step of the Device daemon stopped may still end on its thread.
         real_sleep(10).await;
-        self.history.power_back();
-        self.history.look();
         let next = self.boot().next_boot();
         self.crash_pending = self.lifecycle == Lifecycle::Bad && self.holds_new(next);
         let stand_in = if self.crash_pending {
@@ -605,9 +488,7 @@ impl Case {
 
     /// Waits until the start has run and the Device app has linked; `false`
     /// when the power went first. A bad TinyThing OS's Device app starts
-    /// only then, and crashes: the start's save and the give-up's have no
-    /// write of the boot environment between them, so this is where the
-    /// sweep of the saves can fail the give-up's.
+    /// only then, and crashes, so its give-up follows the start's steps.
     async fn settle(&mut self) -> bool {
         let boot = self.boot().clone();
         let ready = tokio::select! {
@@ -620,7 +501,6 @@ impl Case {
         if self.daemon.app_reconnects() {
             self.daemon.supervisor().linked_after(self.links).await;
         }
-        self.history.look();
         if std::mem::take(&mut self.crash_pending) {
             let supervisor = self.daemon.supervisor();
             supervisor.script(BUILTIN_APP, StandIn::CrashesOnStart(DEVICE_DAEMON_VERSION));
@@ -790,8 +670,18 @@ macro_rules! sweeps {
             }
 
             #[tokio::test(start_paused = true)]
+            async fn power_lost_before_each_history_save() {
+                sweep($lifecycle, $from, Fault::Save(SaveCut::PowerLostBefore)).await;
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn power_lost_after_each_history_save() {
+                sweep($lifecycle, $from, Fault::Save(SaveCut::PowerLostAfter)).await;
+            }
+
+            #[tokio::test(start_paused = true)]
             async fn each_history_save_failing() {
-                sweep($lifecycle, $from, Fault::SaveFails).await;
+                sweep($lifecycle, $from, Fault::Save(SaveCut::Fails)).await;
             }
 
             #[tokio::test(start_paused = true)]

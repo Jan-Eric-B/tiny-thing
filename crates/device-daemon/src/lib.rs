@@ -57,7 +57,8 @@ mod update_kinds;
 mod update_receiver;
 
 pub use app_update::{
-    AppDir, AppSupervisor, AppUpdateConfig, AppUpdates, NoSupervisor, SystemdSupervisor,
+    AppDir, AppSupervisor, AppUpdateConfig, AppUpdates, FIRST_RETRY_WAIT, NoSupervisor,
+    SystemdSupervisor,
 };
 pub use backlight::{BacklightOutput, LoggingBacklight, SysfsBacklight};
 pub use os_update::{

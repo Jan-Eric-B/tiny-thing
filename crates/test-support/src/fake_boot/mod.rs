@@ -36,17 +36,6 @@ pub enum EnvCut {
     Fails,
 }
 
-/// What a test runs at every write of the boot environment
-/// ([`FakeBoot::on_env_write`]).
-#[derive(Clone)]
-struct WriteHook(Arc<dyn Fn(usize) + Send + Sync>);
-
-impl std::fmt::Debug for WriteHook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WriteHook")
-    }
-}
-
 /// The size of each fake `boot_<x>` partition.
 pub const FAKE_BOOT_PARTITION: usize = 64 * 1024;
 /// The size of each fake `root_<x>` partition.
@@ -86,7 +75,6 @@ struct State {
     /// The power went: no write reaches the boot environment until the
     /// next reboot.
     powered_off: bool,
-    hook: Option<WriteHook>,
 }
 
 impl FakeBoot {
@@ -108,7 +96,6 @@ impl FakeBoot {
                 cut: None,
                 cut_at: None,
                 powered_off: false,
-                hook: None,
             })),
             reads: HoldPoint::default(),
             writes: HoldPoint::default(),
@@ -210,13 +197,6 @@ impl FakeBoot {
     /// rebooted since.
     pub fn power_lost(&self) -> bool {
         self.state().powered_off
-    }
-
-    /// Runs `hook` at every write through [`BootEnv::write`], with the
-    /// write's number, before anything else happens to it (after a hold of
-    /// the writes). It runs on the writer's thread.
-    pub fn on_env_write(&self, hook: impl Fn(usize) + Send + Sync + 'static) {
-        self.state().hook = Some(WriteHook(Arc::new(hook)));
     }
 
     /// The Slot the next [`reboot`](Self::reboot) boots, as U-Boot picks it
@@ -357,15 +337,9 @@ impl BootEnv for FakeBoot {
 
     fn write(&self, writes: &EnvWrites) -> io::Result<()> {
         self.writes.pass();
-        let (attempt, hook) = {
-            let mut state = self.state();
-            state.attempts += 1;
-            (state.attempts - 1, state.hook.clone())
-        };
-        if let Some(WriteHook(hook)) = hook {
-            hook(attempt);
-        }
         let mut state = self.state();
+        state.attempts += 1;
+        let attempt = state.attempts - 1;
         if state.powered_off {
             return Err(io::Error::other("the Device has no power"));
         }

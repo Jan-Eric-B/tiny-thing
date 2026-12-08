@@ -1,7 +1,7 @@
 //! OS updates for the Device daemon of
 //! [`start_device_daemon_with_os_updates`](crate::start_device_daemon_with_os_updates):
-//! a [`FakeBoot`] for its Slots and boot environment, and a [`FakeRebooter`]
-//! that only counts.
+//! a [`FakeBoot`] for its Slots and boot environment, a [`FakeHistory`] on
+//! its data partition, and a [`FakeRebooter`] that only counts.
 //!
 //! ```ignore
 //! let daemon = start_device_daemon_with_os_updates(FakeBoot::flashed()).await;
@@ -11,11 +11,10 @@
 //! daemon.boot().reboot(); // U-Boot picks the new Slot
 //! ```
 
-use crate::{AppUpdateDaemon, FakeBoot};
-use device_daemon::{HistoryFolder, OsUpdateConfig, Rebooter};
+use crate::{AppUpdateDaemon, FakeBoot, FakeHistory};
+use device_daemon::{OsUpdateConfig, Rebooter};
 use os_package::{OsPackage, SigningKey, TrustedKeys};
 use protocol::SoftwareVersion;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -43,8 +42,8 @@ impl Rebooter for FakeRebooter {
 /// What a Device daemon with OS updates has besides App updates.
 #[derive(Debug)]
 pub(crate) struct OsParts {
-    pub(crate) history_folder: PathBuf,
     pub(crate) boot: FakeBoot,
+    pub(crate) history: FakeHistory,
     pub(crate) rebooter: Arc<FakeRebooter>,
 }
 
@@ -53,7 +52,7 @@ impl OsParts {
         OsUpdateConfig {
             slots: self.boot.slot_devices(),
             boot_env: Arc::new(self.boot.clone()),
-            history: Arc::new(HistoryFolder::new(&self.history_folder)),
+            history: Arc::new(self.history.clone()),
             trusted_keys: TrustedKeys::from_keys([key.verifying_key()]),
             rebooter: self.rebooter.clone(),
             os_release: self.boot.os_release_path(),
@@ -77,9 +76,9 @@ impl AppUpdateDaemon {
         &self.os().rebooter
     }
 
-    /// The folder of the OS update history.
-    pub fn os_history_folder(&self) -> &Path {
-        &self.os().history_folder
+    /// The OS update history, on the Device's data partition.
+    pub fn os_history(&self) -> &FakeHistory {
+        &self.os().history
     }
 
     /// An OS package of the images `boot` and `root` at `version` the Device
