@@ -8,6 +8,15 @@ SRC_URI = "file://authorized_keys"
 
 S = "${UNPACKDIR}"
 
+# Without the key the recipe is skipped: the dev image then fails with this
+# reason, and the release image, which has no SSH, builds without it.
+python __anonymous() {
+    import os
+    key = os.path.join(os.path.dirname(d.getVar('FILE')), 'files', 'authorized_keys')
+    if not os.path.isfile(key):
+        raise bb.parse.SkipRecipe("no %s: run 'just ssh-key' in os/ first" % key)
+}
+
 do_install() {
     install -d -m 0700 ${D}${ROOT_HOME}/.ssh
     install -m 0600 ${S}/authorized_keys ${D}${ROOT_HOME}/.ssh/authorized_keys
