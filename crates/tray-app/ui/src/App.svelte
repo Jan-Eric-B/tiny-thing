@@ -2,16 +2,11 @@
   import { onMount, tick } from 'svelte';
   import {
     autostart,
-    checkNow,
-    checkUpdates,
-    installNow,
     saveDiagnostics,
-    setCheckUpdates,
     setAutostart,
     previewDeviceSettings,
     setDeviceSettings,
     settings as loadSettings,
-    watchSelfUpdate,
     watchStatus,
   } from './lib/api';
   import {
@@ -21,11 +16,11 @@
     type Connection,
     type Guidance,
     type SaveOutcome,
-    type SelfUpdateView,
     type Settings,
     type Status,
     wholeMinutes,
   } from './lib/types';
+  import SelfUpdateSection from './SelfUpdateSection.svelte';
 
   const connectionText: Record<Connection, { name: string; detail: string }> = {
     noLink: { name: 'No link', detail: 'The computer sees no USB network connection to the Device.' },
@@ -36,8 +31,6 @@
   let status = $state<Status | null>(null);
   let settings = $state<Settings | null>(null);
   let startsAtLogin = $state<boolean | null>(null);
-  let checksUpdates = $state<boolean | null>(null);
-  let selfUpdate = $state<SelfUpdateView | null>(null);
   let error = $state<string | null>(null);
   let savingDiagnostics = $state(false);
   let saved = $state<SaveOutcome | null>(null);
@@ -65,37 +58,7 @@
       (enabled) => (startsAtLogin = enabled),
       (failure) => (error = describe(failure)),
     );
-    checkUpdates().then(
-      (enabled) => (checksUpdates = enabled),
-      (failure) => (error = describe(failure)),
-    );
-    watchSelfUpdate((next) => (selfUpdate = next)).catch((failure) => (error = describe(failure)));
   });
-
-  async function changeCheckUpdates(event: Event & { currentTarget: HTMLInputElement }) {
-    const box = event.currentTarget;
-    const wanted = box.checked;
-    error = null;
-    try {
-      await setCheckUpdates(wanted);
-      checksUpdates = wanted;
-    } catch (failure) {
-      error = describe(failure);
-      // A choice that could not be saved still applies; show what the Tray app has.
-      checksUpdates = await checkUpdates().catch(() => !wanted);
-      box.checked = checksUpdates;
-    }
-  }
-
-  /** Runs a command of the update section; what it does shows in the state line. */
-  async function askUpdate(command: () => Promise<void>) {
-    error = null;
-    try {
-      await command();
-    } catch (failure) {
-      error = describe(failure);
-    }
-  }
 
   async function changeAutostart(event: Event & { currentTarget: HTMLInputElement }) {
     // `currentTarget` is null once the handler has awaited, so keep the box.
@@ -274,68 +237,7 @@
     </label>
   </section>
 
-  <section class="updates" aria-labelledby="updates-heading">
-    <h2 id="updates-heading">TinyThing updates</h2>
-    {#if selfUpdate}
-      <dl>
-        <dt>Running version</dt>
-        <dd>{selfUpdate.running}</dd>
-      </dl>
-      {#snippet line(view: SelfUpdateView)}
-        <p class="state" aria-live="polite">
-          {#if view.link}
-            {@const at = view.line.indexOf(view.link.text)}
-            {view.line.slice(0, at)}<a href={view.link.url} target="_blank" rel="noopener noreferrer"
-              >{view.link.text}</a
-            >{view.line.slice(at + view.link.text.length)}
-          {:else}
-            {view.line}
-          {/if}
-        </p>
-      {/snippet}
-      {#if selfUpdate.state.kind === 'unavailable'}
-        {@render line(selfUpdate)}
-      {:else}
-        <label class="check">
-          <input
-            type="checkbox"
-            checked={checksUpdates ?? false}
-            disabled={checksUpdates === null}
-            aria-describedby="check-updates-hint"
-            onchange={changeCheckUpdates}
-          />
-          Check for updates
-        </label>
-        <p class="hint" id="check-updates-hint">
-          Asks GitHub once a day for a newer version; sends nothing about you or your Device.
-        </p>
-        {@render line(selfUpdate)}
-        {#if selfUpdate.state.kind === 'downloading'}
-          <progress max="100" value={selfUpdate.state.percent} aria-label="Download of {selfUpdate.state.version}"></progress>
-        {/if}
-        <div class="actions">
-          <button type="button" disabled={!selfUpdate.canCheckNow} onclick={() => askUpdate(checkNow)}>
-            Check now
-          </button>
-          {#if selfUpdate.state.kind === 'ready'}
-            <button
-              type="button"
-              disabled={!selfUpdate.state.canInstall}
-              aria-describedby={selfUpdate.state.canInstall ? undefined : 'install-wait'}
-              onclick={() => askUpdate(installNow)}
-            >
-              Install and restart
-            </button>
-          {/if}
-        </div>
-        {#if selfUpdate.state.kind === 'ready' && !selfUpdate.state.canInstall}
-          <p class="hint" id="install-wait">Waits until the Device update is done.</p>
-        {/if}
-      {/if}
-    {:else}
-      <p class="state">Reading the update state...</p>
-    {/if}
-  </section>
+  <SelfUpdateSection report={(failure) => (error = failure === null ? null : describe(failure))} />
 
   {#if settings}
     <section aria-labelledby="screen-heading">
@@ -567,23 +469,6 @@
   button {
     margin-top: 0.75rem;
     padding: 0.35rem 0.9rem;
-  }
-  .updates .state {
-    margin: 0.75rem 0 0;
-    overflow-wrap: anywhere;
-  }
-  .updates dl {
-    margin: 0 0 0.75rem;
-  }
-  .updates progress {
-    display: block;
-    width: 100%;
-    margin-top: 0.5rem;
-  }
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
   }
   .result {
     margin: 0.5rem 0 0;
