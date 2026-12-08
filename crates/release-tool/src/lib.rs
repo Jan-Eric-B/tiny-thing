@@ -3,11 +3,13 @@
 mod cargo_toml;
 mod changelog;
 mod distro_conf;
+mod updater_key;
 mod version;
 
 pub use cargo_toml::{set_workspace_version, workspace_repository, workspace_version};
 pub use changelog::{Section, body, cut};
 pub use distro_conf::{DISTRO_CONF_PATH, distro_version, set_distro_version};
+pub use updater_key::{RELEASE_CONF_PATH, UPDATER_KEY_PATH, check_updater_key};
 pub use version::{Date, Version};
 
 /// Why a release command cannot go on. The message is what the command prints.
@@ -33,6 +35,14 @@ pub enum Error {
     NoWorkspaceField(&'static str),
     #[error("the distro configuration has no `DISTRO_VERSION = \"X.Y.Z\"` line")]
     NoDistroVersion,
+    #[error("the release configuration is not JSON: {0}")]
+    BadReleaseConf(String),
+    #[error("the release configuration has no `plugins.updater.pubkey`")]
+    NoUpdaterKey,
+    #[error(
+        "the updater key in the release configuration is not the committed release key: put the content of the committed .pub file into `plugins.updater.pubkey`"
+    )]
+    UpdaterKeyMismatch,
 }
 
 /// Checks that `tag` (`vX.Y.Z`) is the workspace version and that the

@@ -4,6 +4,7 @@
 //! release-tool [--root <dir>] cut <X.Y.Z> [--date <YYYY-MM-DD>]
 //! release-tool [--root <dir>] notes <X.Y.Z> | --unreleased
 //! release-tool [--root <dir>] check-tag <vX.Y.Z>
+//! release-tool [--root <dir>] check-updater-key
 //! ```
 //!
 //! `--root` is the repository root with Cargo.toml, CHANGELOG.md and
@@ -35,13 +36,18 @@
 //!   `--unreleased` prints the Unreleased section, which may be empty.
 //! - `check-tag` succeeds only when the tag is `v` plus the workspace version
 //!   and the CHANGELOG has a non-empty section for it.
+//! - `check-updater-key` succeeds only when the updater key in
+//!   `crates/tray-app/tauri.release.conf.json` is the committed
+//!   `keys/release/tray-updater.pub`, so a release cannot ship another key
+//!   (the throwaway one of ticket 16 P4). It fails while that file is
+//!   missing. The release workflow runs it; ordinary CI does not.
 //!
 //! A problem is a message on stderr and exit code 1.
 
 use clap::{Args, Parser, Subcommand};
 use release_tool::{
-    DISTRO_CONF_PATH, Date, Section, Version, body, check_tag, cut, set_distro_version,
-    set_workspace_version, workspace_repository,
+    DISTRO_CONF_PATH, Date, RELEASE_CONF_PATH, Section, UPDATER_KEY_PATH, Version, body, check_tag,
+    check_updater_key, cut, set_distro_version, set_workspace_version, workspace_repository,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -73,6 +79,9 @@ enum Command {
     /// Fails unless the tag is the workspace version and has a CHANGELOG
     /// section.
     CheckTag { tag: String },
+    /// Fails unless the release configuration's updater key is the committed
+    /// keys/release/tray-updater.pub.
+    CheckUpdaterKey,
 }
 
 /// Exactly one of a version and `--unreleased`: clap enforces it, so a
@@ -144,6 +153,18 @@ fn run(root: &Path, command: Command) -> Result<(), String> {
         Command::CheckTag { tag } => {
             check_tag(&tag, &read(&cargo_toml)?, &read(&changelog)?)
                 .map_err(|error| error.to_string())?;
+        }
+        Command::CheckUpdaterKey => {
+            let key = root.join(UPDATER_KEY_PATH);
+            let pub_file = fs::read_to_string(&key).map_err(|error| {
+                format!(
+                    "cannot read the committed Tray updater release key {}: {error}. Commit the .pub file of the release key (`tauri signer generate`) there.",
+                    key.display()
+                )
+            })?;
+            check_updater_key(&read(&root.join(RELEASE_CONF_PATH))?, &pub_file)
+                .map_err(|error| error.to_string())?;
+            println!("The release configuration's updater key is {UPDATER_KEY_PATH}.");
         }
     }
     Ok(())
