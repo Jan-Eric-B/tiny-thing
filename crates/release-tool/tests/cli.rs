@@ -394,3 +394,78 @@ fn check_release_assets_fails_for_a_release_without_the_image_and_names_it() {
         stderr(&output)
     );
 }
+
+#[path = "fixtures/throwaway_updater_keys.rs"]
+mod throwaway_updater_keys;
+use throwaway_updater_keys::{KEY_A_PUB, KEY_B_PUB, PAYLOAD, PAYLOAD_SIG_A_0_1_0};
+
+/// A root whose committed updater key is `pub_file`, with the signed file
+/// `setup.exe` and its `setup.exe.sig`.
+fn signed_root(pub_file: &str) -> TempDir {
+    let root = root();
+    write(root.path(), UPDATER_KEY_PATH, pub_file);
+    fs::write(root.path().join("setup.exe"), PAYLOAD).unwrap();
+    write(root.path(), "setup.exe.sig", PAYLOAD_SIG_A_0_1_0);
+    root
+}
+
+fn check_signature(root: &Path, extra: &[&str]) -> Output {
+    let file = root.join("setup.exe");
+    let sig = root.join("setup.exe.sig");
+    let mut args = vec!["check-updater-signature"];
+    args.extend_from_slice(extra);
+    args.extend([file.to_str().unwrap(), sig.to_str().unwrap()]);
+    run(root, &args)
+}
+
+#[test]
+fn check_updater_signature_passes_for_a_file_signed_with_the_committed_key() {
+    let root = signed_root(KEY_A_PUB);
+
+    let output = check_signature(root.path(), &["--version", "0.1.0"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn check_updater_signature_fails_for_a_file_signed_with_another_key() {
+    let root = signed_root(KEY_B_PUB);
+
+    let output = check_signature(root.path(), &[]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("TAURI_SIGNING_PRIVATE_KEY is not its pair"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn check_updater_signature_fails_for_a_file_signed_for_another_version() {
+    let root = signed_root(KEY_A_PUB);
+
+    let output = check_signature(root.path(), &["--version", "0.2.0"]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("made for version 0.1.0, not 0.2.0"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn check_updater_signature_fails_while_no_release_key_is_committed() {
+    let root = signed_root(KEY_A_PUB);
+    fs::remove_file(root.path().join(UPDATER_KEY_PATH)).unwrap();
+
+    let output = check_signature(root.path(), &[]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("tray-updater.pub"),
+        "{}",
+        stderr(&output)
+    );
+}

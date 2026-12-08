@@ -20,8 +20,10 @@
 #   TAURI_SIGNING_PRIVATE_KEY           the Tray updater release key
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password
 # Their public halves are committed: keys/release/device-update.pub and
-# keys/release/tray-updater.pub. A release fails while either is missing or
-# does not match.
+# keys/release/tray-updater.pub. A release fails while either is missing,
+# while the Tray app's configured updater key is not the committed one, and
+# while either secret is not the pair of its committed public half (checked by
+# signing with it, before anything is released, and again on what was built).
 
 name: Release
 
@@ -52,8 +54,10 @@ jobs:
         if: github.event_name == 'push'
         run: target/debug/release-tool check-tag "$GITHUB_REF_NAME"
       # The Tray app must trust the committed updater key, not the throwaway
-      # one of ticket 16 P4.
-      - name: Check the updater key against keys/release/tray-updater.pub
+      # one of ticket 16 P4: the pubkey in tauri.release.conf.json must be
+      # keys/release/tray-updater.pub. This compares two committed files only;
+      # the job windows checks the secret against the same key.
+      - name: Check the configured updater key against keys/release/tray-updater.pub
         run: target/debug/release-tool check-updater-key
       - name: Read the version
         id: version
@@ -120,6 +124,27 @@ jobs:
         run: |
           npm ci
           npm run build
+      - run: npm install -g @tauri-apps/cli@2.12.6
+      - run: cargo build --release --locked -p release-tool
+      # The Tauri CLI only warns when TAURI_SIGNING_PRIVATE_KEY is not the pair
+      # of the configured pubkey, and would make a release whose signature no
+      # installed Tray app accepts. So sign a scratch file with the secret and
+      # check it against the committed key, before tauri-action can make a
+      # draft release.
+      - name: Check the Tray updater secret against keys/release/tray-updater.pub
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::The secret TAURI_SIGNING_PRIVATE_KEY of the environment release is not set"
+            exit 1
+          fi
+          probe="$RUNNER_TEMP/updater-key-probe.txt"
+          printf 'TinyThing %s updater key probe\n' "$VERSION" > "$probe"
+          tauri signer sign --app-version "$VERSION" "$probe"
+          target/release/release-tool check-updater-signature --version "$VERSION" "$probe" "$probe.sig"
       - uses: actions/download-artifact@v8
         with:
           name: device-app-binary
@@ -151,7 +176,6 @@ jobs:
           name: device-app.ttapp
           path: target/release-bundle/device-app.ttapp
           if-no-files-found: error
-      - run: npm install -g @tauri-apps/cli@2.12.6
       # Builds the NSIS installer and its updater signature, and on a tag
       # makes the draft release with them and latest.json.
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
@@ -169,3 +193,12 @@ jobs:
           releaseDraft: true
           updaterJsonPreferNsis: true
           uploadWorkflowArtifacts: true
+      # What was built and signed, checked as an installed Tray app checks an
+      # update. On a tag the draft release exists by now; if this fails, delete
+      # the draft (the check before tauri-action makes that unlikely).
+      - name: Check the installer's updater signature against keys/release/tray-updater.pub
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          setup="target/release/bundle/nsis/TinyThing_${VERSION}_x64-setup.exe"
+          target/release/release-tool check-updater-signature --version "$VERSION" "$setup" "$setup.sig"

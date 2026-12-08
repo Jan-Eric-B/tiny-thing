@@ -21,6 +21,9 @@ package-signing = { path = "crates/package-signing" }
 os-package = { path = "crates/os-package" }
 release-tool = { path = "crates/release-tool" }
 
+# Unwraps the Tray updater's key and signature files (release-tool); the
+# version tauri-plugin-updater uses.
+base64 = "0.23.1"
 clap = { version = "4.6.9", features = ["derive"] }
 # Signs and checks update packages (pure Rust). Its curve25519-dalek is
 # held at 5.0.0 in Cargo.lock: 5.1.0 is newer than two weeks.
@@ -40,6 +43,9 @@ image = { version = "0.25.10", default-features = false, features = ["bmp", "jpe
 libc = "0.2.191"
 # Maps the Device app's font files from the read-only OS image.
 memmap2 = "0.9.12"
+# Checks a Tray updater signature as the Tray app does (release-tool); the
+# version tauri-plugin-updater uses.
+minisign-verify = "0.3.0"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 qoi = "0.4.1"
 serde = { version = "1.0.229", features = ["derive"] }

@@ -6,6 +6,7 @@
 //! release-tool [--root <dir>] check-tag <vX.Y.Z>
 //! release-tool [--root <dir>] check-updater-key
 //! gh release view <vX.Y.Z> --json assets | release-tool check-release-assets <vX.Y.Z>
+//! release-tool [--root <dir>] check-updater-signature [--version <X.Y.Z>] <file> <file.sig>
 //! ```
 //!
 //! `--root` is the repository root with Cargo.toml, CHANGELOG.md and
@@ -48,14 +49,24 @@
 //!   `.sig`, `latest.json` and `tinything-os-X.Y.Z-flashthing.zip` (the image
 //!   the Flash guidance downloads, made by `just release-asset` in `os/`).
 //!   The publish workflow runs it before it publishes a draft.
+//! - `check-updater-signature` succeeds only when `<file.sig>` (the `.sig`
+//!   file `tauri build` or `tauri signer sign` wrote) is a signature of
+//!   `<file>` made with the secret half of the committed
+//!   `keys/release/tray-updater.pub`, checked as the Tray app's updater checks
+//!   a download; with `--version`, also only when it is signed for that app
+//!   version (the Tray app requires the signed version to be the one
+//!   latest.json announces). The Tauri CLI only warns when the secret
+//!   `TAURI_SIGNING_PRIVATE_KEY` is not the pair of the configured key; this
+//!   is the check that fails. The release workflow runs it; ordinary CI does
+//!   not.
 //!
 //! A problem is a message on stderr and exit code 1.
 
 use clap::{Args, Parser, Subcommand};
 use release_tool::{
     DISTRO_CONF_PATH, Date, RELEASE_CONF_PATH, Section, UPDATER_KEY_PATH, Version, body,
-    check_release_assets, check_tag, check_updater_key, cut, set_distro_version,
-    set_workspace_version, workspace_repository,
+    check_release_assets, check_tag, check_updater_key, check_updater_signature, cut,
+    set_distro_version, set_workspace_version, workspace_repository,
 };
 use std::fs;
 use std::io::{self, Read};
@@ -94,6 +105,17 @@ enum Command {
     /// Fails unless the release of the tag has exactly its four assets; reads
     /// the JSON of `gh release view <tag> --json assets` from stdin.
     CheckReleaseAssets { tag: String },
+    /// Fails unless the .sig file is a signature of the file made with the
+    /// committed keys/release/tray-updater.pub's secret half.
+    CheckUpdaterSignature {
+        /// The app version the signature must be made for.
+        #[arg(long)]
+        version: Option<Version>,
+        /// The signed file (the installer).
+        file: PathBuf,
+        /// Its .sig file.
+        sig: PathBuf,
+    },
 }
 
 /// Exactly one of a version and `--unreleased`: clap enforces it, so a
@@ -167,15 +189,11 @@ fn run(root: &Path, command: Command) -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
         }
         Command::CheckUpdaterKey => {
-            let key = root.join(UPDATER_KEY_PATH);
-            let pub_file = fs::read_to_string(&key).map_err(|error| {
-                format!(
-                    "cannot read the committed Tray updater release key {}: {error}. Commit the .pub file of the release key (`tauri signer generate`) there.",
-                    key.display()
-                )
-            })?;
-            check_updater_key(&read(&root.join(RELEASE_CONF_PATH))?, &pub_file)
-                .map_err(|error| error.to_string())?;
+            check_updater_key(
+                &read(&root.join(RELEASE_CONF_PATH))?,
+                &read_updater_key(root)?,
+            )
+            .map_err(|error| error.to_string())?;
             println!("The release configuration's updater key is {UPDATER_KEY_PATH}.");
         }
         Command::CheckReleaseAssets { tag } => {
@@ -187,8 +205,31 @@ fn run(root: &Path, command: Command) -> Result<(), String> {
             check_release_assets(&list, version).map_err(|error| error.to_string())?;
             println!("The release {tag} has all its assets.");
         }
+        Command::CheckUpdaterSignature { version, file, sig } => {
+            let pub_file = read_updater_key(root)?;
+            let signed = fs::read(&file)
+                .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+            check_updater_signature(&pub_file, &signed, &read(&sig)?, version)
+                .map_err(|error| format!("{}: {error}", sig.display()))?;
+            println!(
+                "{} is a signature of {} with {UPDATER_KEY_PATH}.",
+                sig.display(),
+                file.display()
+            );
+        }
     }
     Ok(())
+}
+
+/// The committed `.pub` file of the Tray updater release key.
+fn read_updater_key(root: &Path) -> Result<String, String> {
+    let key = root.join(UPDATER_KEY_PATH);
+    fs::read_to_string(&key).map_err(|error| {
+        format!(
+            "cannot read the committed Tray updater release key {}: {error}. Commit the .pub file of the release key (`tauri signer generate`) there.",
+            key.display()
+        )
+    })
 }
 
 fn read(path: &Path) -> Result<String, String> {

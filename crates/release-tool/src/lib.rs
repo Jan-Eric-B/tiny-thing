@@ -11,7 +11,9 @@ pub use cargo_toml::{set_workspace_version, workspace_repository, workspace_vers
 pub use changelog::{Section, body, cut};
 pub use distro_conf::{DISTRO_CONF_PATH, distro_version, set_distro_version};
 pub use release_assets::{check_release_assets, release_assets};
-pub use updater_key::{RELEASE_CONF_PATH, UPDATER_KEY_PATH, check_updater_key};
+pub use updater_key::{
+    RELEASE_CONF_PATH, UPDATER_KEY_PATH, check_updater_key, check_updater_signature,
+};
 pub use version::{Date, Version};
 
 /// Why a release command cannot go on. The message is what the command prints.
@@ -45,6 +47,26 @@ pub enum Error {
         "the updater key in the release configuration is not the committed release key: put the content of the committed .pub file into `plugins.updater.pubkey`"
     )]
     UpdaterKeyMismatch,
+    #[error("the Tray updater key file is not a `tauri signer generate` .pub file: {0}")]
+    BadUpdaterKeyFile(String),
+    #[error("the updater signature file is not a Tauri .sig file: {0}")]
+    BadUpdaterSignatureFile(String),
+    #[error(
+        "the updater signature is made with another key than the committed Tray updater release key: the secret TAURI_SIGNING_PRIVATE_KEY is not its pair, and no installed Tray app would accept the update"
+    )]
+    UpdaterSignatureOtherKey,
+    #[error(
+        "the updater signature does not match the file: the file changed after it was signed, or the signature is damaged"
+    )]
+    UpdaterSignatureInvalid,
+    #[error(
+        "the updater signature is made for version {}, not {release}: the Tray app would refuse the update",
+        signed.as_deref().unwrap_or("(none)")
+    )]
+    UpdaterSignatureVersion {
+        signed: Option<String>,
+        release: Version,
+    },
     #[error("the release's asset list is not the JSON of `gh release view --json assets`: {0}")]
     BadAssetList(String),
     #[error("{}", assets_message(missing, unexpected))]
