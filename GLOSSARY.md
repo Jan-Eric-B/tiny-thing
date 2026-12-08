@@ -77,7 +77,7 @@ The Ed25519 key pair that signs App update packages and OS update packages alike
 _Avoid_: App update key, Release key (for the dev key), certificate
 
 **OS update package**:
-One file (`.ttos`) holding a TinyThing OS build (the boot and root images of one Slot) and an Ed25519 signature over its manifest (version, hardware, each image's length and SHA-256), laid out like the App update package and signed with the same Device update key (ADR-0011). The OS it carries is known by the hash of its two image hashes.
+One file (`.ttos`) holding a TinyThing OS build (the boot and root images of one Slot) and an Ed25519 signature over its manifest (version, hardware, each image's length and SHA-256), laid out like the App update package and signed with the same Device update key (ADR-0011). The OS it carries is known by the hash of its two image hashes. A release carries the one for the OS version its Tray app ships with, which the Tray app downloads when the Device needs it (ADR-0012).
 _Avoid_: SWUpdate package, image (for this file)
 
 **Trial**:
@@ -87,11 +87,19 @@ The first minute after an App update, in which the new Device app must connect t
 The copy of the Device app inside TinyThing OS (`/usr/lib/tinything/device-app`); it runs while no App update is installed and is the last step of a rollback.
 
 **OS update**:
-A Device update that writes a new TinyThing OS into the inactive Slot and switches to it on the next boot. The Tray app sends one only while nothing has played for a second, and only a newer TinyThing OS than the Device runs (or the same version with another hash when named with `--os-package`), never one that fell back there before; when an App update is due too, the OS update goes first.
+A Device update that writes a new TinyThing OS into the inactive Slot and switches to it on the next boot. The Tray app sends one only while nothing has played for a second, and only a newer TinyThing OS than the Device runs (or the same version with another hash when named with `--os-package`), never one that fell back there before; when an App update is due too, the OS update goes first. From a release, it goes only to a Device on a Release image (ADR-0012).
 
 **TinyThing OS**:
 The system image TinyThing ships for the Device, built on the community hardware support for the Car Thing.
 _Avoid_: Firmware (for the whole image), ROM
+
+**OS version**:
+The version of TinyThing OS, its own number apart from the release version of the Tray app and the Device app; it goes up only when the OS changed (ADR-0012).
+_Avoid_: Distro version, image version
+
+**Release**:
+A published GitHub Release `vX.Y.Z`: the Tray app installer with its Device app, its updater signature and manifest, and the TinyThing OS of its OS version as a Flash zip and an OS update package (new in this release or the same as an earlier one's). Each release is one tested set.
+_Avoid_: Version (for the release itself)
 
 **Dev image**:
 A TinyThing OS build with ways in for the developer: SSH by key, and adbd switched on per Device by a file on the data partition (off by default). It trusts the dev and the release Device update key.

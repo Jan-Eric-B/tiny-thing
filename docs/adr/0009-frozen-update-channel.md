@@ -1,5 +1,7 @@
 # Device updates travel over a frozen update channel that survives a protocol mismatch
 
+Where: the update status's OS identity gains the image kind before the first release, see ADR-0012.
+
 A Handshake between different protocol versions starts no session, and every change to a message bumps the protocol version. Device updates must not depend on both sides agreeing, or a Tray app one protocol version ahead could never bring an older Device up to date, and the only way out would be a Flash in recovery mode. So Device updates have a small protocol of their own, the update channel, carrying App and OS updates. Its encoding freezes with the first release: nothing is in the field before that, so until then version 1 may still change. In a session whose Handshake matched, the same parts travel inside the session's own messages (`TrayMessage::Update`, `DeviceStatus::update`).
 
 ## How a connection enters it
