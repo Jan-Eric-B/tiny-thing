@@ -6,8 +6,9 @@
 
 use release_tool::{DISTRO_CONF_PATH, Date};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::SystemTime;
 use tempfile::TempDir;
 
@@ -338,6 +339,69 @@ fn check_updater_key_fails_while_no_release_key_is_committed() {
     assert!(!output.status.success());
     assert!(
         stderr(&output).contains("tray-updater.pub"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// Runs the command with `input` on its standard input.
+fn run_with_input(root: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_release-tool"))
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// `gh release view <tag> --json assets` of a release with these assets.
+fn gh_assets(names: &[&str]) -> String {
+    let assets: Vec<String> = names
+        .iter()
+        .map(|name| format!("{{\"name\":\"{name}\",\"size\":10,\"state\":\"uploaded\"}}"))
+        .collect();
+    format!("{{\"assets\":[{}]}}", assets.join(","))
+}
+
+#[test]
+fn check_release_assets_reads_the_asset_list_of_gh_and_passes_a_complete_release() {
+    let root = root();
+    let list = gh_assets(&[
+        "TinyThing_0.1.0_x64-setup.exe",
+        "TinyThing_0.1.0_x64-setup.exe.sig",
+        "latest.json",
+        "tinything-os-0.1.0-flashthing.zip",
+    ]);
+
+    let output = run_with_input(root.path(), &["check-release-assets", "v0.1.0"], &list);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn check_release_assets_fails_for_a_release_without_the_image_and_names_it() {
+    let root = root();
+    let list = gh_assets(&[
+        "TinyThing_0.1.0_x64-setup.exe",
+        "TinyThing_0.1.0_x64-setup.exe.sig",
+        "latest.json",
+    ]);
+
+    let output = run_with_input(root.path(), &["check-release-assets", "v0.1.0"], &list);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("tinything-os-0.1.0-flashthing.zip"),
         "{}",
         stderr(&output)
     );

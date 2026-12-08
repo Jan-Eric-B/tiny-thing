@@ -5,6 +5,7 @@
 //! release-tool [--root <dir>] notes <X.Y.Z> | --unreleased
 //! release-tool [--root <dir>] check-tag <vX.Y.Z>
 //! release-tool [--root <dir>] check-updater-key
+//! gh release view <vX.Y.Z> --json assets | release-tool check-release-assets <vX.Y.Z>
 //! ```
 //!
 //! `--root` is the repository root with Cargo.toml, CHANGELOG.md and
@@ -41,15 +42,23 @@
 //!   `keys/release/tray-updater.pub`, so a release cannot ship another key
 //!   (the throwaway one of ticket 16 P4). It fails while that file is
 //!   missing. The release workflow runs it; ordinary CI does not.
+//! - `check-release-assets` reads the JSON of `gh release view <tag> --json
+//!   assets` from stdin and succeeds only when the release has exactly its
+//!   four assets, each fully uploaded: `TinyThing_X.Y.Z_x64-setup.exe`, its
+//!   `.sig`, `latest.json` and `tinything-os-X.Y.Z-flashthing.zip` (the image
+//!   the Flash guidance downloads, made by `just release-asset` in `os/`).
+//!   The publish workflow runs it before it publishes a draft.
 //!
 //! A problem is a message on stderr and exit code 1.
 
 use clap::{Args, Parser, Subcommand};
 use release_tool::{
-    DISTRO_CONF_PATH, Date, RELEASE_CONF_PATH, Section, UPDATER_KEY_PATH, Version, body, check_tag,
-    check_updater_key, cut, set_distro_version, set_workspace_version, workspace_repository,
+    DISTRO_CONF_PATH, Date, RELEASE_CONF_PATH, Section, UPDATER_KEY_PATH, Version, body,
+    check_release_assets, check_tag, check_updater_key, cut, set_distro_version,
+    set_workspace_version, workspace_repository,
 };
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
@@ -82,6 +91,9 @@ enum Command {
     /// Fails unless the release configuration's updater key is the committed
     /// keys/release/tray-updater.pub.
     CheckUpdaterKey,
+    /// Fails unless the release of the tag has exactly its four assets; reads
+    /// the JSON of `gh release view <tag> --json assets` from stdin.
+    CheckReleaseAssets { tag: String },
 }
 
 /// Exactly one of a version and `--unreleased`: clap enforces it, so a
@@ -165,6 +177,15 @@ fn run(root: &Path, command: Command) -> Result<(), String> {
             check_updater_key(&read(&root.join(RELEASE_CONF_PATH))?, &pub_file)
                 .map_err(|error| error.to_string())?;
             println!("The release configuration's updater key is {UPDATER_KEY_PATH}.");
+        }
+        Command::CheckReleaseAssets { tag } => {
+            let version = Version::from_tag(&tag).map_err(|error| error.to_string())?;
+            let mut list = String::new();
+            io::stdin()
+                .read_to_string(&mut list)
+                .map_err(|error| format!("cannot read the asset list from stdin: {error}"))?;
+            check_release_assets(&list, version).map_err(|error| error.to_string())?;
+            println!("The release {tag} has all its assets.");
         }
     }
     Ok(())

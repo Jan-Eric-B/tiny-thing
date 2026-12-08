@@ -1,0 +1,53 @@
+# Publishes a draft TinyThing release (ticket 16) once it has every asset.
+#
+# release.yml makes the draft on a vX.Y.Z tag with the installer, its updater
+# signature and latest.json. The maintainer tests it, uploads the OS image
+# made by `just release-asset` in os/ (tinything-os-X.Y.Z-flashthing.zip, the
+# file the Flash guidance of that version downloads) and runs this workflow
+# with the tag. It checks the tag and the assets with release-tool and only
+# then publishes the draft as the latest release, which the Tray app's
+# updater reads (releases/latest/download/latest.json).
+
+name: Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag of the draft release to publish (vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Check the assets and publish the draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # An explicit bash runs with pipefail: a failing `gh` fails the check.
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      # The runner's own Rust toolchain: release-tool needs nothing more.
+      - run: cargo build --locked -p release-tool
+      - name: Check that the tag is the workspace version and has release notes
+        run: target/debug/release-tool check-tag "$TAG"
+      - name: Check that the release has exactly its four assets
+        run: gh release view "$TAG" --json assets | target/debug/release-tool check-release-assets "$TAG"
+      - name: Publish the draft as the latest release
+        run: gh release edit "$TAG" --draft=false --latest

@@ -153,6 +153,14 @@ A Device on the release image has no shell: what it does shows only in the Tray 
 
 `just os-package` signs with the dev key unless given another key; a release Device refuses such a package with "signing key not trusted" in Settings (`UntrustedKey` in the Device daemon's log).
 
+### The image of a release
+
+The Flash guidance of Tray app X.Y.Z downloads `releases/download/vX.Y.Z/tinything-os-X.Y.Z-flashthing.zip` from GitHub, so every release needs that asset, also one that changes nothing in the OS; CI cannot build it (ADR-0005). After the `vX.Y.Z` tag has made the draft release (`.github/workflows/release.yml`):
+
+1. On the build VM, at the tag: `just build release`, then `just release-asset`. It copies `tinything-release-image-superbird-flashthing.zip` to `target/release-asset/tinything-os-X.Y.Z-flashthing.zip` (X.Y.Z is the workspace version; it stops when `DISTRO_VERSION` in `tinything.conf` differs) and prints the upload command.
+2. Upload it: `gh release upload vX.Y.Z target/release-asset/tinything-os-X.Y.Z-flashthing.zip` (from the repository root, wherever `gh` is signed in).
+3. Publish: run the Publish workflow (`gh workflow run publish.yml -f tag=vX.Y.Z`). It publishes the draft as the latest release only when `release-tool check-release-assets` finds exactly the installer `TinyThing_X.Y.Z_x64-setup.exe`, its `.sig`, `latest.json` and the image, each fully uploaded. The same check by hand: `gh release view vX.Y.Z --json assets | cargo run -p release-tool -- check-release-assets vX.Y.Z`.
+
 ## Device binaries
 
 The Device daemon and the Device app are built on Windows, outside Yocto (Yocto's Rust is older than Slint needs), as static `aarch64-unknown-linux-musl` binaries linked by zig. One-time setup:

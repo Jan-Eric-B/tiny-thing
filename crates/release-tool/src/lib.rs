@@ -3,12 +3,14 @@
 mod cargo_toml;
 mod changelog;
 mod distro_conf;
+mod release_assets;
 mod updater_key;
 mod version;
 
 pub use cargo_toml::{set_workspace_version, workspace_repository, workspace_version};
 pub use changelog::{Section, body, cut};
 pub use distro_conf::{DISTRO_CONF_PATH, distro_version, set_distro_version};
+pub use release_assets::{check_release_assets, release_assets};
 pub use updater_key::{RELEASE_CONF_PATH, UPDATER_KEY_PATH, check_updater_key};
 pub use version::{Date, Version};
 
@@ -43,6 +45,31 @@ pub enum Error {
         "the updater key in the release configuration is not the committed release key: put the content of the committed .pub file into `plugins.updater.pubkey`"
     )]
     UpdaterKeyMismatch,
+    #[error("the release's asset list is not the JSON of `gh release view --json assets`: {0}")]
+    BadAssetList(String),
+    #[error("{}", assets_message(missing, unexpected))]
+    ReleaseAssets {
+        missing: Vec<String>,
+        unexpected: Vec<String>,
+    },
+}
+
+/// What is wrong with a release's assets, one kind per sentence.
+fn assets_message(missing: &[String], unexpected: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!(
+            "missing or not fully uploaded: {}",
+            missing.join(", ")
+        ));
+    }
+    if !unexpected.is_empty() {
+        parts.push(format!(
+            "not expected (a misnamed upload?): {}",
+            unexpected.join(", ")
+        ));
+    }
+    format!("the release's assets are wrong; {}", parts.join("; "))
 }
 
 /// Checks that `tag` (`vX.Y.Z`) is the workspace version and that the

@@ -91,6 +91,29 @@ build variant="dev":
   echo "Disk use logged to $log"
   ls -lh "{{deploy}}"/tinything-{{variant}}-image-superbird-flashthing.zip
 
+# Copy the built release image's Flash zip to the name the Flash guidance of this version downloads from its GitHub Release, tinything-os-<version>-flashthing.zip (ticket 16), and print the upload command. Run `just build release` first. Fails when the workspace version and tinything.conf's DISTRO_VERSION differ (`release-tool cut` sets both).
+release-asset zip=(deploy / "tinything-release-image-superbird-flashthing.zip") out_dir="../target/release-asset":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  zip="{{zip}}"
+  version="{{workspace_version}}"
+  distro=$(sed -n 's/^DISTRO_VERSION = "\(.*\)"$/\1/p' meta-tinything/conf/distro/tinything.conf)
+  [ -n "$version" ] || { echo "No version in ../Cargo.toml's [workspace.package]" >&2; exit 1; }
+  [ "$version" = "$distro" ] \
+    || { echo "The workspace version $version is not tinything.conf's DISTRO_VERSION '$distro': run release-tool cut and build again" >&2; exit 1; }
+  case "$(basename "$zip")" in
+    tinything-release-image-*-flashthing.zip) ;;
+    *) echo "$zip is not the release image's Flash zip (tinything-release-image-...-flashthing.zip)" >&2; exit 1 ;;
+  esac
+  test -s "$zip" || { echo "No $zip: run 'just build release' first" >&2; exit 1; }
+  out="{{out_dir}}/tinything-os-$version-flashthing.zip"
+  mkdir -p "{{out_dir}}"
+  cp "$zip" "$out"
+  ls -l "$out"
+  sha256sum "$out"
+  echo "Upload it to the draft release, then publish it with the Publish workflow (README.md section 9):"
+  echo "  gh release upload v$version '$(realpath "$out")'"
+
 # Bitbake shell inside the kas container.
 shell:
   cd .. && kas-container shell "{{kas_file}}"

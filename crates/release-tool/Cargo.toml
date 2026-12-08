@@ -1,6 +1,6 @@
 [package]
 name = "release-tool"
-description = "Cuts a release: bumps the workspace version, moves the CHANGELOG's Unreleased section into the version's, extracts a version's release notes, and checks a release tag and the updater key."
+description = "Cuts a release: bumps the workspace version, moves the CHANGELOG's Unreleased section into the version's, extracts a version's release notes, checks a release tag and the updater key, and checks a release's assets before it is published."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
