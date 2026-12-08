@@ -1,7 +1,7 @@
 # Builds a TinyThing release (ticket 16).
 #
-# A `vX.Y.Z` tag makes a draft GitHub Release that the maintainer tests and
-# publishes by hand. Its assets:
+# A `vX.Y.Z` tag makes a draft GitHub Release that the maintainer tests, then
+# publishes with the Publish workflow (publish.yml). Its assets:
 #   TinyThing_X.Y.Z_x64-setup.exe      the per-user NSIS installer, with the
 #                                      signed Device app package inside
 #   TinyThing_X.Y.Z_x64-setup.exe.sig  its updater signature
@@ -9,7 +9,8 @@
 #                                      it at releases/latest/download/latest.json
 # and, uploaded by hand before publishing (the OS is built on the build VM,
 # ADR-0005), tinything-os-X.Y.Z-flashthing.zip, the image the Flash guidance
-# downloads.
+# downloads. The Publish workflow checks that these four assets are all there,
+# fully uploaded, before it publishes the draft.
 #
 # Run by hand (workflow_dispatch), it is a dry run: it builds and signs the
 # same files and keeps the installer, its .sig and device-app.ttapp as
