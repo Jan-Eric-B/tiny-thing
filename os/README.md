@@ -4,7 +4,7 @@ The Yocto build of TinyThing OS: the `meta-superbird` hardware layer from [the T
 
 | What | Where |
 | --- | --- |
-| Image recipe | [meta-tinything/recipes-core/images/tinything-dev-image.bb](meta-tinything/recipes-core/images/tinything-dev-image.bb) |
+| Image recipes | [meta-tinything/recipes-core/images/](meta-tinything/recipes-core/images/): what every image has in `tinything-image.inc`, the dev image in `tinything-dev-image.bb` |
 | Distro (hostname, USB gadget names) | [meta-tinything/conf/distro/tinything.conf](meta-tinything/conf/distro/tinything.conf) |
 | What is on the image | [packagegroup-tinything-runtime.bb](meta-tinything/recipes-core/packagegroups/packagegroup-tinything-runtime.bb) |
 | Device daemon and Device app, their systemd units | [meta-tinything/recipes-tinything/tinything-device/](meta-tinything/recipes-tinything/tinything-device/) |
