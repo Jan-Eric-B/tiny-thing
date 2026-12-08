@@ -322,4 +322,15 @@ mod tests {
         assert!(device_app(Some(&app_file), None).is_none());
         assert!(os(Some(&os_file), None).is_none());
     }
+
+    /// The release configuration bundles the signed Device app package next
+    /// to the executable under the name the Tray app looks for there.
+    #[test]
+    fn the_release_bundle_puts_the_device_app_package_where_it_is_looked_for() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.release.conf.json")).unwrap();
+        let resources = conf["bundle"]["resources"].as_object().unwrap();
+        assert_eq!(resources.len(), 1, "{resources:?}");
+        assert_eq!(resources.values().next().unwrap(), DEVICE_APP_FILE_NAME);
+    }
 }
