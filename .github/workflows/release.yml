@@ -39,6 +39,8 @@ env:
   CARGO_TERM_COLOR: always
 
 # No build caches here: what is signed is built from the tagged sources alone.
+# No job uses git after the checkout (tauri-action talks to the GitHub API
+# with GITHUB_TOKEN), so no checkout leaves its token in .git/config.
 jobs:
   verify:
     name: Check the version and the keys
@@ -48,6 +50,8 @@ jobs:
       notes: ${{ steps.notes.outputs.notes }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked -p release-tool
       - name: Check that the tag is the workspace version and has release notes
@@ -83,6 +87,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-musl
@@ -115,6 +121,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v7
         with:
