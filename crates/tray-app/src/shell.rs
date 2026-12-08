@@ -20,13 +20,12 @@ use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{App, AppHandle, Manager, RunEvent};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tray_core::announce::Announcer;
 use tray_core::app_update::AppUpdateProgress;
 use tray_core::guidance::{Guidance, GuidanceKind, GuidanceWatch};
 use tray_core::os_update::OsUpdateProgress;
 use tray_core::settings::SettingsFile;
-use tray_core::usb::CarThing;
 use tray_core::{Connection, ConnectionState};
 
 /// The tray icon's id.
@@ -124,7 +123,6 @@ pub fn run(
     let connection = with_bundled_os(connection, os_package);
     let state = connection.state();
     let app_update = connection.app_update();
-    let os_update = connection.os_update();
     // Before anything shows: a pending Tray app update installs here, and
     // then the process ends.
     let self_update = tauri_updater::start(
@@ -139,13 +137,14 @@ pub fn run(
     app.manage(self_update);
     // Lives until the Tray app quits: dropping it stops the watching.
     let first_setup = FirstSetup::start(app.handle());
-    app.manage(StatusWatch {
-        state: state.clone(),
-        device: connection.device_info(),
-        app_update: app_update.clone(),
-        os_update: os_update.clone(),
-        car_thing: first_setup.watch.car_thing(),
-    });
+    let status = StatusWatch::new(
+        state.clone(),
+        connection.device_info(),
+        app_update,
+        connection.os_update(),
+        first_setup.watch.car_thing(),
+    );
+    app.manage(status.clone());
     app.manage(DiagnosticsSource {
         device: connection.log_requester(),
         tray: tray_logs,
@@ -158,14 +157,8 @@ pub fn run(
         .ok_or(ShellError::NoAppIcon)?;
     let first = *state.borrow();
     let tray_icon = add_tray_icon(&app, &app_icon, first)?;
-    let showing_state = async_runtime::spawn(show_state(
-        state,
-        app_update,
-        os_update,
-        first_setup.watch.car_thing(),
-        tray_icon.clone(),
-        app_icon.clone(),
-    ));
+    let showing_state =
+        async_runtime::spawn(show_state(status, tray_icon.clone(), app_icon.clone()));
     let (quit, quit_requested) = oneshot::channel::<()>();
     let forwarding = async_runtime::spawn(forward_to_device(connection, quit_requested));
     let shown = async_runtime::spawn(show_when_stopped(
@@ -292,76 +285,58 @@ fn state_icon(app_icon: &Image<'_>, state: ConnectionState) -> Image<'static> {
 /// Shows each state of the connection in the tray icon and its tooltip, and
 /// how far an App update or an OS update has got and the guidance a Car Thing
 /// calls for in the tooltip, until the connection is gone.
-async fn show_state(
-    state: watch::Receiver<ConnectionState>,
-    app_update: watch::Receiver<AppUpdateProgress>,
-    os_update: watch::Receiver<OsUpdateProgress>,
-    car_thing: watch::Receiver<Option<CarThing>>,
-    tray_icon: TrayIcon,
-    app_icon: Image<'static>,
-) {
+async fn show_state(status: StatusWatch, tray_icon: TrayIcon, app_icon: Image<'static>) {
     let mut shown_icon = None;
-    follow_state(
-        state,
-        app_update,
-        os_update,
-        car_thing,
-        |current, progress, os_progress, guidance| {
-            // Only the connection changes the icon; the progress changes often.
-            if shown_icon != Some(current) {
-                shown_icon = Some(current);
-                if let Err(error) = tray_icon.set_icon(Some(state_icon(&app_icon, current))) {
-                    tracing::warn!(%error, "cannot show the connection state in the tray icon");
-                }
+    follow_state(status, |shown| {
+        // Only the connection changes the icon; the progress changes often.
+        if shown_icon != Some(shown.state) {
+            shown_icon = Some(shown.state);
+            if let Err(error) = tray_icon.set_icon(Some(state_icon(&app_icon, shown.state))) {
+                tracing::warn!(%error, "cannot show the connection state in the tray icon");
             }
-            let tooltip = connection_icon::with_guidance(
-                connection_icon::tooltip(current, progress, os_progress),
-                guidance,
-            );
-            if let Err(error) = tray_icon.set_tooltip(Some(tooltip)) {
-                tracing::warn!(%error, "cannot show the connection state in the tooltip");
-            }
-        },
-    )
+        }
+        let tooltip = connection_icon::with_guidance(
+            connection_icon::tooltip(shown.state, shown.app_update, shown.os_update),
+            shown.guidance,
+        );
+        if let Err(error) = tray_icon.set_tooltip(Some(tooltip)) {
+            tracing::warn!(%error, "cannot show the connection state in the tooltip");
+        }
+    })
     .await;
 }
 
-/// Calls `show` with the connection state, the App update and OS update
-/// progress and the kind of guidance the plugged-in Car Thing calls for, at
-/// first and on each change of what they show, until the connection is gone.
-/// The Car Thing no longer being followed ends nothing: the rest goes on with
-/// the last one seen.
-async fn follow_state(
-    mut state: watch::Receiver<ConnectionState>,
-    mut app_update: watch::Receiver<AppUpdateProgress>,
-    mut os_update: watch::Receiver<OsUpdateProgress>,
-    mut car_thing: watch::Receiver<Option<CarThing>>,
-    mut show: impl FnMut(ConnectionState, AppUpdateProgress, OsUpdateProgress, Option<GuidanceKind>),
-) {
-    let mut car_thing_followed = true;
+/// What the tray icon and its tooltip show: the connection state, the App
+/// update and OS update progress and the kind of guidance the plugged-in Car
+/// Thing calls for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrayShown {
+    state: ConnectionState,
+    app_update: AppUpdateProgress,
+    os_update: OsUpdateProgress,
+    guidance: Option<GuidanceKind>,
+}
+
+/// Calls `show` with what the tray icon shows ([`TrayShown`]), at first and
+/// on each change of it, until the connection is gone.
+async fn follow_state(mut status: StatusWatch, mut show: impl FnMut(TrayShown)) {
     let mut last = None;
     loop {
-        let current = *state.borrow_and_update();
-        let progress = *app_update.borrow_and_update();
-        let os_progress = *os_update.borrow_and_update();
-        let guidance = car_thing
-            .borrow_and_update()
-            .and_then(Guidance::for_car_thing)
-            .map(|guidance| guidance.kind());
-        if last != Some((current, progress, os_progress, guidance)) {
-            last = Some((current, progress, os_progress, guidance));
-            show(current, progress, os_progress, guidance);
-        }
-        let ended = tokio::select! {
-            changed = state.changed() => changed.is_err(),
-            changed = app_update.changed() => changed.is_err(),
-            changed = os_update.changed() => changed.is_err(),
-            changed = car_thing.changed(), if car_thing_followed => {
-                car_thing_followed = changed.is_ok();
-                false
-            }
+        let now = status.snapshot();
+        let shown = TrayShown {
+            state: now.state,
+            app_update: now.app_update,
+            os_update: now.os_update,
+            guidance: now
+                .car_thing
+                .and_then(Guidance::for_car_thing)
+                .map(|guidance| guidance.kind()),
         };
-        if ended {
+        if last != Some(shown) {
+            last = Some(shown);
+            show(shown);
+        }
+        if !status.changed().await {
             return;
         }
     }
@@ -402,34 +377,28 @@ async fn show_when_stopped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::StatusSenders;
+    use tray_core::usb::CarThing;
 
     #[tokio::test]
     async fn the_state_is_still_shown_once_the_car_thing_is_no_longer_followed() {
-        let (state_sender, state) = watch::channel(ConnectionState::NoLink);
-        let (_progress, app_update) = watch::channel(AppUpdateProgress::Idle);
-        let (_os_progress, os_update) = watch::channel(OsUpdateProgress::Idle);
-        let (car_thing_sender, car_thing) = watch::channel(Some(CarThing::RecoveryMode));
+        let (senders, status) = StatusSenders::watching(ConnectionState::NoLink);
+        senders.car_thing.send_replace(Some(CarThing::RecoveryMode));
         let mut shown = Vec::new();
-        let following = follow_state(
-            state,
-            app_update,
-            os_update,
-            car_thing,
-            |state, _, _, guidance| {
-                shown.push((state, guidance));
-            },
-        );
+        let following = follow_state(status, |now| {
+            shown.push((now.state, now.guidance));
+        });
         let changing = async {
             tokio::task::yield_now().await;
-            drop(car_thing_sender);
+            drop(senders.car_thing);
             for _ in 0..5 {
                 tokio::task::yield_now().await;
             }
-            state_sender.send_replace(ConnectionState::Connected);
+            senders.state.send_replace(ConnectionState::Connected);
             for _ in 0..5 {
                 tokio::task::yield_now().await;
             }
-            drop(state_sender);
+            drop(senders.state);
         };
         tokio::join!(following, changing);
         assert_eq!(

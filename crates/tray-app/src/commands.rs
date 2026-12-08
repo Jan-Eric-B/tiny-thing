@@ -25,18 +25,122 @@ use tray_core::os_update::OsUpdateProgress;
 use tray_core::usb::CarThing;
 use tray_core::{ConnectionState, DeviceInfo};
 
-/// What the settings window shows live: the state of the connection to the
-/// Device, what the Device reported about itself, how far the App update and
-/// the OS update have got and what the plugged-in Car Thing calls for, for
-/// [`watch_status`].
+/// What the settings window and the tray icon show live: the state of the
+/// connection to the Device, what the Device reported about itself, how far
+/// the App update and the OS update have got and what the plugged-in Car
+/// Thing calls for. [`snapshot`](Self::snapshot) reads all of it,
+/// [`changed`](Self::changed) waits for the next change.
 #[derive(Debug, Clone)]
 pub struct StatusWatch {
-    pub state: watch::Receiver<ConnectionState>,
-    pub device: watch::Receiver<Option<DeviceInfo>>,
-    pub app_update: watch::Receiver<AppUpdateProgress>,
-    pub os_update: watch::Receiver<OsUpdateProgress>,
+    state: watch::Receiver<ConnectionState>,
+    device: watch::Receiver<Option<DeviceInfo>>,
+    app_update: watch::Receiver<AppUpdateProgress>,
+    os_update: watch::Receiver<OsUpdateProgress>,
+    car_thing: watch::Receiver<Option<CarThing>>,
+    /// Whether the Car Thing is still followed: once it is not, the rest goes
+    /// on with the last one seen.
+    car_thing_followed: bool,
+}
+
+/// What a [`StatusWatch`] shows at one moment.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub state: ConnectionState,
+    pub device: Option<DeviceInfo>,
+    pub app_update: AppUpdateProgress,
+    pub os_update: OsUpdateProgress,
     /// The plugged-in Car Thing, settled ([`tray_core::guidance::GuidanceWatch`]).
-    pub car_thing: watch::Receiver<Option<CarThing>>,
+    pub car_thing: Option<CarThing>,
+}
+
+impl StatusWatch {
+    pub fn new(
+        state: watch::Receiver<ConnectionState>,
+        device: watch::Receiver<Option<DeviceInfo>>,
+        app_update: watch::Receiver<AppUpdateProgress>,
+        os_update: watch::Receiver<OsUpdateProgress>,
+        car_thing: watch::Receiver<Option<CarThing>>,
+    ) -> Self {
+        Self {
+            state,
+            device,
+            app_update,
+            os_update,
+            car_thing,
+            car_thing_followed: true,
+        }
+    }
+
+    /// What there is to show now; [`changed`](Self::changed) waits for what
+    /// comes after it.
+    pub fn snapshot(&mut self) -> Snapshot {
+        Snapshot {
+            state: *self.state.borrow_and_update(),
+            device: self.device.borrow_and_update().clone(),
+            app_update: *self.app_update.borrow_and_update(),
+            os_update: *self.os_update.borrow_and_update(),
+            car_thing: *self.car_thing.borrow_and_update(),
+        }
+    }
+
+    /// Waits for a change since the last [`snapshot`](Self::snapshot): true
+    /// then, false once the connection is gone. The Car Thing no longer being
+    /// followed ends nothing: it counts as a change, and the rest goes on with
+    /// the last one seen.
+    pub async fn changed(&mut self) -> bool {
+        let Self {
+            state,
+            device,
+            app_update,
+            os_update,
+            car_thing,
+            car_thing_followed,
+        } = self;
+        tokio::select! {
+            changed = state.changed() => changed.is_ok(),
+            changed = device.changed() => changed.is_ok(),
+            changed = app_update.changed() => changed.is_ok(),
+            changed = os_update.changed() => changed.is_ok(),
+            changed = car_thing.changed(), if *car_thing_followed => {
+                *car_thing_followed = changed.is_ok();
+                true
+            }
+        }
+    }
+}
+
+/// The senders a [`StatusWatch`] follows in a test (they must stay alive: a
+/// [`StatusWatch`] ends when one of them is gone but the Car Thing's).
+#[cfg(test)]
+pub struct StatusSenders {
+    pub state: watch::Sender<ConnectionState>,
+    pub device: watch::Sender<Option<DeviceInfo>>,
+    pub app_update: watch::Sender<AppUpdateProgress>,
+    pub os_update: watch::Sender<OsUpdateProgress>,
+    pub car_thing: watch::Sender<Option<CarThing>>,
+}
+
+#[cfg(test)]
+impl StatusSenders {
+    /// Senders of `state`, no Device info, the App and OS update progress at
+    /// `Idle` and no Car Thing, and the [`StatusWatch`] that follows them.
+    pub fn watching(state: ConnectionState) -> (Self, StatusWatch) {
+        let senders = Self {
+            state: watch::Sender::new(state),
+            device: watch::Sender::new(None),
+            app_update: watch::Sender::new(AppUpdateProgress::Idle),
+            os_update: watch::Sender::new(OsUpdateProgress::Idle),
+            car_thing: watch::Sender::new(None),
+        };
+        let watch = StatusWatch::new(
+            senders.state.subscribe(),
+            senders.device.subscribe(),
+            senders.app_update.subscribe(),
+            senders.os_update.subscribe(),
+            senders.car_thing.subscribe(),
+        );
+        (senders, watch)
+    }
 }
 
 /// Why a command failed, as the settings window shows it.
@@ -298,9 +402,8 @@ pub fn destroyed(window: &WebviewWindow) -> impl Future<Output = ()> + use<> {
 
 /// Calls `send` with the status for the current connection state, Device
 /// info, App and OS update progress and plugged-in Car Thing and for each
-/// change of it, until `send` returns false, `gone` completes or the connection is
-/// gone. The Car Thing no longer being followed ends nothing: the rest goes
-/// on with the last one seen.
+/// change of it, until `send` returns false, `gone` completes or the
+/// connection is gone ([`StatusWatch::changed`]).
 async fn stream_status(
     mut watch: StatusWatch,
     mut send: impl FnMut(StatusView) -> bool,
@@ -308,15 +411,15 @@ async fn stream_status(
 ) {
     let mut gone = pin!(gone);
     let mut last = None;
-    let mut car_thing_followed = true;
     loop {
-        let current = *watch.state.borrow_and_update();
-        let info = watch.device.borrow_and_update().clone();
-        let progress = *watch.app_update.borrow_and_update();
-        let os_progress = *watch.os_update.borrow_and_update();
-        let car_thing = *watch.car_thing.borrow_and_update();
-        let status =
-            StatusView::from_connection(current, info.as_ref(), progress, os_progress, car_thing);
+        let now = watch.snapshot();
+        let status = StatusView::from_connection(
+            now.state,
+            now.device.as_ref(),
+            now.app_update,
+            now.os_update,
+            now.car_thing,
+        );
         // Much changes that the window does not show (the percentage of an
         // App update, say): it hears of what it can show.
         if last.as_ref() != Some(&status) {
@@ -327,28 +430,10 @@ async fn stream_status(
         }
         tokio::select! {
             () = &mut gone => return,
-            changed = watch.state.changed() => {
-                if changed.is_err() {
+            changed = watch.changed() => {
+                if !changed {
                     return;
                 }
-            }
-            changed = watch.device.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-            }
-            changed = watch.app_update.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-            }
-            changed = watch.os_update.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-            }
-            changed = watch.car_thing.changed(), if car_thing_followed => {
-                car_thing_followed = changed.is_ok();
             }
         }
     }
@@ -365,31 +450,6 @@ mod tests {
     use tokio::sync::oneshot;
     use tray_core::LinkReason;
     use tray_core::os_update::OsUpdateProgress;
-
-    /// What a connection shows, with the App and OS update progress kept at
-    /// `Idle` and no Car Thing by the returned senders (the senders must stay
-    /// alive: a stream ends when one is gone).
-    fn watching(
-        state: watch::Receiver<ConnectionState>,
-        device: watch::Receiver<Option<DeviceInfo>>,
-    ) -> (
-        StatusWatch,
-        watch::Sender<AppUpdateProgress>,
-        watch::Sender<Option<CarThing>>,
-        watch::Sender<OsUpdateProgress>,
-    ) {
-        let progress = watch::Sender::new(AppUpdateProgress::Idle);
-        let car_thing = watch::Sender::new(None);
-        let os_update = watch::Sender::new(OsUpdateProgress::Idle);
-        let watch = StatusWatch {
-            state,
-            device,
-            app_update: progress.subscribe(),
-            os_update: os_update.subscribe(),
-            car_thing: car_thing.subscribe(),
-        };
-        (watch, progress, car_thing, os_update)
-    }
 
     fn addr(text: &str) -> SocketAddr {
         text.parse().expect("a socket address")
@@ -498,10 +558,8 @@ mod tests {
 
     #[tokio::test]
     async fn status_streams_the_current_state_then_every_change() {
-        let (sender, receiver) = watch::channel(ConnectionState::NoLink);
-        let (_info, info_receiver) = watch::channel(None);
         let (_keep, gone) = oneshot::channel::<()>();
-        let (watch, _progress, _car_thing, _os_update) = watching(receiver, info_receiver);
+        let (senders, watch) = StatusSenders::watching(ConnectionState::NoLink);
         let seen = RefCell::new(Vec::new());
         let streaming = stream_status(
             watch,
@@ -520,10 +578,10 @@ mod tests {
                 ConnectionState::Connected,
             ] {
                 tokio::task::yield_now().await;
-                sender.send_replace(state);
+                senders.state.send_replace(state);
             }
             tokio::task::yield_now().await;
-            drop(sender);
+            drop(senders.state);
         };
         tokio::join!(streaming, changing);
         assert_eq!(
@@ -546,10 +604,9 @@ mod tests {
                 ..protocol::DeviceStatus::default()
             },
         };
-        let (state_sender, state) = watch::channel(ConnectionState::Connected);
-        let (device_sender, device) = watch::channel(Some(info(None)));
         let (_keep, gone) = oneshot::channel::<()>();
-        let (watch, _progress, _car_thing, _os_update) = watching(state, device);
+        let (senders, watch) = StatusSenders::watching(ConnectionState::Connected);
+        senders.device.send_replace(Some(info(None)));
         let seen = RefCell::new(Vec::new());
         let streaming = stream_status(
             watch,
@@ -564,12 +621,16 @@ mod tests {
         );
         let changing = async {
             tokio::task::yield_now().await;
-            device_sender.send_replace(Some(info(Some(SoftwareVersion::new(0, 3, 2)))));
+            senders
+                .device
+                .send_replace(Some(info(Some(SoftwareVersion::new(0, 3, 2)))));
             tokio::task::yield_now().await;
-            device_sender.send_replace(None);
-            state_sender.send_replace(ConnectionState::Link(LinkReason::Attempting));
+            senders.device.send_replace(None);
+            senders
+                .state
+                .send_replace(ConnectionState::Link(LinkReason::Attempting));
             tokio::task::yield_now().await;
-            drop(state_sender);
+            drop(senders.state);
         };
         tokio::join!(streaming, changing);
         let seen = seen.into_inner();
@@ -582,9 +643,7 @@ mod tests {
     async fn status_streams_a_failed_app_update_when_it_is_reported() {
         use protocol::SoftwareVersion;
         use tray_core::app_update::UpdateFailure;
-        let (_state_sender, state) = watch::channel(ConnectionState::Connected);
-        let (_device_sender, device) = watch::channel(None);
-        let (watch, progress, _car_thing, _os_update) = watching(state, device);
+        let (senders, watch) = StatusSenders::watching(ConnectionState::Connected);
         let (_keep, gone) = oneshot::channel::<()>();
         let seen = RefCell::new(Vec::new());
         let streaming = stream_status(
@@ -599,13 +658,13 @@ mod tests {
         );
         let changing = async {
             tokio::task::yield_now().await;
-            progress.send_replace(AppUpdateProgress::Failed {
+            senders.app_update.send_replace(AppUpdateProgress::Failed {
                 version: SoftwareVersion::new(0, 3, 0),
                 kept: Some(SoftwareVersion::new(0, 2, 0)),
                 reason: UpdateFailure::RolledBack(protocol::RollbackReason::Crashed),
             });
             tokio::task::yield_now().await;
-            drop(progress);
+            drop(senders.app_update);
         };
         tokio::join!(streaming, changing);
         assert_eq!(
@@ -621,9 +680,7 @@ mod tests {
     async fn status_streams_a_failed_os_update_when_it_is_reported() {
         use protocol::{FallbackReason, SoftwareVersion};
         use tray_core::os_update::OsUpdateFailure;
-        let (_state_sender, state) = watch::channel(ConnectionState::Connected);
-        let (_device_sender, device) = watch::channel(None);
-        let (watch, _progress, _car_thing, os_update) = watching(state, device);
+        let (senders, watch) = StatusSenders::watching(ConnectionState::Connected);
         let (_keep, gone) = oneshot::channel::<()>();
         let seen = RefCell::new(Vec::new());
         let streaming = stream_status(
@@ -638,13 +695,13 @@ mod tests {
         );
         let changing = async {
             tokio::task::yield_now().await;
-            os_update.send_replace(OsUpdateProgress::Failed {
+            senders.os_update.send_replace(OsUpdateProgress::Failed {
                 version: SoftwareVersion::new(0, 3, 0),
                 kept: Some(SoftwareVersion::new(0, 2, 0)),
                 reason: OsUpdateFailure::FellBack(FallbackReason::NeverConfirmed),
             });
             tokio::task::yield_now().await;
-            drop(os_update);
+            drop(senders.os_update);
         };
         tokio::join!(streaming, changing);
         assert_eq!(
@@ -661,9 +718,7 @@ mod tests {
     #[tokio::test]
     async fn status_skips_changes_that_leave_what_the_window_shows_as_it_is() {
         use protocol::{Percent, SoftwareVersion};
-        let (_state_sender, state) = watch::channel(ConnectionState::Connected);
-        let (_device_sender, device) = watch::channel(None);
-        let (watch, progress, _car_thing, _os_update) = watching(state, device);
+        let (senders, watch) = StatusSenders::watching(ConnectionState::Connected);
         let (_keep, gone) = oneshot::channel::<()>();
         let seen = RefCell::new(0);
         let streaming = stream_status(
@@ -680,15 +735,17 @@ mod tests {
             let version = SoftwareVersion::new(0, 3, 0);
             for percent in [0, 50, 100] {
                 tokio::task::yield_now().await;
-                progress.send_replace(AppUpdateProgress::Sending {
+                senders.app_update.send_replace(AppUpdateProgress::Sending {
                     version,
                     percent: Percent::new(percent).unwrap(),
                 });
             }
             tokio::task::yield_now().await;
-            progress.send_replace(AppUpdateProgress::Done { version });
+            senders
+                .app_update
+                .send_replace(AppUpdateProgress::Done { version });
             tokio::task::yield_now().await;
-            drop(progress);
+            drop(senders.app_update);
         };
         tokio::join!(streaming, changing);
         assert_eq!(*seen.borrow(), 1, "only the first status was new");
@@ -698,9 +755,8 @@ mod tests {
     async fn status_streams_the_guidance_as_it_appears_changes_and_clears() {
         use crate::guidance_words::GuidanceKindView;
         use tray_core::usb::OldFirmware;
-        let (state_sender, state) = watch::channel(ConnectionState::Link(LinkReason::Attempting));
-        let (_device_sender, device) = watch::channel(None);
-        let (watch, _progress, car_thing, _os_update) = watching(state, device);
+        let (senders, watch) =
+            StatusSenders::watching(ConnectionState::Link(LinkReason::Attempting));
         let (_keep, gone) = oneshot::channel::<()>();
         let seen = RefCell::new(Vec::new());
         let streaming = stream_status(
@@ -724,10 +780,10 @@ mod tests {
                 for _ in 0..5 {
                     tokio::task::yield_now().await;
                 }
-                car_thing.send_replace(found);
+                senders.car_thing.send_replace(found);
             }
             tokio::task::yield_now().await;
-            drop(state_sender);
+            drop(senders.state);
         };
         tokio::join!(streaming, changing);
         assert_eq!(
@@ -744,10 +800,11 @@ mod tests {
     #[tokio::test]
     async fn status_skips_a_car_thing_that_changes_nothing_the_window_shows() {
         use tray_core::usb::OldFirmware;
-        let (state_sender, state) = watch::channel(ConnectionState::Link(LinkReason::Attempting));
-        let (_device_sender, device) = watch::channel(None);
-        let (watch, _progress, car_thing, _os_update) = watching(state, device);
-        car_thing.send_replace(Some(CarThing::OldFirmware(OldFirmware::ThingLabs)));
+        let (senders, watch) =
+            StatusSenders::watching(ConnectionState::Link(LinkReason::Attempting));
+        senders
+            .car_thing
+            .send_replace(Some(CarThing::OldFirmware(OldFirmware::ThingLabs)));
         let (_keep, gone) = oneshot::channel::<()>();
         let seen = RefCell::new(0);
         let streaming = stream_status(
@@ -762,9 +819,11 @@ mod tests {
         );
         let changing = async {
             tokio::task::yield_now().await;
-            car_thing.send_replace(Some(CarThing::OldFirmware(OldFirmware::ThingLabs)));
+            senders
+                .car_thing
+                .send_replace(Some(CarThing::OldFirmware(OldFirmware::ThingLabs)));
             tokio::task::yield_now().await;
-            drop(state_sender);
+            drop(senders.state);
         };
         tokio::join!(streaming, changing);
         assert_eq!(*seen.borrow(), 1);
@@ -772,10 +831,8 @@ mod tests {
 
     #[tokio::test]
     async fn status_survives_the_car_thing_no_longer_being_followed() {
-        let (state_sender, state) = watch::channel(ConnectionState::NoLink);
-        let (_device_sender, device) = watch::channel(None);
-        let (watch, _progress, car_thing, _os_update) = watching(state, device);
-        car_thing.send_replace(Some(CarThing::RecoveryMode));
+        let (senders, watch) = StatusSenders::watching(ConnectionState::NoLink);
+        senders.car_thing.send_replace(Some(CarThing::RecoveryMode));
         let (_keep, gone) = oneshot::channel::<()>();
         let seen = RefCell::new(Vec::new());
         let streaming = stream_status(
@@ -791,15 +848,15 @@ mod tests {
         );
         let changing = async {
             tokio::task::yield_now().await;
-            drop(car_thing);
+            drop(senders.car_thing);
             for _ in 0..5 {
                 tokio::task::yield_now().await;
             }
-            state_sender.send_replace(ConnectionState::Connected);
+            senders.state.send_replace(ConnectionState::Connected);
             for _ in 0..5 {
                 tokio::task::yield_now().await;
             }
-            drop(state_sender);
+            drop(senders.state);
         };
         tokio::join!(streaming, changing);
         assert_eq!(
@@ -814,10 +871,8 @@ mod tests {
     #[tokio::test]
     async fn status_stops_when_the_window_is_gone() {
         // The sender stays alive: only the window being gone ends the stream.
-        let (_sender, receiver) = watch::channel(ConnectionState::Connected);
-        let (_info, info_receiver) = watch::channel(None);
         let (window_gone, gone) = oneshot::channel::<()>();
-        let (watch, _progress, _car_thing, _os_update) = watching(receiver, info_receiver);
+        let (_senders, watch) = StatusSenders::watching(ConnectionState::Connected);
         let sent = RefCell::new(0);
         let streaming = stream_status(
             watch,
@@ -839,9 +894,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_stops_when_sending_fails() {
-        let (_sender, receiver) = watch::channel(ConnectionState::Connected);
-        let (_info, info_receiver) = watch::channel(None);
-        let (watch, _progress, _car_thing, _os_update) = watching(receiver, info_receiver);
+        let (_senders, watch) = StatusSenders::watching(ConnectionState::Connected);
         let mut calls = 0;
         stream_status(
             watch,
