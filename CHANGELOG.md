@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When an OS update is cut short (power lost around the Slot switch or the Confirm, or a reset boot environment), Settings now says it was interrupted and will be sent again, instead of "failed (boot environment was reset)".
 - TinyThing OS no longer answers LLMNR name queries on the USB network. A new release image has no SSH and no ADB and accepts only Device updates signed with the TinyThing release key; its build stops while that key is missing and checks the finished root file system for SSH, ADB and the dev key.
 - The dev image starts with USB debugging (adbd) off; switch it on per Device with the file `/var/lib/tinything/usb-debugging-enabled` and a reboot (see os/README.md). Before, adbd could not be switched off, because its switch was on the read-only root file system.
+- A Flash now writes the same boot partitions an OS update writes (FAT label `BOOT`), so the two can no longer differ.
 
 ### Fixed
 
