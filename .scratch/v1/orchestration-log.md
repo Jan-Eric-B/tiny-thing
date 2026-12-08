@@ -351,3 +351,32 @@ Start here. Everything above is history. The user ended the run on 2026-12-08 an
 - Tray app review (R1-R11): R1-R3 and R6 merged; R4, R5 (update_words.rs only), R7, R9, R10, R11 in Group B. R5's split of `commands.rs`'s autostart code skipped, since ticket 16 P2 rewrites it. **R8 deferred:** give the OS update history a storage seam (a `FakeHistory` that counts, fails the n-th save and refuses saves while the power is out) and expose the retry wait through the clock, so `crates/device-daemon/tests/os_update/power_loss.rs` stops scraping logs and planting `state.new`; then `os_update/sequences.rs` may go. Size L.
 - OS review (O1-O10): O1-O3 and O9 (trial guard) in `../tt-tg`; O4 and O10 handed to ticket 15. **Deferred until the user can Flash:** O5 (build `boot_a`/`boot_b` from `boot.vfat` with wic rawcopy, so Flash and OS update write the same bytes) with O6 (drop the zck copy in `superbird-boot-vfat.bbappend`). **Deferred until the user has watched ticket 29:** O7 (patch 0029 down to `osd1_enabled = false` with a short comment, rename to `tinything-0001-...`; needs a kernel build and the `scanmon` check again). **O8 decided: keep** `tinything-journal-cleanup.service` (cheap, verified, still useful for a Device updated from an old image).
 - Open user decision from ticket 16 P5: the release installer carries no `.ttos` (CI cannot build the OS, ADR-0005), so a release Tray app sends no OS update.
+
+## Next session (written 2026-12-08, evening)
+
+Start here; this replaces the "Next session" list above where they differ.
+
+### State
+- **Git:** main at the commit carrying this note, not pushed (push needs the user's OK). Last main checks green at ad96292 (1558 tests, fmt, clippy); after it only `.github/`, `os/scripts/` and a ticket note changed (`os/scripts/test-device-build-pins.sh` passes). No worktrees, no agents.
+- **Car Thing:** Slot A runs dev image 20261208170713 (ticket 15 + trial guard fixes + ticket 21 fix, kernel patch 0029), Confirmed (`tt_os_a=0.1.0:4bae7b8b...`). Slot B holds 20261208163332 (`901e9f45...`, ticket 21 fix + 0029). App update unchanged (`versions/4ec2aeda3c82dea0`). adbd active (dev image).
+- **Files in `target\`:** `os29b\` (20261208163332 `.ttos` + Flash zip), `os15\` (20261208170713 `.ttos` + Flash zip). On the VM, `tinything-release-image-superbird-20261208170539*` holds a STAND-IN release key: never Flash it. `~/tiny-thing-29` holds ticket 15's source; `~/tiny-thing-p8` deleted; `~/tiny-thing-f` (3.7 GB) still there.
+
+### Done this run
+- Ticket 22 closed (user dropped the before measurement).
+- Ticket 14 follow-ups: `FallbackReason::Interrupted` (wire code 2 kept) and "was interrupted ... it will be sent again".
+- Ticket 16 P5: release.yml, `check-updater-key`, `check-updater-signature` (secret vs committed key, before and after the build), `app-package verify` and `pack --key -`, SHA-pinned actions, dependabot, `publish.yml` with `check-release-assets`, `just release-asset`, shared `.github/actions/device-build`.
+- Ticket 21: the `R!` rule never removed the journal (systemd 259 skips paths with their own tmpfiles lines); replaced by `tinything-journal-cleanup.service`, verified on the Device; crash reports survive reboots.
+- Ticket 29: patch 0029 is in the running kernel and register/memory reads show the scanned buffer black during the whole crash loop. Not seen on the screen yet.
+- Ticket 15: release image (no SSH, no adbd, release key only, rootfs check), LLMNR off in every image, `tinything-image.inc`, package from another key refused on the Device (dev image). 8891 was DeskThing's `adb reverse`.
+- Reviews: Tray app (R1-R11 all merged), os/ (O1-O4, O9, O10 merged; trial guard verified on the Device), P5 (P1-P11 merged). Browser check of the Settings window passed (mocked IPC).
+
+### Order
+1. **User hand check, ticket 29:** run `.scratch/v1/issues/29-probes/timeline.sh` on the Device while the user watches; the screen must stay black from about 8 s to 63 s. Then tick 29 and add the Fixed line to CHANGELOG. Then O7 (shrink patch 0029) if wanted.
+2. **User decisions:** adbd in the dev image (DeskThing on the PC has root through it); how a release gets an OS update package (installer carries no `.ttos`); the DeskThing cleanup (Run 2).
+3. **Ticket 16 P6 (user):** generate the release keys, commit `keys/release/device-update.pub` and `keys/release/tray-updater.pub`, set the `release` environment secrets (list in ticket 16). Then a dispatch dry run of release.yml (needs a push); the list of what only that run proves is in ticket 16.
+4. **Ticket 15 remainder:** build the release image with the real key, check a dev-signed update is refused on a Device the user is willing to lose SSH on.
+5. **Ticket 16 P2** from 2026-12-18 (autostart, `auto-launch` 0.6.1); P7 README.
+6. **Deferred reviews:** O5 + O6 (one boot partition source; needs a Flash), O7.
+7. **Ticket 21 remainder:** Save diagnostics shows a Crash report; journal size after a long run.
+8. **Hand checks** 07, 09, 17 (Zadig link in Recovery mode, H2), 18, 20 as in the list above.
+9. **Tickets 25 and 26:** `/grill-with-docs` first.
