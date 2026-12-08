@@ -24,6 +24,9 @@ jobs:
       # CHANGELOG; this keeps it readable between releases.
       - name: Check that the CHANGELOG parses
         run: cargo run --locked -p release-tool -- notes --unreleased > /dev/null
+      # The release image build runs this check on its root file system.
+      - name: Test the release image check
+        run: sh os/scripts/test-check-release-rootfs.sh
 
   build-and-test:
     name: Build and test (${{ matrix.os }})
