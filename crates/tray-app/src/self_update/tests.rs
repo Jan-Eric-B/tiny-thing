@@ -266,6 +266,19 @@ async fn a_start_with_checks_on_checks() {
     assert_eq!(script.checked(), 1);
 }
 
+/// "Check now" is offered while it would check, and not while a check runs.
+#[tokio::test]
+async fn check_now_is_offered_only_while_nothing_is_under_way() {
+    let folder = Folder::new("can-check");
+    let (update, script, _devices) = started(&folder, true, false).await;
+    assert!(!update.view().borrow().can_check_now);
+    script.check(Ok(None));
+    until(&update, SelfUpdateState::UpToDate).await;
+    let view = update.view().borrow().clone();
+    assert!(view.can_check_now);
+    assert_eq!(view.line, "TinyThing is up to date.");
+}
+
 #[tokio::test]
 async fn a_start_with_checks_off_checks_nothing() {
     let folder = Folder::new("start-off");
@@ -686,15 +699,15 @@ fn a_stopped_service_refuses_the_commands() {
 
 #[test]
 fn the_view_serializes_as_the_settings_window_reads_it() {
-    let view = SelfUpdateView {
-        running: "0.2.0".into(),
-        state: ready(true),
-    };
+    let view = SelfUpdateView::new("0.2.0".into(), ready(true), false);
     assert_eq!(
         serde_json::to_value(&view).unwrap(),
         serde_json::json!({
             "running": "0.2.0",
-            "state": { "kind": "ready", "version": "0.3.0", "canInstall": true }
+            "state": { "kind": "ready", "version": "0.3.0", "canInstall": true },
+            "line": "0.3.0 is ready.",
+            "link": null,
+            "canCheckNow": false
         })
     );
     assert_eq!(
@@ -713,10 +726,11 @@ fn the_view_serializes_as_the_settings_window_reads_it() {
 
 #[tokio::test]
 async fn the_view_streams_now_and_on_every_change_until_sending_fails() {
-    let view = watch::Sender::new(SelfUpdateView {
-        running: "0.2.0".into(),
-        state: SelfUpdateState::Idle,
-    });
+    let view = watch::Sender::new(SelfUpdateView::new(
+        "0.2.0".into(),
+        SelfUpdateState::Idle,
+        true,
+    ));
     let sent = Mutex::new(Vec::new());
     let streaming = stream_view(
         view.subscribe(),

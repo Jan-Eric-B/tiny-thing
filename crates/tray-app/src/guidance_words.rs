@@ -4,16 +4,10 @@
 //! the plugged-in Car Thing calls for ([`Guidance`]). Pure, so it is tested
 //! without a window.
 
+use crate::links::Page;
 use serde::Serialize;
 use tray_core::guidance::{FLASHTHING_VERSION, FLASHTHING_WINDOWS_SHA256, Guidance, GuidanceKind};
 use tray_core::usb::OldFirmware;
-
-/// The page of Zadig, the tool that binds the WinUSB driver.
-///
-/// The form with the closing slash is the one the webview reports for a
-/// clicked link and the one the capability allows: its scope compares the
-/// text of the URL.
-const ZADIG_URL: &str = "https://zadig.akeo.ie/";
 
 /// The name of the flashthing-cli download for Windows.
 const FLASHTHING_WINDOWS_EXE: &str = "flashthing-cli-windows-x86_64.exe";
@@ -161,7 +155,7 @@ fn flash_view() -> GuidanceView {
             ),
             step_with_link(
                 "Once per computer, the Car Thing needs the WinUSB driver, which the free tool Zadig binds to it. Download Zadig from its page:",
-                ZADIG_URL,
+                Page::Zadig.url(),
             ),
             step("Run Zadig as administrator and choose Options > List All Devices. Choose GX-CHIP in the list: that is the Car Thing in recovery mode. Check that the USB ID fields below the list show 1B8E and C003. Set the driver to WinUSB and click Replace Driver (or Install Driver when no driver is installed yet)."),
             step_with_code(

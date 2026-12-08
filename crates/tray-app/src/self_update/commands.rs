@@ -3,6 +3,7 @@
 
 use super::SelfUpdate;
 use crate::commands::{CommandError, destroyed};
+use crate::links::{Link, Page};
 use serde::Serialize;
 use std::future::Future;
 use std::pin::pin;
@@ -11,13 +12,85 @@ use tauri::{State as Managed, WebviewWindow};
 use tokio::sync::watch;
 use tray_core::self_update::{self, Policy, State};
 
-/// Where the Tray app's own update stands, as the settings window shows it.
+/// Where the Tray app update stands, as the settings window shows it: the
+/// state, worded here in `line` (with `link` inside it, if any) so the window
+/// only shows the words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelfUpdateView {
     /// The running version of the Tray app.
     pub running: String,
     pub state: SelfUpdateState,
+    /// The state in plain words.
+    pub line: String,
+    /// A link whose text is part of `line`.
+    pub link: Option<Link>,
+    /// Whether "Check now" would start a check (the policy's rule).
+    pub can_check_now: bool,
+}
+
+impl SelfUpdateView {
+    /// The view of `state` while the Tray app `running` runs.
+    pub fn new(running: String, state: SelfUpdateState, can_check_now: bool) -> Self {
+        let (line, link) = words(&state);
+        Self {
+            running,
+            state,
+            line,
+            link,
+            can_check_now,
+        }
+    }
+
+    /// The view of `policy`; `failure` says why it failed, when it has.
+    pub fn of(running: String, policy: &Policy, failure: &str) -> Self {
+        Self::new(
+            running,
+            SelfUpdateState::of(policy, failure),
+            policy.can_check_now(),
+        )
+    }
+
+    /// The view of a build that does not update itself.
+    pub fn unavailable(running: String) -> Self {
+        Self::new(running, SelfUpdateState::Unavailable, false)
+    }
+}
+
+/// The words of `state`, for the TinyThing updates section.
+fn words(state: &SelfUpdateState) -> (String, Option<Link>) {
+    let line = match state {
+        SelfUpdateState::Unavailable => {
+            let link = Link {
+                text: "releases page".to_owned(),
+                page: Page::Releases,
+            };
+            let line = format!(
+                "This build of TinyThing does not update itself. To get updates, install TinyThing from its {}.",
+                link.text
+            );
+            return (line, Some(link));
+        }
+        SelfUpdateState::Idle => "Not checked yet.".to_owned(),
+        SelfUpdateState::Checking => "Checking for updates...".to_owned(),
+        SelfUpdateState::UpToDate => "TinyThing is up to date.".to_owned(),
+        SelfUpdateState::Downloading { version, percent } => {
+            format!("Downloading {version} ({percent} %).")
+        }
+        SelfUpdateState::Ready { version, .. } => format!("{version} is ready."),
+        SelfUpdateState::Installing { version } => {
+            format!("Installing {version}. TinyThing restarts.")
+        }
+        SelfUpdateState::Failed { step, message } => {
+            let what = match step {
+                FailedStep::Check => "Could not check for updates",
+                FailedStep::Download => "Could not download the update",
+                FailedStep::Install => "Could not install the update",
+            };
+            format!("{what}: {message}")
+        }
+    };
+    (line, None)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -153,5 +226,110 @@ pub(super) async fn stream_view(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(state: SelfUpdateState) -> SelfUpdateView {
+        SelfUpdateView::new("0.2.0".to_owned(), state, true)
+    }
+
+    #[test]
+    fn each_state_has_its_line() {
+        let cases = [
+            (SelfUpdateState::Idle, "Not checked yet."),
+            (SelfUpdateState::Checking, "Checking for updates..."),
+            (SelfUpdateState::UpToDate, "TinyThing is up to date."),
+            (
+                SelfUpdateState::Downloading {
+                    version: "0.3.0".into(),
+                    percent: 40,
+                },
+                "Downloading 0.3.0 (40 %).",
+            ),
+            (
+                SelfUpdateState::Ready {
+                    version: "0.3.0".into(),
+                    can_install: false,
+                },
+                "0.3.0 is ready.",
+            ),
+            (
+                SelfUpdateState::Installing {
+                    version: "0.3.0".into(),
+                },
+                "Installing 0.3.0. TinyThing restarts.",
+            ),
+            (
+                SelfUpdateState::Failed {
+                    step: FailedStep::Check,
+                    message: "No connection.".into(),
+                },
+                "Could not check for updates: No connection.",
+            ),
+            (
+                SelfUpdateState::Failed {
+                    step: FailedStep::Download,
+                    message: "No connection.".into(),
+                },
+                "Could not download the update: No connection.",
+            ),
+            (
+                SelfUpdateState::Failed {
+                    step: FailedStep::Install,
+                    message: "0.3.0 did not install.".into(),
+                },
+                "Could not install the update: 0.3.0 did not install.",
+            ),
+        ];
+        for (state, line) in cases {
+            let view = view(state);
+            assert_eq!(view.line, line, "{:?}", view.state);
+            assert_eq!(view.link, None, "{:?}", view.state);
+        }
+    }
+
+    #[test]
+    fn a_build_that_does_not_update_itself_links_to_the_releases_page() {
+        let view = SelfUpdateView::unavailable("0.2.0".to_owned());
+        assert_eq!(view.state, SelfUpdateState::Unavailable);
+        assert_eq!(
+            view.line,
+            "This build of TinyThing does not update itself. To get updates, install TinyThing from its releases page."
+        );
+        assert_eq!(
+            view.link,
+            Some(Link {
+                text: "releases page".to_owned(),
+                page: Page::Releases,
+            })
+        );
+        assert!(!view.can_check_now);
+    }
+
+    /// The settings window shows the link in place of its words in the line.
+    #[test]
+    fn a_link_is_part_of_its_line() {
+        let view = SelfUpdateView::unavailable("0.2.0".to_owned());
+        let link = view.link.expect("a link");
+        assert_eq!(view.line.matches(&link.text).count(), 1);
+    }
+
+    #[test]
+    fn the_view_reaches_the_window_with_its_line_link_and_whether_check_now_works() {
+        let json = serde_json::to_value(SelfUpdateView::unavailable("0.2.0".to_owned())).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "running": "0.2.0",
+                "state": { "kind": "unavailable" },
+                "line": "This build of TinyThing does not update itself. To get updates, install TinyThing from its releases page.",
+                "link": { "text": "releases page", "url": "https://github.com/Jan-Eric-B/tiny-thing/releases" },
+                "canCheckNow": false,
+            })
+        );
     }
 }

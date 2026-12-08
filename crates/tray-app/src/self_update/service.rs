@@ -2,7 +2,7 @@
 //! the handles, the updater's background work and the clock say, carries out
 //! its decisions and shows the state.
 
-use super::commands::{SelfUpdateState, SelfUpdateView};
+use super::commands::SelfUpdateView;
 use super::{DeviceUpdates, Input, PendingStore, Release, Updater, UpdaterError};
 use protocol::{Percent, SoftwareVersion};
 use std::sync::Arc;
@@ -86,10 +86,7 @@ impl<U: Updater> Service<U> {
             }
             _ => String::new(),
         };
-        let (view, _) = watch::channel(SelfUpdateView {
-            running: running.to_string(),
-            state: SelfUpdateState::of(&policy, &failure),
-        });
+        let (view, _) = watch::channel(SelfUpdateView::of(running.to_string(), &policy, &failure));
         let (jobs, received) = mpsc::unbounded_channel();
         let mut service = Self {
             updater: Arc::new(updater),
@@ -289,10 +286,10 @@ impl<U: Updater> Service<U> {
     }
 
     fn show(&self) {
-        let state = SelfUpdateState::of(&self.policy, &self.failure);
         self.view.send_if_modified(|view| {
-            let changed = view.state != state;
-            view.state = state;
+            let next = SelfUpdateView::of(view.running.clone(), &self.policy, &self.failure);
+            let changed = *view != next;
+            *view = next;
             changed
         });
     }

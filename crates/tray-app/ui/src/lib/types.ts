@@ -55,11 +55,11 @@ export interface Status {
  */
 export type SaveOutcome = { kind: 'saved'; path: string; problems: string[] } | { kind: 'cancelled' };
 
-/** Which part of the Tray app's own update failed. */
+/** Which part of the Tray app update failed. */
 export type SelfUpdateStep = 'check' | 'download' | 'install';
 
 /**
- * Where the Tray app's own update stands (self_update/commands.rs).
+ * Where the Tray app update stands (self_update/commands.rs).
  * `unavailable`: this build does not update itself. `idle`: checks are off
  * and nothing was asked. `ready.canInstall` is false while a Device update is
  * being sent.
@@ -74,10 +74,24 @@ export type SelfUpdateState =
   | { kind: 'installing'; version: string }
   | { kind: 'failed'; step: SelfUpdateStep; message: string };
 
+/** A link inside a line of text: `text` is the part of the line that opens `url`. */
+export interface Link {
+  text: string;
+  url: string;
+}
+
+/**
+ * The Tray app update as the Settings window shows it, worded in Rust
+ * (self_update/commands.rs): `line` says the state, `link` is a part of it,
+ * `canCheckNow` says whether "Check now" would start a check.
+ */
 export interface SelfUpdateView {
   /** The running version of the Tray app. */
   running: string;
   state: SelfUpdateState;
+  line: string;
+  link: Link | null;
+  canCheckNow: boolean;
 }
 
 export interface DimWhenIdle {

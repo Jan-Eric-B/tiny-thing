@@ -20,6 +20,8 @@ mod forwarding;
 #[cfg(windows)]
 mod guidance_words;
 #[cfg(windows)]
+mod links;
+#[cfg(windows)]
 mod logging;
 #[cfg(windows)]
 mod retry;

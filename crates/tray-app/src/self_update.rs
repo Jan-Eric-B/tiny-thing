@@ -29,7 +29,7 @@ mod tests;
 
 pub use pending::PendingStore;
 
-use commands::{SelfUpdateState, SelfUpdateView};
+use commands::SelfUpdateView;
 use protocol::{Percent, SoftwareVersion};
 use std::future::Future;
 use tokio::sync::{mpsc, watch};
@@ -147,12 +147,9 @@ pub enum Refused {
 
 impl SelfUpdate {
     /// The handle of a build that does not update itself: it shows
-    /// [`SelfUpdateState::Unavailable`] and its commands fail.
+    /// [`commands::SelfUpdateState::Unavailable`] and its commands fail.
     pub fn unavailable(running: SoftwareVersion) -> Self {
-        let (_, view) = watch::channel(SelfUpdateView {
-            running: running.to_string(),
-            state: SelfUpdateState::Unavailable,
-        });
+        let (_, view) = watch::channel(SelfUpdateView::unavailable(running.to_string()));
         Self { inputs: None, view }
     }
 

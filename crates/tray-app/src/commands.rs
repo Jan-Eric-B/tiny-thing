@@ -963,8 +963,13 @@ mod tests {
 
     /// The only thing the settings window may open in the browser: the pages
     /// it links to (Zadig in the Flash guidance, the releases page in the
-    /// updates section). The webview reports a clicked link in its
-    /// normalized form, which is the text the scope compares.
+    /// updates section). Every link Rust sends is a [`Page`], so the scope
+    /// must hold exactly the URLs of [`Page::ALL`]. The webview reports a
+    /// clicked link in its normalized form, which is the text the scope
+    /// compares.
+    ///
+    /// [`Page`]: crate::links::Page
+    /// [`Page::ALL`]: crate::links::Page::ALL
     #[test]
     fn the_settings_window_opens_only_its_two_pages() {
         let capability: serde_json::Value =
@@ -978,27 +983,17 @@ mod tests {
             .collect();
         assert_eq!(openers.len(), 1, "{openers:?}");
         assert_eq!(openers[0]["identifier"], "opener:allow-open-url");
+        let pages: Vec<serde_json::Value> = crate::links::Page::ALL
+            .iter()
+            .map(|page| serde_json::json!({ "url": page.url() }))
+            .collect();
+        assert_eq!(openers[0]["allow"], serde_json::Value::Array(pages));
         assert_eq!(
-            openers[0]["allow"],
-            serde_json::json!([
-                { "url": "https://zadig.akeo.ie/" },
-                { "url": "https://github.com/Jan-Eric-B/tiny-thing/releases" }
-            ])
+            crate::links::Page::ALL.map(crate::links::Page::url),
+            [
+                "https://zadig.akeo.ie/",
+                "https://github.com/Jan-Eric-B/tiny-thing/releases"
+            ]
         );
-        // The Flash guidance links only to a page that is allowed.
-        let flash = crate::guidance_words::GuidanceView::from(
-            tray_core::guidance::Guidance::for_car_thing(tray_core::usb::CarThing::RecoveryMode)
-                .expect("recovery mode calls for guidance"),
-        );
-        for link in flash.steps.iter().filter_map(|step| step.link.as_deref()) {
-            assert!(
-                openers[0]["allow"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|entry| entry["url"] == link),
-                "{link} is not allowed"
-            );
-        }
     }
 }

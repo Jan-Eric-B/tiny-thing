@@ -14,7 +14,6 @@
     watchSelfUpdate,
     watchStatus,
   } from './lib/api';
-  import { canCheckNow, RELEASES_PAGE, RELEASES_URL, selfUpdateLine, UNAVAILABLE_LEAD } from './lib/selfUpdate';
   import {
     BRIGHTNESS,
     DIM_DELAY_MINUTES,
@@ -283,10 +282,20 @@
         <dt>Running version</dt>
         <dd>{selfUpdate.running}</dd>
       </dl>
-      {#if selfUpdate.state.kind === 'unavailable'}
-        <p class="state">
-          {UNAVAILABLE_LEAD}<a href={RELEASES_URL} target="_blank" rel="noopener noreferrer">{RELEASES_PAGE}</a>.
+      {#snippet line(view: SelfUpdateView)}
+        <p class="state" aria-live="polite">
+          {#if view.link}
+            {@const at = view.line.indexOf(view.link.text)}
+            {view.line.slice(0, at)}<a href={view.link.url} target="_blank" rel="noopener noreferrer"
+              >{view.link.text}</a
+            >{view.line.slice(at + view.link.text.length)}
+          {:else}
+            {view.line}
+          {/if}
         </p>
+      {/snippet}
+      {#if selfUpdate.state.kind === 'unavailable'}
+        {@render line(selfUpdate)}
       {:else}
         <label class="check">
           <input
@@ -301,12 +310,12 @@
         <p class="hint" id="check-updates-hint">
           Asks GitHub once a day for a newer version; sends nothing about you or your Device.
         </p>
-        <p class="state" aria-live="polite">{selfUpdateLine(selfUpdate.state)}</p>
+        {@render line(selfUpdate)}
         {#if selfUpdate.state.kind === 'downloading'}
           <progress max="100" value={selfUpdate.state.percent} aria-label="Download of {selfUpdate.state.version}"></progress>
         {/if}
         <div class="actions">
-          <button type="button" disabled={!canCheckNow(selfUpdate.state)} onclick={() => askUpdate(checkNow)}>
+          <button type="button" disabled={!selfUpdate.canCheckNow} onclick={() => askUpdate(checkNow)}>
             Check now
           </button>
           {#if selfUpdate.state.kind === 'ready'}

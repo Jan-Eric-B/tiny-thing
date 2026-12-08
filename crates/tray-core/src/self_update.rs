@@ -235,6 +235,18 @@ impl Policy {
         matches!(self.state, State::Ready(_)) && !self.sending
     }
 
+    /// Whether "check now" would start a check: not while a check, a
+    /// download or an install is under way or an update waits.
+    pub fn can_check_now(&self) -> bool {
+        match self.state {
+            State::Idle | State::UpToDate | State::Failed(_) => true,
+            State::Checking
+            | State::Downloading { .. }
+            | State::Ready(_)
+            | State::Installing(_) => false,
+        }
+    }
+
     /// Takes in what happened and says what to do about it.
     pub fn handle(&mut self, event: Event) -> Vec<Decision> {
         match event {
@@ -283,16 +295,11 @@ impl Policy {
     /// Starts a check unless one runs, a download runs, an update waits or
     /// installs.
     fn check_unless_busy(&mut self) -> Vec<Decision> {
-        match self.state {
-            State::Idle | State::UpToDate | State::Failed(_) => {
-                self.state = State::Checking;
-                vec![Decision::Check]
-            }
-            State::Checking
-            | State::Downloading { .. }
-            | State::Ready(_)
-            | State::Installing(_) => Vec::new(),
+        if !self.can_check_now() {
+            return Vec::new();
         }
+        self.state = State::Checking;
+        vec![Decision::Check]
     }
 
     fn toggled(&mut self, checks: bool) -> Vec<Decision> {
@@ -633,6 +640,17 @@ mod tests {
         let mut policy = ready();
         policy.handle(Event::InstallClicked);
         policy
+    }
+
+    /// What the settings window offers matches what a click does.
+    #[test]
+    fn check_now_is_offered_exactly_when_it_would_check() {
+        for (policy, state) in resting() {
+            assert!(policy.can_check_now(), "{state:?}");
+        }
+        for policy in [started(true), downloading(), ready(), installing()] {
+            assert!(!policy.can_check_now(), "{:?}", policy.state());
+        }
     }
 
     #[test]
