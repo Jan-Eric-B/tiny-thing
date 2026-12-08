@@ -23,8 +23,9 @@
 # Their public halves are committed: keys/release/device-update.pub and
 # keys/release/tray-updater.pub. A release fails while either is missing,
 # while the Tray app's configured updater key is not the committed one, and
-# while either secret is not the pair of its committed public half (checked by
-# signing with it, before anything is released, and again on what was built).
+# while either secret is not the pair of its committed public half: both are
+# checked by signing with them before tauri-action makes a draft release, and
+# the installer's updater signature is checked again after the build.
 
 name: Release
 
