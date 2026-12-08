@@ -12,7 +12,8 @@
 # downloads.
 #
 # Run by hand (workflow_dispatch), it is a dry run: it builds and signs the
-# same files and keeps them as workflow artifacts, with no release.
+# same files and keeps the installer, its .sig and device-app.ttapp as
+# workflow artifacts, with no release (and so no latest.json).
 #
 # The signing secrets live in the GitHub Environment `release` only:
 #   DEVICE_UPDATE_KEY                   the Device update release key's
@@ -219,6 +220,14 @@ jobs:
           releaseDraft: true
           updaterJsonPreferNsis: true
           uploadWorkflowArtifacts: true
+      # uploadWorkflowArtifacts keeps only the installer; its signature is kept
+      # here. latest.json exists only on a tag: tauri-action writes it from
+      # the release's asset ids, so a dry run has none.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TinyThing-setup.exe.sig
+          path: target/release/bundle/nsis/TinyThing_${{ needs.verify.outputs.version }}_x64-setup.exe.sig
+          if-no-files-found: error
       # What was built and signed, checked as an installed Tray app checks an
       # update. On a tag the draft release exists by now; if this fails, delete
       # the draft (the check before tauri-action makes that unlikely).
