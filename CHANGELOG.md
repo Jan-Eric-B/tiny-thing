@@ -63,5 +63,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Device that ran an image from before 2026-12-06 now deletes its old system journal on flash at the first boot of a new OS, so only the RAM journal remains. The earlier cleanup rule never removed it.
 - When the Device does not come back after restarting for a TinyThing OS update, the tray tooltip now says "No link (Device restarting for TinyThing OS X)" instead of only "Restarting Device for TinyThing OS X" for as long as the link is gone.
 - The trial guard, which restarts a Device whose new OS never confirms itself, now also covers a boot that stalls before the basic system is up, and reports an unreadable boot environment as a failure instead of passing silently.
+- The Device no longer rolls back a good App update as never healthy when the new Device app connects while the Device daemon is still recording its restart; this happened every time on a fast Linux machine and could happen on the Device's slow flash.
 
 [Unreleased]: https://github.com/Jan-Eric-B/tiny-thing/commits/main
