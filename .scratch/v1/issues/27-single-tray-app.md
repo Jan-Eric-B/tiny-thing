@@ -4,14 +4,14 @@
 
 **Blocked by:** 16 P4b (touches the same start-up code in `crates/tray-app/src/lib.rs`)
 
-**Status:** open
+**Status:** in-progress
 
-- [ ] A guard taken before anything else starts (before the session, the logs and the tray icon); look up `tauri-plugin-single-instance` with Context7 for the Tauri 2 version in Cargo.lock and prefer it to a hand-made mutex
-- [ ] The second start opens (or brings to the front) the running app's Settings window, then exits without connecting to the Device
-- [ ] The hand-check options (`--device-app-package`, `--os-package`) on a second start: the running app ignores them; the second start says on stderr that a Tray app already runs and is to be quit first
+- [x] A guard taken before anything else starts (before the session, the logs and the tray icon); look up `tauri-plugin-single-instance` with Context7 for the Tauri 2 version in Cargo.lock and prefer it to a hand-made mutex
+- [x] The second start opens (or brings to the front) the running app's Settings window, then exits without connecting to the Device
+- [x] The hand-check options (`--device-app-package`, `--os-package`) on a second start: the running app ignores them; the second start says on stderr that a Tray app already runs and is to be quit first
 - [ ] The self-update path still works: the installer quits the running app and starts the new one (ticket 16); a start right after a quit is not refused for a guard that was not yet let go
-- [ ] `RollingLog`'s note about two Tray processes is updated
-- [ ] Verified by hand: start twice, one tray icon, Settings opens, the Device connection stays put
+- [x] `RollingLog`'s note about two Tray processes is updated
+- [x] Verified by hand: start twice, one tray icon, Settings opens, the Device connection stays put
 
 ## Comments
 
@@ -25,3 +25,4 @@
   1. Start `target\release\tray-app.exe`, then start it again. `tasklist /fi "imagename eq tray-app.exe"` lists one process; the running app's Settings window opens (or comes to the front if open); there is still one tray icon and the Device connection (icon and tooltip) does not blink.
   2. From PowerShell: `Start-Process target\release\tray-app.exe -ArgumentList '--device-app-package','nonexistent.ttapp' -RedirectStandardError err.txt -Wait`, then read err.txt: it says a Tray app already runs and ignores `--device-app-package`; the exit code is 0 and no second process remains.
   3. Quit from the tray icon's menu, start again: it starts normally (the guard was let go).
+- 2026-12-08, user: verified by hand with the release build from main a681342 (second start with --device-app-package: one tray icon, Settings came to the front, the notice printed). The self-update item stays open until a real self-update runs (ticket 16 P5).

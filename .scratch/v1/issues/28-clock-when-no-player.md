@@ -4,13 +4,13 @@
 
 **Blocked by:** none
 
-**Status:** in-progress
+**Status:** done
 
 - [x] Find out whether the Tray core can tell "no media session" from "a session that is paused or stopped" today (the `MediaSource` adapter on Windows: no current session vs a session with no playback); if the protocol cannot carry the difference, propose the smallest change (ADR-0009 freezes the update channel only)
 - [x] Clock rule: no session -> Clock at once; paused or stopped session -> Clock after 2 minutes as now; a session appearing brings Now Playing back as now
 - [x] The back button still switches between the two screens either way
 - [x] Spec user stories 17 and 22 and GLOSSARY Clock updated
-- [ ] Seam tests with a fake clock; verified by hand
+- [x] Seam tests with a fake clock; verified by hand
 
 ## Comments
 
@@ -30,3 +30,4 @@
     5. Open Spotify (or TIDAL) and play a song: Now Playing with the song, straight from the Clock (no black moment). Pause it: Now Playing stays for 2 minutes, then the Clock. Press play on the computer: Now Playing at once.
     6. While a song plays, skip several songs in Spotify and TIDAL, and move between YouTube videos in the browser: no Clock flashes between songs.
     7. Pause a song, wait a minute, close the player: the Clock at once.
+- 2026-12-08, user: all hand checks passed on the real Device with the package from target\t28 (installed and kept, `current` -> versions/4ec2aeda3c82dea0): Clock at once with no player, back button, a song from the Clock with no black moment, no Clock between skipped songs, pause then close gives the Clock at once. Closed.
