@@ -4,9 +4,9 @@
 
 **Blocked by:** 12
 
-**Status:** in-progress
+**Status:** done
 
-- [ ] Boot to first frame measured before the change and recorded here: the journal's monotonic time (from the kernel's start) of the Device app's "first frame drawn" line, on the first boot and on a later boot (known now: kernel 1.7 s, userspace about 12 s to multi-user, of it 3.2 s SSH host keys on the first boot and 2.3 s local-fs mounts)
+- [x] (Dropped by the user on 2026-12-08: no image without the change is left on this hardware.) Boot to first frame measured before the change and recorded here: the journal's monotonic time (from the kernel's start) of the Device app's "first frame drawn" line, on the first boot and on a later boot (known now: kernel 1.7 s, userspace about 12 s to multi-user, of it 3.2 s SSH host keys on the first boot and 2.3 s local-fs mounts)
 - [x] `tinything-app.service` no longer `After=tinything-daemon.service`; it keeps only what drawing needs (app partition overlay, display)
 - [x] The Device app retries the local socket until the Device daemon answers, without a crash or a restart loop (seam 3 test with a fake socket that appears late, or checked by hand if the seam does not reach it)
 - [x] Neither unit waits for `network-online.target`; the Device daemon still starts after the USB gadget it listens on
@@ -24,3 +24,4 @@
 - Not measured (needs the Flash; the Device runs an image without the Device app): boot to first frame before and after, the target, the logo-to-first-frame gap and the hand check. Measure with `journalctl -b -o short-monotonic --no-pager | grep "first frame drawn"` (os/README.md). The "before" figure can only come from an image with the old units: the orchestrator's image of 2026-12-06 19:48 (zip sha256 69f62d10...9d95188) has them.
 - 2026-12-07, measured on the ticket 14 image (which already has this ticket's unit changes, so no "before" on this hardware): first frame drawn at 10.43 s monotonic on the first boot after a native Flash (291 ms after the Device app started) and at 8.91 s on a later boot (339 ms after the Device app started; `Startup finished in 1.517s (kernel) + 7.398s (userspace) = 8.916s`). The Tray app's Handshake completed at 9.07 s.
 - 2026-12-08: the user's unplug and replug test passed (boot logo until the first frame, not-connected first, then Connected by itself). After-change times are in the 2026-12-07 note. Item 1 (a "before" measurement) cannot be taken any more on this hardware, since every image here already has the change: the user decides whether to drop it and close the ticket.
+- 2026-12-08, closed: the user dropped item 1 (the "before" measurement cannot be taken on this hardware). The after-change times in the 2026-12-07 note stand on their own.
