@@ -6,6 +6,8 @@
 
 **Status:** open
 
+**P6 helper:** `scripts/release-keys-wizard.sh` walks through the release keys (key generation, Environment `release`, secrets, tag ruleset, dry run); safe to re-run.
+
 - [ ] CI release workflow on a version tag: builds the Tray app, cross-compiles and signs the Device app package, bundles it, publishes the installer and updater metadata as a GitHub Release
 - [ ] Installer is per-user, needs no admin rights, unsigned for Windows code signing; README explains the SmartScreen warning
 - [ ] Update checks on start and every 24 h; "check updates" toggle and "check now" in the settings window
