@@ -15,7 +15,8 @@ const APP_NAME: &str = "TinyThing";
 
 /// The tooltip for `state` and the App update `progress` and OS update
 /// `os_progress`. A Device that restarts into a new TinyThing OS shows that
-/// in any state (the link drops while it reboots). Otherwise an update under
+/// in any state; without a link it shows both, as the link drops while it
+/// reboots and stays down if it never comes back. Otherwise an update under
 /// way shows in place of the state, except without a link (the progress may
 /// be a moment behind a connection that just ended); one that only waits
 /// shows after a Device app on its way (they are sent one at a time, and the
@@ -26,6 +27,9 @@ pub fn tooltip(
     os_progress: OsUpdateProgress,
 ) -> String {
     let shown = match (state, progress, os_progress) {
+        (ConnectionState::NoLink, _, OsUpdateProgress::Restarting { version }) => {
+            format!("No link (Device restarting for TinyThing OS {version})")
+        }
         (_, _, OsUpdateProgress::Restarting { version }) => {
             format!("Restarting Device for TinyThing OS {version}")
         }
@@ -390,14 +394,12 @@ Car Thing found: open Settings to put it into recovery mode"
 
     #[test]
     fn a_device_that_restarts_for_a_tinything_os_shows_that_instead_of_the_link_state() {
-        // The link drops while the Device reboots: No link is not news then.
         let restarting = OsUpdateProgress::Restarting { version: OS };
         let update_channel = ConnectionState::Link(LinkReason::UpdateChannel {
             device_protocol: ProtocolVersion(99),
             device_version: SoftwareVersion::new(9, 0, 0),
         });
         for state in [
-            ConnectionState::NoLink,
             ConnectionState::Link(LinkReason::Attempting),
             update_channel,
             ConnectionState::Connected,
@@ -408,6 +410,20 @@ Car Thing found: open Settings to put it into recovery mode"
                 "{state:?}"
             );
         }
+    }
+
+    /// The link drops while the Device reboots, and stays down if the Device
+    /// never comes back: the tooltip says both, so it is not stuck on
+    /// "Restarting" alone.
+    #[test]
+    fn a_device_restarting_without_a_link_says_both() {
+        assert_eq!(
+            os_tooltip(
+                ConnectionState::NoLink,
+                OsUpdateProgress::Restarting { version: OS }
+            ),
+            "TinyThing: No link (Device restarting for TinyThing OS 0.3.0)"
+        );
     }
 
     #[test]
