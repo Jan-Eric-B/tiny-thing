@@ -391,3 +391,10 @@ Start here; this replaces the "Next session" list above where they differ.
 - **Ticket 16 P6:** a wizard script for the release keys (agent in `../tt-wiz`); the user runs it.
 - **Ticket 30 answers:** separate OS version (not one version for everything); a release Tray app never updates a dev image; the release `.ttos` is signed on the build VM with the key from stdin; on metered or roaming connections the download waits, with "Download now"; "Check for updates" does not gate it. Revision of ticket 30 and ADR-0012 in `../tt-30b`.
 - **adbd:** done (switch moved to `/var/lib/tinything/usb-debugging-enabled`; verified on the Device; left off).
+
+### End of the 2026-12-08 evening run
+- **Git:** main green at c60fa45 (1568 tests, UI, fmt, clippy, release rootfs test). 20 commits not pushed (push needs the user's OK; they include the CI fix 82d94d3 for the Linux job). No worktrees, no agents.
+- **Car Thing:** Slot B runs the P0 dev image (protocol 13, `VARIANT_ID=dev`), Confirmed; Slot A holds 20261208183314 (O5/O6). App update `versions/4ec2aeda3c82dea0`. USB debugging off.
+- **`target\release\tray-app.exe` in the main checkout predates P0 (protocol 12):** rebuild before any hand check.
+- **Added since the list above:** adbd off by default (switch file on the data partition); O5 + O6 merged (Flash zip `target\os-o5\` for the user's next Flash, steps in ticket 14); release keys wizard `scripts/release-keys-wizard.sh`; ADR-0012 Accepted with a separate OS version; ticket 30 P0 done (box 3 needs a release image build after P6); App update trial race fixed (it rolled back good Device apps that linked during the restart).
+- **Next:** push (with OK); ticket 29 screen check, then O7; P6 keys via the wizard and a release.yml dry run; v0.1.0; ticket 30 P1-P4 after v0.1.0.
