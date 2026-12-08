@@ -54,5 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Device's system journal is kept in RAM only (at most 4 MiB; the Device log of record stays the Device daemon's 8 MiB RAM ring) and starts empty on every boot, so it no longer writes the eMMC; a journal kept on the data partition by an earlier image is removed at the next boot. Crash reports in `/var/lib/tinything/crashes` stay the only Device logs that survive a reboot.
 - The Device app starts without waiting for the USB network, adbd or the Device daemon, so the first screen (not connected) shows earlier; it connects to the Device daemon once that is up. Neither program waits for the network to be online.
 - When an OS update is cut short (power lost around the Slot switch or the Confirm, or a reset boot environment), Settings now says it was interrupted and will be sent again, instead of "failed (boot environment was reset)".
+### Fixed
+
+- A Device that ran an image from before 2026-12-06 now deletes its old system journal on flash at the first boot of a new OS, so only the RAM journal remains. The earlier cleanup rule never removed it.
+
 
 [Unreleased]: https://github.com/Jan-Eric-B/tiny-thing/commits/main
