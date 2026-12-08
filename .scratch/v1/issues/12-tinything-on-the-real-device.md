@@ -4,15 +4,15 @@
 
 **Blocked by:** 01, 03, 04, 11
 
-**Status:** in-progress
+**Status:** done
 
-- [ ] Device daemon and Device app built for the Device and included in the image (Device app on the app partition), started and supervised by the system (2026-12-06: built into the image, recipe `tinything-device`, units `tinything-daemon` and `tinything-app` with `Restart=always`, Device app at `/opt/tinything` through `opt-overlay@tinything`; contents checked in the squashfs; not flashed yet)
-- [ ] Device daemon listens only on the USB network interface
+- [x] Device daemon and Device app built for the Device and included in the image (Device app on the app partition), started and supervised by the system (2026-12-06: built into the image, recipe `tinything-device`, units `tinything-daemon` and `tinything-app` with `Restart=always`, Device app at `/opt/tinything` through `opt-overlay@tinything`; contents checked in the squashfs; not flashed yet)
+- [x] Device daemon listens only on the USB network interface
 - [x] Dial turn, dial press, buttons 1-4, back button and touch mapped to the existing actions
 - [x] Brightness control from the Device daemon works on the real backlight
-- [ ] The Tray app finds and connects to the real Device with no configuration
-- [ ] Unplug and replug of the Device recovers by itself (verified by hand)
-- [ ] Boot time to the first drawn screen and Device memory use measured and noted (2026-12-06, started by hand: first frame about 40 ms after the Device app starts; Device app 9 MB resident idle, 15.5 MB playing a CJK title, about 2 % of one core; Device daemon 3.3 MB. Boot to first frame waits for the flashed image)
+- [x] The Tray app finds and connects to the real Device with no configuration
+- [x] Unplug and replug of the Device recovers by itself (verified by hand)
+- [x] Boot time to the first drawn screen and Device memory use measured and noted (2026-12-06, started by hand: first frame about 40 ms after the Device app starts; Device app 9 MB resident idle, 15.5 MB playing a CJK title, about 2 % of one core; Device daemon 3.3 MB. Boot to first frame waits for the flashed image)
 
 ## Comments
 
@@ -31,3 +31,4 @@ With the programs started by hand (now) or after the Flash:
 7. Unplug and replug the Device: it comes back and the Tray app reconnects by itself.
 - 2026-12-06, hand check by the user (hand-started build): picture upright with SLINT_KMS_ROTATION=90; Japanese, Chinese and Korean titles look good; dial turn raises the Volume (sign right), dial press and buttons work; touch works; brightness changes the real backlight. Replug: the Car Thing reboots (USB power), so the hand-started programs were gone and the Tray app could not connect; restarting them by hand brought it back. The real replug check needs the flashed image with the services. The user saw a short flash of other content on the ThingLabs splash during boot (probably the console or the getty on tty1, masked in the new image): look for it after the Flash. A Tray app built from main (protocol 11) cannot connect to the hand-started protocol 10 programs; use ../tt-handcheck.
 - 2026-12-07, read over ssh on the ticket 14 image (natively Flashed): the Device daemon's Tray port 47800 is bound to `0.0.0.0` with `SO_BINDTODEVICE uncm0` (`--tray-interface uncm0`), so it answers on the USB network only; the local socket is `127.0.0.1:47801`. Also listening: sshd on port 22 (all addresses), systemd-resolved's LLMNR on 5355 (all addresses) and DNS on 127.0.0.53/54, and something on `127.0.0.1:8891` (not yet identified). LLMNR and the unknown local port are for ticket 15 (release hardening). First frame 10.43 s after the kernel's start on the first boot after the Flash, 8.91 s on a later boot (`Startup finished in 1.517s (kernel) + 7.398s (userspace)`); the Tray app's Handshake completed 0.15 s after that frame. Device app 10.8 MB resident (3.0 MB anonymous) on the Clock after an App update.
+- 2026-12-08: closed. Services built into the image and supervised (tickets 13, 14, 20), Tray port only on uncm0 (SO_BINDTODEVICE, read 2026-12-07), the Tray app finds the Device with no configuration, the user's unplug and replug test passed (2026-12-07), boot time and memory noted above.
