@@ -493,7 +493,7 @@ impl Case {
         match outcome {
             OsUpdateState::Confirmed { .. } => End::Confirmed,
             OsUpdateState::FellBack {
-                reason: FallbackReason::BootEnvReset,
+                reason: FallbackReason::Interrupted,
                 ..
             } => End::Reset,
             _ => End::GivenUp,

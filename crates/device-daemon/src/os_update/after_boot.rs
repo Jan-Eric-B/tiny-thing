@@ -11,7 +11,7 @@
 //! |---------|------------|-----------------------------------------------------|--------------------|--------------------|----------------------------------------------------|
 //! | b       | b          | `slot_active` is o (a give-up, before its reboot)   | `RebootPending(o)` | give b up          | FellBack (its reason, else AppUnhealthy)           |
 //! | b       | b          | the history Confirmed b's package                   | `Kept(b)`          | keep               | unchanged                                          |
-//! | b       | b          | the history gave b's package up (not BootEnvReset)  | `RebootPending(o)` | give b up          | unchanged                                          |
+//! | b       | b          | the history gave b's package up (not Interrupted)   | `RebootPending(o)` | give b up          | unchanged                                          |
 //! | b       | b          | otherwise                                           | `Trial(b)`         | none               | Trial                                              |
 //! | b       | o          | `slot_active` is o, o has tries (a switch)          | `RebootPending(o)` | none               | Switching                                          |
 //! | b       | o          | otherwise (o ran out of tries, or was given up)     | `Kept(b)`          | keep               | FellBack (its reason, else NeverConfirmed), failed |
@@ -19,7 +19,7 @@
 //! | b       | none       | the last update wrote b and is Confirmed            | `Kept(b)`          | keep               | unchanged                                          |
 //! | b       | none       | the last update wrote b, not Confirmed, b holds it  | `Trial(b)`         | the trial back     | Trial                                              |
 //! | b       | none       | the same, but b does not hold it (Flashed since)    | `Kept(b)`          | keep               | Idle                                               |
-//! | b       | none       | the last update wrote o, switching or on trial      | `Kept(b)`          | keep               | FellBack BootEnvReset, not failed                  |
+//! | b       | none       | the last update wrote o, switching or on trial      | `Kept(b)`          | keep               | FellBack Interrupted, not failed                   |
 //! | b       | none       | the last update wrote o and is Confirmed            | `Kept(b)`          | keep               | Idle                                               |
 //! | b       | none       | otherwise                                           | `Kept(b)`          | keep               | unchanged                                          |
 //!
@@ -127,7 +127,7 @@ fn trial_here(
             os: last,
             slot,
             reason,
-        } if slot == here && same(last) && reason != FallbackReason::BootEnvReset => (
+        } if slot == here && same(last) && reason != FallbackReason::Interrupted => (
             Boot::RebootPending(other),
             history.clone(),
             boot_vars::give_up(booted),
@@ -189,7 +189,7 @@ fn no_trial(
         _ if slot == booted.slot() => (Boot::Kept(booted), history.idle(), boot_vars::keep(booted)),
         OsOutcome::Switching { .. } | OsOutcome::Trial { .. } => (
             Boot::Kept(booted),
-            history.fell_back(os, slot, FallbackReason::BootEnvReset),
+            history.fell_back(os, slot, FallbackReason::Interrupted),
             boot_vars::keep(booted),
         ),
         OsOutcome::Confirmed { .. } => {
@@ -283,7 +283,7 @@ mod tests {
     const BOTH: [Slot; 2] = [Slot::A, Slot::B];
     const UNHEALTHY: FallbackReason = FallbackReason::AppUnhealthy;
     const NEVER: FallbackReason = FallbackReason::NeverConfirmed;
-    const RESET: FallbackReason = FallbackReason::BootEnvReset;
+    const RESET: FallbackReason = FallbackReason::Interrupted;
 
     #[test]
     fn the_slot_switched_to_boots_on_trial_and_its_tries_keep_counting() {

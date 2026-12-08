@@ -159,7 +159,8 @@ fn refusal_words(reason: RefusedReason) -> &'static str {
 }
 
 /// The Device info line about the OS update `progress`: only a failed one
-/// has something to say, in the shape of [`app_update_line`].
+/// has something to say, in the shape of [`app_update_line`]. An interrupted
+/// one is no failure of the package and says the Tray app sends it again.
 fn os_update_line(progress: OsUpdateProgress) -> Option<String> {
     let OsUpdateProgress::Failed {
         version,
@@ -169,6 +170,15 @@ fn os_update_line(progress: OsUpdateProgress) -> Option<String> {
     else {
         return None;
     };
+    if reason == OsUpdateFailure::FellBack(FallbackReason::Interrupted) {
+        let what = format!(
+            "OS update to {version} was interrupted (the Device restarted before it could check it)"
+        );
+        return Some(match kept {
+            Some(kept) => format!("{what}, kept {kept}; it will be sent again"),
+            None => format!("{what}; it will be sent again"),
+        });
+    }
     let why = os_failure_words(reason);
     Some(match kept {
         Some(kept) => format!("OS update to {version} failed ({why}), kept {kept}"),
@@ -183,7 +193,8 @@ fn os_failure_words(reason: OsUpdateFailure) -> &'static str {
         OsUpdateFailure::FellBack(reason) => match reason {
             FallbackReason::NeverConfirmed => "did not start three times",
             FallbackReason::AppUnhealthy => "the Device app did not run on it",
-            FallbackReason::BootEnvReset => "boot environment was reset",
+            // Only `os_update_line` shows it, in its own shape.
+            FallbackReason::Interrupted => "interrupted",
             FallbackReason::Unknown(_) => "unknown reason",
         },
         // The words for a TinyThing OS, not for a Device app.
@@ -807,6 +818,30 @@ mod tests {
         );
     }
 
+    /// Power lost around the switch or the Confirm: the Device booted the old
+    /// Slot, and the Tray app sends the package again. Said so, or the second
+    /// send is a surprise; and it is no failure of the package.
+    #[test]
+    fn an_interrupted_os_update_says_it_is_sent_again() {
+        let interrupted = OsUpdateFailure::FellBack(FallbackReason::Interrupted);
+        assert_eq!(
+            os_update_shown(
+                ConnectionState::Connected,
+                os_failed(Some(SoftwareVersion::new(0, 2, 0)), interrupted)
+            )
+            .as_deref(),
+            Some(
+                "OS update to 0.3.0 was interrupted (the Device restarted before it could check it), kept 0.2.0; it will be sent again"
+            )
+        );
+        assert_eq!(
+            os_update_shown(ConnectionState::Connected, os_failed(None, interrupted)).as_deref(),
+            Some(
+                "OS update to 0.3.0 was interrupted (the Device restarted before it could check it); it will be sent again"
+            )
+        );
+    }
+
     #[test]
     fn every_reason_an_os_update_fails_reads_as_plain_words() {
         for (reason, words) in [
@@ -817,10 +852,6 @@ mod tests {
             (
                 OsUpdateFailure::FellBack(FallbackReason::AppUnhealthy),
                 "the Device app did not run on it",
-            ),
-            (
-                OsUpdateFailure::FellBack(FallbackReason::BootEnvReset),
-                "boot environment was reset",
             ),
             (
                 OsUpdateFailure::FellBack(FallbackReason::Unknown(99)),

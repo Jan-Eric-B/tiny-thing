@@ -306,7 +306,7 @@ fn every_reason_keeps_its_code() {
     let fell_back = [
         (FallbackReason::NeverConfirmed, 0),
         (FallbackReason::AppUnhealthy, 1),
-        (FallbackReason::BootEnvReset, 2),
+        (FallbackReason::Interrupted, 2),
     ];
     for (reason, code) in fell_back {
         assert_eq!(bytes(&reason), [code], "{reason:?}");

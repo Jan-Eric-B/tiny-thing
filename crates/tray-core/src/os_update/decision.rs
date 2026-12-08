@@ -83,7 +83,7 @@ pub fn decide_os(
 fn failed_before(bundled: &PackageIdentity, status: &UpdateStatus) -> bool {
     match status.os_update {
         OsUpdateState::FellBack { os, reason } => {
-            os.sha256 == bundled.sha256 && reason != FallbackReason::BootEnvReset
+            os.sha256 == bundled.sha256 && reason != FallbackReason::Interrupted
         }
         OsUpdateState::Refused {
             reason: RefusedReason::FailedBefore,
@@ -274,7 +274,7 @@ mod tests {
         let status = UpdateStatus {
             os_update: OsUpdateState::FellBack {
                 os: os(NEW, 2),
-                reason: FallbackReason::BootEnvReset,
+                reason: FallbackReason::Interrupted,
             },
             ..booted(OLD, 1)
         };

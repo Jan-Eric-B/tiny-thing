@@ -418,7 +418,7 @@ fn check_end(device: &mut Device, kept: Booted, os: PackageIdentity, before: &Os
             } => {
                 assert_eq!(fell, os, "{context}");
                 assert_ne!(from, slot, "{context}");
-                let failed = reason != FallbackReason::BootEnvReset;
+                let failed = reason != FallbackReason::Interrupted;
                 assert_eq!(history.failed_before(os.sha256), failed, "{context}");
                 if device.healthy(from) {
                     assert!(!failed, "a good OS counted as failed: {context}");
@@ -656,7 +656,7 @@ fn power_lost_during_the_switch_into_b_keeps_the_old_os_as_a_reset_not_a_failure
         OsOutcome::FellBack {
             os: GOOD_OS,
             slot: Slot::B,
-            reason: FallbackReason::BootEnvReset
+            reason: FallbackReason::Interrupted
         }
     );
     assert!(!device.history.failed_before(GOOD_OS.sha256));
@@ -721,7 +721,7 @@ fn a_reset_during_a_trial_in_b_falls_back_as_a_reset_not_a_failure() {
         OsOutcome::FellBack {
             os: GOOD_OS,
             slot: Slot::B,
-            reason: FallbackReason::BootEnvReset
+            reason: FallbackReason::Interrupted
         }
     );
     assert!(!device.history.failed_before(GOOD_OS.sha256));

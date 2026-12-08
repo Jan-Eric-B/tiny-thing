@@ -47,7 +47,7 @@ async fn a_reset_back_to_the_old_slot_falls_back_as_a_reset_and_the_package_may_
         before.os_update,
         OsUpdateState::FellBack {
             os,
-            reason: FallbackReason::BootEnvReset
+            reason: FallbackReason::Interrupted
         }
     );
     assert_eq!(before.os, flashed_os());

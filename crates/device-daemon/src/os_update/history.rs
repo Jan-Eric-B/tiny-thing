@@ -233,7 +233,7 @@ impl OsHistory {
     }
 
     /// `os` in `slot` fell back for `reason`; recorded as failed unless the
-    /// boot environment was reset (`os` was not judged).
+    /// update was interrupted (`os` was not judged).
     #[must_use]
     pub(crate) fn fell_back(
         &self,
@@ -242,7 +242,7 @@ impl OsHistory {
         reason: FallbackReason,
     ) -> Self {
         let mut next = self.with_outcome(OsOutcome::FellBack { os, slot, reason });
-        if reason != FallbackReason::BootEnvReset && !self.failed_before(os.sha256) {
+        if reason != FallbackReason::Interrupted && !self.failed_before(os.sha256) {
             next.failed.push(FailedOs { os, reason });
         }
         next
@@ -356,12 +356,12 @@ mod tests {
 
     #[test]
     fn a_reset_boot_environment_is_not_counted_against_the_os() {
-        let history = OsHistory::default().fell_back(os(1), Slot::A, FallbackReason::BootEnvReset);
+        let history = OsHistory::default().fell_back(os(1), Slot::A, FallbackReason::Interrupted);
 
         assert!(!history.failed_before(os(1).sha256));
         assert_eq!(
             history.fell_back_for(os(1)),
-            Some(FallbackReason::BootEnvReset)
+            Some(FallbackReason::Interrupted)
         );
     }
 
