@@ -93,6 +93,14 @@ A Device update that writes a new TinyThing OS into the inactive Slot and switch
 The system image TinyThing ships for the Device, built on the community hardware support for the Car Thing.
 _Avoid_: Firmware (for the whole image), ROM
 
+**Dev image**:
+A TinyThing OS build with ways in for the developer: SSH by key, and adbd switched on per Device by a file on the data partition (off by default). It trusts the dev and the release Device update key.
+_Avoid_: Debug image
+
+**Release image**:
+A TinyThing OS build without any way in (no SSH, no adbd) that trusts only the release Device update key. Its build stops while the release key is missing and checks the finished root file system.
+_Avoid_: Production image
+
 **Slot**:
 One of the two places on the Device that each hold a complete TinyThing OS. The Device boots one and keeps the other as fallback.
 _Avoid_: Partition (for the whole slot), A/B side
