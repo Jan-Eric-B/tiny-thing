@@ -380,3 +380,12 @@ Start here; this replaces the "Next session" list above where they differ.
 7. **Ticket 21 remainder:** Save diagnostics shows a Crash report; journal size after a long run.
 8. **Hand checks** 07, 09, 17 (Zadig link in Recovery mode, H2), 18, 20 as in the list above.
 9. **Tickets 25 and 26:** `/grill-with-docs` first.
+
+### User decisions (2026-12-08, evening)
+- **adbd in the dev image:** installed but off by default; turned on per Device with the `usb-debugging-enabled` flag (agent in `../tt-adb`).
+- **OS update in a release:** the signed `.ttos` becomes a release asset (built on the VM like the Flash zip) and the Tray app downloads it when the Device's OS is older (ticket 30, spec agent in `../tt-30`).
+- **Push:** main pushed to origin on 2026-12-08 (9b18070..7357490).
+- **O5 + O6:** yes; an agent prepares and builds them, proven at the user's next Flash.
+- **O7:** shrink patch 0029 only after the user's ticket 29 screen check (next session).
+- **Ticket 29 screen check:** next session.
+- **Ticket 16 P6:** a wizard script for the release keys (agent in `../tt-wiz`); the user runs it.
