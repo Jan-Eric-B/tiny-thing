@@ -38,6 +38,8 @@ mod single_instance;
 #[cfg(windows)]
 mod tauri_notifier;
 #[cfg(windows)]
+mod update_words;
+#[cfg(windows)]
 mod views;
 #[cfg(windows)]
 mod windows_clock;
