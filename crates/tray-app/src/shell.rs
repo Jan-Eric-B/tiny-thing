@@ -11,7 +11,7 @@ use crate::self_update::{DeviceUpdates, SelfUpdate, tauri_updater};
 use crate::settings_store::SettingsStore;
 use crate::tauri_notifier::TauriNotifier;
 use crate::windows_usb::WindowsUsbDevices;
-use crate::{bundled_app, bundled_os, connection_icon, logging, settings_window, single_instance};
+use crate::{bundled_file, connection_icon, logging, settings_window, single_instance};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -119,8 +119,7 @@ pub fn run(
     // once the app is built.
     let settings_file = SettingsFile::new(app.path().app_config_dir()?.join("settings.json"));
     let (store, connection) = SettingsStore::open(settings_file, device);
-    let connection = with_bundled_app(connection, device_app_package);
-    let connection = with_bundled_os(connection, os_package);
+    let connection = with_bundled(connection, device_app_package, os_package);
     let state = connection.state();
     let app_update = connection.app_update();
     // Before anything shows: a pending Tray app update installs here, and
@@ -216,28 +215,23 @@ impl FirstSetup {
     }
 }
 
-/// `connection` that sends the Device app package it finds ([`bundled_app`])
-/// to a Device that runs another Device app; unchanged, with a line in the
-/// log, when there is none.
-fn with_bundled_app(connection: Connection, given: Option<&Path>) -> Connection {
+/// `connection` that sends the Device app package and the TinyThing OS
+/// package it finds ([`bundled_file`]) to a Device that runs another Device
+/// app or an older TinyThing OS; without the one or the other, with a line in
+/// the log.
+fn with_bundled(
+    mut connection: Connection,
+    device_app_package: Option<&Path>,
+    os_package: Option<&Path>,
+) -> Connection {
     let executable = std::env::current_exe().ok();
-    let path = bundled_app::path(given, executable.as_deref());
-    match bundled_app::load(path.as_deref()) {
-        Some(bundled) => connection.with_device_app(bundled),
-        None => connection,
+    if let Some(bundled) = bundled_file::device_app(device_app_package, executable.as_deref()) {
+        connection = connection.with_device_app(bundled);
     }
-}
-
-/// `connection` that sends the TinyThing OS package it finds
-/// ([`bundled_os`]) to a Device that runs an older TinyThing OS; unchanged,
-/// with a line in the log, when there is none.
-fn with_bundled_os(connection: Connection, given: Option<&Path>) -> Connection {
-    let executable = std::env::current_exe().ok();
-    let found = bundled_os::path(given, executable.as_deref());
-    match bundled_os::load(found) {
-        Some(bundled) => connection.with_os(bundled),
-        None => connection,
+    if let Some(bundled) = bundled_file::os(os_package, executable.as_deref()) {
+        connection = connection.with_os(bundled);
     }
+    connection
 }
 
 fn add_tray_icon(

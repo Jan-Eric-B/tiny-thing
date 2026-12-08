@@ -6,9 +6,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
-mod bundled_app;
-#[cfg(windows)]
-mod bundled_os;
+mod bundled_file;
 #[cfg(all(windows, test))]
 mod command_names;
 #[cfg(windows)]
@@ -195,7 +193,7 @@ mod tests {
 
     #[test]
     fn by_default_no_device_app_package_is_named() {
-        // The file next to the program is looked for instead (`bundled_app`).
+        // The file next to the program is looked for instead (`bundled_file`).
         assert_eq!(device_app_package(&[]), None);
     }
 
@@ -228,7 +226,7 @@ mod tests {
 
     #[test]
     fn by_default_no_os_package_is_named() {
-        // The file next to the program is looked for instead (`bundled_os`).
+        // The file next to the program is looked for instead (`bundled_file`).
         assert_eq!(os_package(&[]), None);
     }
 
