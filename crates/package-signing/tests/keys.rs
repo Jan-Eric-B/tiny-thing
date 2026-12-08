@@ -105,6 +105,22 @@ fn the_committed_dev_key_pair_belongs_together() {
 }
 
 #[test]
+fn a_release_image_key_folder_refuses_a_package_signed_with_the_dev_key() {
+    // The release image's folder: the release key alone, as device-update.pub.
+    let folder = tempfile::tempdir().unwrap();
+    write_key_pair(&folder.path().join("device-update")).unwrap();
+    fs::remove_file(folder.path().join("device-update.key")).unwrap();
+    let dev_key = read_signing_key(&dev_folder().join("device-update.key")).unwrap();
+
+    let trusted = TrustedKeys::load(folder.path()).unwrap();
+
+    assert_eq!(
+        verify(&dev_key, &trusted),
+        Err(SignatureError::UntrustedKey)
+    );
+}
+
+#[test]
 fn the_dev_public_key_constant_is_the_committed_one() {
     let public = read_verifying_key(&dev_folder().join("device-update.pub")).unwrap();
 
