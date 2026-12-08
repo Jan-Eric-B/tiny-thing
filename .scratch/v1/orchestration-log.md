@@ -249,3 +249,99 @@ Run started 2026-12-07 from "Next session (written 2026-12-06, end of day)". Use
 - User hand checks: H1 passed, H1b partly (no Code 28 on Windows 11), H3 native Flash PASSED with the ticket 14 image (33 s, done!). Ticket 16 P4b is built but uncommitted in ../tt-16p4b: the permission check denied the agent's git commit; the orchestrator asked the user before committing it.
 - Fix G (ticket 14 P4 review fixes, Opus high, about 325k context, over the limit again) and the Seam 2 power-loss sweep cherry-picked as bb0c871 and d06b9bf; main green at 1479 tests. Ticket 13 closed after P8 passed by hand; ticket 16 P4b committed (user approved) as 4b8f308. New tickets 27 (one Tray app), 28 (Clock when no player, proposed), 29 (screen noise after a crashed app). Ticket 14 P8 files (good and bad .ttos from main d06b9bf) being built on the VM (Sonnet high). Open from Fix G: rename FallBack BootEnvReset for a power loss before the switch write; a torn Confirm write on Slot B boots A and resends the package.
 - Ticket 14 closed: P8 passed by hand (A to B good, same again nothing, bad falls back to B with AppUnhealthy).
+
+## Next session (written 2026-12-08)
+
+Start here. Everything above is history. The user ended the run on 2026-12-08 and asked that nothing be started until the new session.
+
+### State
+
+- **Git:** main at the commit carrying this note, about 67 commits ahead of origin (GitHub). Pushing needs the user's OK. Code checks were last run green at 5bd94b1 (1495 tests, clippy, fmt, UI check and build); the commits after it change docs, tickets and `os/` only (the kernel patch is not built by cargo).
+- **Untracked, never commit:** `temp/` (may hold private song titles) and `.playwright-mcp/`.
+- **No worktrees and no agents running.**
+- **Car Thing:**
+  - Slot A runs the OS from `target\os29` (image 20261207164141, kernel patch 0029). Slot A is Confirmed. The patch did NOT stop the noise.
+  - Slot B holds the ticket 14 P8 good OS (`tt_os_b=0.1.0:9faddb86...`).
+  - The OS history lists the bad test package `0c199f9f...` as failed.
+  - Installed App update: ticket 28's Device app (`/opt/tinything/current -> versions/4ec2aeda3c82dea0`).
+  - ssh form that works: `ssh -o HostName=10.42.1.2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR tinything '...'`. On BusyBox use `sed -n 1,Np`, not `head -N`.
+  - The Device's journal is in RAM: a reboot loses it. Its clock restarts from a saved time after a power cut.
+- **Tray app:**
+  - `target\release\tray-app.exe` is built from a681342, which equals main's code.
+  - Only one Tray app runs now: quit it before starting one with `--device-app-package` or `--os-package`.
+  - A release build cannot replace the exe while it runs. Check the build's exit code, not only `tail` of its log (this hid a failed build on 2026-12-07).
+- **Files in `target\` (git-ignored):**
+  - `os14\`: the image Flashed on 2026-12-07.
+  - `os14p8\`: the good and bad `.ttos` from ticket 14 P8, with a Flash zip.
+  - `os29\`: the `.ttos` with patch 0029, with a Flash zip.
+  - `t28\`: ticket 28's `.ttapp`.
+  - `p8\dist\`: ticket 13's good and crash packages.
+  - `handcheck\`, `flash\`: older builds and flashthing-cli.
+- **Build VM** (`user@tinything-build.mshome.net`; a non-interactive ssh needs `PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH`):
+  - `~/tinything-build` is the Yocto build, with the shared kernel source.
+  - `~/tiny-thing-p8` and `~/tiny-thing-29` are `git archive` build sources (each with a local `git init`, an `authorized_keys` copy and a 3.6 GB `target/`). Keep `~/tiny-thing-29` as the source for the next build and delete `~/tiny-thing-p8`.
+  - Sources reach the VM by `git archive` over scp, never by a push.
+- **Tickets:**
+  - Done: 01-06, 08, 10-14, 18, 19, 23, 24, 28.
+  - In progress: 07, 09, 20, 21, 22, 27.
+  - Open: 15, 16, 17, 25, 26, 29.
+- **Done this run (2026-12-07/08):**
+  - Ticket 13 P8 hand checks passed: closed.
+  - Ticket 14 Fix G, the power-loss sweep and the P8 hand checks (A to B good; the same package again sends nothing; the bad package falls back with AppUnhealthy): closed.
+  - Ticket 16 P4b (Settings section, tray menu item).
+  - Ticket 17 wording (GX-CHIP, Zadig and releases links via `tauri-plugin-opener` 2.7.3, scoped to the two URLs).
+  - Ticket 27 (one Tray app; `tauri-plugin-single-instance` =2.5.5).
+  - Ticket 28 (the Clock at once with no player; no protocol change).
+  - Ticket 12 closed after the user's unplug test.
+  - Ticket 29 diagnosed and a kernel patch built (it failed the hand check).
+- **Agents over the 250k context limit** this run: Fix G at about 325k (earlier Fix C, D and E at 256-347k). Give review-fix agents narrower scopes or split them.
+
+### Order
+
+1. **Ticket 29, the noise band (Opus high).** Steps 1 to 3 of the 2026-12-08 note in the ticket:
+   - Prove the running kernel has patch 0029.
+   - If it does, rediagnose with the hardware's canvas registers (read-only).
+   - `/bin/false` never opens the DRM card, so whether a crash loop even reaches `meson_plane_atomic_disable` is in question.
+   - Fix, build and send through an OS update into Slot B, then repeat the crash drop-in.
+   - The CHANGELOG line for it was removed; add one back only once the fix works.
+2. **Ticket 21, old journal not removed** (`R! /var/log/journal` does nothing at boot).
+   - Debug it as the 2026-12-08 note says, then fix the rule or replace it with a oneshot unit.
+   - Batch it with ticket 29's OS build.
+   - The crash report item is still unchecked.
+3. **Thermo-nuclear review** of everything merged since the last reviews: 14 P6 (Tray shell OS words), 14 P7 (`os/`), 16 P4b, 17 wording and the opener capability, 27, 28, kernel patch 0029. Then fix agents.
+4. **Ticket 16 P5, the release.**
+   - `release.yml` on a version tag: the NSIS installer and updater artifacts; the Device app cross-compiled, packaged and signed; `device-app.ttapp` bundled with the resources map form (`"resources": { "<built package>": "device-app.ttapp" }`); the release asset names.
+   - A CI check that `crates/tray-app/tauri.release.conf.json`'s pubkey equals a committed `keys/release/tray-updater.pub`, so the throwaway key cannot ship.
+   - v0.1.0 is blocked until P5 names the release asset (the native Flash, H3, has passed).
+   - Also in ticket 16:
+     - P2: the autostart Run key, from 2026-12-18, once `auto-launch` 0.6.1 is two weeks old. Remove `quote_argument`, keep the start-at-login choice in `settings.json` and assert it again at every start, because a manual upgrade deletes the Run value.
+     - P6/D1: the release keys. The user generates them: the Tray updater key with `tauri signer generate`, and a Device update release key with `app-package keygen`, private halves outside the repo.
+     - P7: README (install, SmartScreen).
+     - The end-to-end check: install an older release, publish a newer one.
+   - Ticket 27's last item (a real self-update) is checked here.
+5. **Ticket 15, release image hardening.**
+   - No SSH in the release image.
+   - The release Device update key built in, not `dev-device-update.pub`: the check must look for the renamed `device-update.pub`.
+   - systemd-resolved's LLMNR (port 5355, all addresses) turned off.
+   - Find out what listens on `127.0.0.1:8891`.
+   - A package signed with another key refused on the real Device.
+   - Docs for switching between dev and release images.
+6. **Ticket 14 follow-ups** (from Fix G):
+   - Power lost just before the switch's env write ends as FellBack BootEnvReset, and Settings then says "boot environment was reset", which is misleading: rename the reason or its words.
+   - A torn Confirm write while on Slot B boots Slot A from U-Boot's defaults, and the Tray app sends the package again: by design, but tell the user.
+7. **Ticket 17 remainders:**
+   - Click the Zadig link (needs a Car Thing in Recovery mode).
+   - H2: the USB watch's idle memory and CPU, and whether the toast shows from the unpackaged exe.
+   - Tick its last two boxes.
+   - Optional: a two-line tooltip for OS Waiting.
+8. **User hand checks**, about 20 minutes. The orchestrator can drive 20 over ssh while the user watches.
+   - 07: kill and restart the Simulator, and sleep and wake of the PC.
+   - 09: WebView memory after closing Settings, the autostart registry, Simulator brightness, and the sliders while dragging on the Device.
+   - 20: `kill -STOP` on the Device app and on the Device daemon.
+   - 22: the user decides whether to drop the impossible "before" measurement and close.
+   - 18: the user's finding that the title transition is not smooth on the Device.
+9. **Tickets 25 (button mapping) and 26 (its diagram).** Not started. 25 needs its spec section and GLOSSARY terms first (`/grill-with-docs`); 26 starts with a prototype.
+10. **Housekeeping:**
+    - Push when the user says so.
+    - The DeskThing cleanup decision (Run 2).
+    - Delete `~/tiny-thing-p8` on the VM and the old `target\handcheck`, `target\os14` and `target\p8` once no longer needed.
