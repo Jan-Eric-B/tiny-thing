@@ -1,0 +1,12 @@
+# Proposes updates of the GitHub Actions the workflows use, including the
+# commit-pinned ones of release.yml (it updates the SHA and its version
+# comment together).
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # Like the crates (Cargo.toml), nothing newer than two weeks.
+    cooldown:
+      default-days: 14
