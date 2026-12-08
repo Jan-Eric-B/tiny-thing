@@ -58,7 +58,10 @@ trial=$("$FW_PRINTENV" -n tt_trial 2> /dev/null) || trial=
 if [ "$trial" = "$slot" ]; then
     msg="tinything-trial-guard: Slot $slot is still on trial 10 minutes after boot, rebooting"
     echo "$msg"
-    # The journal is in RAM; the kernel log reaches ramoops (pstore) as well.
+    # Into the kernel log as well (dmesg, and the journal reads it from
+    # there). Nothing keeps it across the reboot: the journal is in RAM, and
+    # this kernel has no pstore console (ramoops is a module that is not
+    # loaded and PSTORE_CONSOLE is off).
     echo "<3>$msg" 2> /dev/null > "$KMSG"
     # Word splitting on purpose (a command and its options); globbing is off.
     # shellcheck disable=SC2086
